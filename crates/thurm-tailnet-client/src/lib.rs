@@ -991,8 +991,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let rt = session.rt();
-    let (ours, theirs) =
-        UnixStream::pair().map_err(|e| ConnectError::Protocol(format!("socket pair: {e}")))?;
+    let (ours, theirs) = thurm_client::unix_socket_pair()
+        .map_err(|e| ConnectError::Protocol(format!("socket pair: {e}")))?;
     theirs
         .set_nonblocking(true)
         .map_err(|e| ConnectError::Protocol(format!("socket pair: {e}")))?;

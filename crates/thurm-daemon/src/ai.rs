@@ -1,26 +1,37 @@
-//! Apple Intelligence's on-device model (`[ai]` in the config), through the
-//! `thurm-intelligence` helper next to `thurmd` (the framework is Swift-only).
+//! Pluggable AI model backend (`[ai]` in the config).
 //!
-//! The helper speaks JSON lines on stdio (see `macos/Sources/ThurmIntelligence/main.swift`).
-//! It starts on the first request and answers one request at a time; a model that is
-//! unavailable (Apple Intelligence off, model still downloading) is asked again after a while.
+//! Supports:
+//! - `apple`: Apple Intelligence's on-device model through the `thurm-intelligence` helper
+//!   next to `thurmd` (JSON lines on stdio).
+//! - `ollama`: Local or remote Ollama `/api/chat` HTTP API.
+//! - `mlx`: Local or remote MLX-LM OpenAI-compatible `/v1/chat/completions` HTTP API.
+//! - `openai_compatible`: Generic OpenAI-compatible `/v1/chat/completions` HTTP API.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+use thurm_config::{AiConfig, AiProvider, REDACTED_SENTINEL, validate_ai_endpoint};
+use thurm_term::redact::{REDACTED, redact_secrets};
+use zeroize::Zeroizing;
 
-/// Longest wait for one answer (the first one loads the model).
+/// Longest wait for one answer from the `thurm-intelligence` helper (the first one loads the
+/// model).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long an unavailable model is left alone before the helper is tried again.
+/// How long an unavailable `thurm-intelligence` helper is left alone before being tried again.
 const RETRY_UNAVAILABLE: Duration = Duration::from_secs(300);
 /// Most text sent with a prompt. The model's context is 4096 tokens, instructions and
 /// answer included.
 const MAX_CONTEXT_CHARS: usize = 6000;
+/// Hard ceiling on HTTP AI response bodies (1 MiB).
+pub const MAX_AI_RESPONSE_BYTES: usize = 1024 * 1024;
+const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
+const DEFAULT_MLX_ENDPOINT: &str = "http://127.0.0.1:8080";
 
 /// One request to the model.
 #[derive(Serialize, Debug, Clone, PartialEq)]
@@ -68,12 +79,40 @@ struct Inner {
     next_id: u64,
 }
 
+#[derive(Default)]
+struct HttpState {
+    cfg: AiConfig,
+    agent_timeout_secs: u32,
+    agent: Option<ureq::Agent>,
+}
+
 pub struct Model {
     path: Option<PathBuf>,
-    /// Held for a whole exchange.
+    /// Held for a whole Apple helper exchange.
     inner: Mutex<Inner>,
-    /// Kept apart so that checking it never waits for an answer.
+    /// Kept apart so that checking it never waits for an answer (`Apple` helper only).
     unavailable: Mutex<Option<(Instant, String)>>,
+    /// Lock-isolated HTTP backend config & cached `ureq::Agent`. Always cloned and dropped
+    /// before any HTTP I/O so `configure()`, `stop()`, and concurrent `ask()` calls never block.
+    http: RwLock<HttpState>,
+}
+
+fn build_http_agent(timeout_secs: u32) -> ureq::Agent {
+    let timeout = Duration::from_secs(u64::from(timeout_secs.clamp(1, 120)));
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .build(),
+        )
+        .build()
+        .into()
 }
 
 impl Model {
@@ -93,17 +132,37 @@ impl Model {
             path,
             inner: Mutex::new(Inner::default()),
             unavailable: Mutex::new(None),
+            http: RwLock::new(HttpState::default()),
         }
     }
 
-    /// Stops the helper (`[ai]` turned off); the next request starts it again.
+    /// Updates `[ai]` backend configuration without blocking on in-flight HTTP requests.
+    pub fn configure(&self, cfg: AiConfig) {
+        let mut http = self.http.write();
+        let timeout_secs = cfg.timeout_secs.clamp(1, 120);
+        if cfg.provider != AiProvider::Apple
+            && (http.agent.is_none() || http.agent_timeout_secs != timeout_secs)
+        {
+            http.agent = Some(build_http_agent(timeout_secs));
+            http.agent_timeout_secs = timeout_secs;
+        }
+        http.cfg = cfg;
+    }
+
+    /// Stops the Apple helper (`[ai]` turned off or switched away); the next request starts it again.
     pub fn stop(&self) {
         *self.unavailable.lock() = None;
         self.inner.lock().helper = None;
     }
 
-    /// Whether requests currently fail fast because the model is unavailable.
+    /// Whether requests currently fail fast because the Apple on-device helper is unavailable.
+    ///
+    /// HTTP backends (`ollama`, `mlx`, `openai_compatible`) never latch a 300s unavailable cache
+    /// so transient connection/timeout failures recover immediately on the next request.
     pub fn unavailable(&self) -> Option<String> {
+        if self.http.read().cfg.provider != AiProvider::Apple {
+            return None;
+        }
         self.unavailable
             .lock()
             .as_ref()
@@ -113,7 +172,54 @@ impl Model {
 
     /// Runs `ask` and returns the model's answer.
     pub fn ask(&self, ask: &Ask) -> Result<String, String> {
-        if let Some(why) = self.unavailable() {
+        let (cfg, cached_agent) = {
+            let http = self.http.read();
+            (http.cfg.clone(), http.agent.clone())
+        };
+
+        match cfg.provider {
+            AiProvider::Apple => {
+                let sanitized_ask = sanitize_ask(ask, None, None);
+                self.ask_apple(&sanitized_ask)
+            }
+            AiProvider::Ollama | AiProvider::Mlx | AiProvider::OpenaiCompatible => {
+                let env_secret = resolve_env_secret(&cfg.api_key_env)?;
+                let cfg_secret = cfg
+                    .api_key
+                    .as_ref()
+                    .map(|s| Zeroizing::new(s.expose().to_owned()))
+                    .filter(|s| !s.is_empty());
+                let sanitized_ask = sanitize_ask(
+                    ask,
+                    cfg_secret.as_deref().map(String::as_str),
+                    env_secret.as_deref().map(String::as_str),
+                );
+                let api_key = env_secret
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| cfg_secret.filter(|s| !s.trim().is_empty()));
+                if let Some(ref k) = api_key {
+                    validate_resolved_api_key(k)?;
+                }
+                let agent = cached_agent
+                    .unwrap_or_else(|| build_http_agent(cfg.timeout_secs.clamp(1, 120)));
+                Self::ask_http(
+                    &cfg,
+                    &agent,
+                    api_key.as_deref().map(String::as_str),
+                    &sanitized_ask,
+                )
+            }
+        }
+    }
+
+    fn ask_apple(&self, ask: &Ask) -> Result<String, String> {
+        if let Some(why) = self
+            .unavailable
+            .lock()
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < RETRY_UNAVAILABLE)
+            .map(|(_, why)| why.clone())
+        {
             return Err(why);
         }
         let mut inner = self.inner.lock();
@@ -135,6 +241,167 @@ impl Model {
             inner.helper = None;
         }
         result.map_err(|e| e.message)
+    }
+
+    fn ask_http(
+        cfg: &AiConfig,
+        agent: &ureq::Agent,
+        api_key: Option<&str>,
+        ask: &Ask,
+    ) -> Result<String, String> {
+        let model = cfg.model.trim();
+        if model.is_empty() {
+            return Err("ai.model is required for HTTP AI providers".into());
+        }
+        if model
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err("ai.model must not contain control characters".into());
+        }
+
+        let raw_endpoint = cfg.endpoint.trim();
+        let base_endpoint = if raw_endpoint.is_empty() {
+            match cfg.provider {
+                AiProvider::Ollama => DEFAULT_OLLAMA_ENDPOINT,
+                AiProvider::Mlx => DEFAULT_MLX_ENDPOINT,
+                AiProvider::OpenaiCompatible => {
+                    return Err("ai.endpoint is required for openai_compatible provider".into());
+                }
+                AiProvider::Apple => unreachable!(),
+            }
+        } else {
+            raw_endpoint
+        };
+
+        let info = validate_ai_endpoint(base_endpoint)?;
+        if !info.is_loopback && !cfg.allow_remote_send {
+            return Err(
+                "refusing to send terminal context to non-loopback AI endpoint; \
+                 set `allow_remote_send = true` under [ai] to allow"
+                    .into(),
+            );
+        }
+
+        let base_trimmed = info.url.trim_end_matches('/');
+        let url = match cfg.provider {
+            AiProvider::Ollama => {
+                if base_trimmed.ends_with("/api/chat") {
+                    base_trimmed.to_owned()
+                } else {
+                    format!("{base_trimmed}/api/chat")
+                }
+            }
+            AiProvider::Mlx | AiProvider::OpenaiCompatible => {
+                if base_trimmed.ends_with("/v1/chat/completions") {
+                    base_trimmed.to_owned()
+                } else if base_trimmed.ends_with("/v1") {
+                    format!("{base_trimmed}/chat/completions")
+                } else {
+                    format!("{base_trimmed}/v1/chat/completions")
+                }
+            }
+            AiProvider::Apple => unreachable!(),
+        };
+
+        let system_prompt = match ask.choices {
+            Some(choices) => format!(
+                "{} Respond with exactly one of: {}",
+                ask.instructions,
+                choices.join(", ")
+            ),
+            None => ask.instructions.to_owned(),
+        };
+
+        let payload = match cfg.provider {
+            AiProvider::Ollama => serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": ask.prompt },
+                ],
+                "stream": false,
+                "options": {
+                    "temperature": 0.2,
+                    "num_predict": ask.max_tokens,
+                }
+            }),
+            AiProvider::Mlx | AiProvider::OpenaiCompatible => serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": ask.prompt },
+                ],
+                "temperature": 0.2,
+                "max_tokens": ask.max_tokens,
+                "stream": false,
+            }),
+            AiProvider::Apple => unreachable!(),
+        };
+        let body_str =
+            serde_json::to_string(&payload).map_err(|e| format!("failed to encode AI request: {e}"))?;
+
+        let mut req = agent
+            .post(&url)
+            .header("Content-Type", "application/json");
+        if let Some(key) = api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+
+        let response = req
+            .send(&body_str)
+            .map_err(|e| sanitize_transport_error(&e, api_key))?;
+
+        let status = response.status().as_u16();
+        if (300..=399).contains(&status) {
+            return Err(format!(
+                "AI provider returned redirect HTTP {status} (redirects are disabled)"
+            ));
+        }
+        if status == 401 || status == 403 {
+            return Err(format!("AI provider rejected authentication (HTTP {status})"));
+        }
+        if !(200..=299).contains(&status) {
+            return Err(format!("AI provider returned HTTP {status}"));
+        }
+
+        let mut raw_body = Vec::new();
+        response
+            .into_body()
+            .into_reader()
+            .take((MAX_AI_RESPONSE_BYTES as u64) + 1)
+            .read_to_end(&mut raw_body)
+            .map_err(|e| sanitize_io_error(&e, api_key))?;
+
+        if raw_body.len() > MAX_AI_RESPONSE_BYTES {
+            return Err(format!(
+                "AI response exceeded {MAX_AI_RESPONSE_BYTES} byte limit"
+            ));
+        }
+
+        let json: serde_json::Value =
+            serde_json::from_slice(&raw_body).map_err(|_| "AI provider returned invalid JSON".to_owned())?;
+
+        let reply_text = match cfg.provider {
+            AiProvider::Ollama => json
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str()),
+            AiProvider::Mlx | AiProvider::OpenaiCompatible => json
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|first| first.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str()),
+            AiProvider::Apple => unreachable!(),
+        }
+        .ok_or_else(|| "AI provider returned no completion text".to_owned())?;
+
+        match ask.choices {
+            Some(choices) => normalize_choice(reply_text, choices),
+            None => Ok(reply_text.to_owned()),
+        }
     }
 
     fn start(&self) -> Result<Helper, String> {
@@ -211,6 +478,113 @@ impl Model {
             };
         }
     }
+}
+
+fn resolve_env_secret(env_name: &str) -> Result<Option<Zeroizing<String>>, String> {
+    if env_name.is_empty() {
+        return Ok(None);
+    }
+    if env_name.len() > 128 {
+        return Err("ai.api_key_env exceeds 128 characters".into());
+    }
+    let bytes = env_name.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err("ai.api_key_env must match ^[A-Za-z_][A-Za-z0-9_]*$".into());
+    }
+    Ok(std::env::var(env_name)
+        .ok()
+        .map(Zeroizing::new)
+        .filter(|v| !v.is_empty()))
+}
+
+fn validate_resolved_api_key(key: &str) -> Result<(), String> {
+    if key.trim() == REDACTED_SENTINEL {
+        return Err("AI API key cannot be [REDACTED]".into());
+    }
+    if key
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("AI API key must not contain control characters".into());
+    }
+    Ok(())
+}
+
+fn sanitize_ask(ask: &Ask, cfg_secret: Option<&str>, env_secret: Option<&str>) -> Ask {
+    let mut prompt = redact_secrets(&ask.prompt);
+    for secret in [cfg_secret, env_secret].into_iter().flatten() {
+        if !secret.is_empty() && prompt.contains(secret) {
+            prompt = prompt.replace(secret, REDACTED);
+        }
+    }
+    if prompt.len() > MAX_CONTEXT_CHARS {
+        prompt = clip(&prompt, MAX_CONTEXT_CHARS).to_owned();
+    }
+    Ask {
+        instructions: ask.instructions,
+        prompt,
+        choices: ask.choices,
+        max_tokens: ask.max_tokens,
+    }
+}
+
+fn normalize_choice(reply: &str, choices: &[&'static str]) -> Result<String, String> {
+    let mut s = reply.trim();
+    loop {
+        let trimmed = s
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
+            .trim()
+            .trim_end_matches(['.', '!', '?'])
+            .trim();
+        if trimmed == s {
+            break;
+        }
+        s = trimmed;
+    }
+    for &choice in choices {
+        if s.eq_ignore_ascii_case(choice) {
+            return Ok(choice.to_owned());
+        }
+    }
+    Err("AI response did not match allowed choices".into())
+}
+
+fn redact_err_text(raw: &str, api_key: Option<&str>) -> String {
+    let mut msg = redact_secrets(raw);
+    if let Some(k) = api_key
+        && !k.is_empty()
+        && msg.contains(k)
+    {
+        msg = msg.replace(k, REDACTED);
+    }
+    msg
+}
+
+fn sanitize_transport_error(err: &ureq::Error, api_key: Option<&str>) -> String {
+    match err {
+        ureq::Error::Timeout(_) => "AI request timed out".to_owned(),
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => {
+            "AI provider attempted a redirect (redirects are disabled)".to_owned()
+        }
+        other => format!(
+            "AI request failed: {}",
+            redact_err_text(&other.to_string(), api_key)
+        ),
+    }
+}
+
+fn sanitize_io_error(err: &std::io::Error, api_key: Option<&str>) -> String {
+    if err.kind() == std::io::ErrorKind::TimedOut {
+        return "AI request timed out".to_owned();
+    }
+    format!(
+        "failed to read AI response: {}",
+        redact_err_text(&err.to_string(), api_key)
+    )
 }
 
 struct ExchangeError {
@@ -404,6 +778,8 @@ pub fn clean_line(answer: &str, max: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use thurm_config::RedactedSecret;
 
     #[test]
     fn titles_cleaned() {
@@ -595,5 +971,327 @@ done
 
         let missing = Model::with_helper(Some("/nonexistent/thurm-intelligence".into()));
         assert!(missing.ask(&ask).is_err());
+    }
+
+    struct CapturedRequest {
+        request_line: String,
+        headers: String,
+        body: String,
+    }
+
+    fn spawn_http_once(
+        status_line: &str,
+        extra_headers: &str,
+        body_bytes: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<CapturedRequest>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status_line = status_line.to_owned();
+        let extra_headers = extra_headers.to_owned();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let content_len = head_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body =
+                String::from_utf8_lossy(&raw[header_end..header_end + content_len]).into_owned();
+            let request_line = head_str.lines().next().unwrap_or("").to_owned();
+
+            let resp = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+                body_bytes.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.write_all(&body_bytes).unwrap();
+            stream.flush().unwrap();
+
+            CapturedRequest {
+                request_line,
+                headers: head_str,
+                body,
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn ollama_endpoint_payload_choices_and_secret_redaction() {
+        let (base_url, handle) = spawn_http_once(
+            "HTTP/1.1 200 OK",
+            "",
+            br#"{"message":{"role":"assistant","content":"\"Yes.\""}}"#.to_vec(),
+        );
+        let model = Model::with_helper(None);
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Ollama,
+            endpoint: base_url,
+            model: "qwen2.5:7b".into(),
+            api_key: Some(RedactedSecret::new("custom-literal-key-xyz".into())),
+            timeout_secs: 10,
+            ..Default::default()
+        });
+
+        let mut ask = status("Codex", "Bearer sk_live_abc1234567890 and custom-literal-key-xyz");
+        ask.prompt.push_str("\ngh_token=ghp_1234567890abcdefghijklmnop");
+        let answer = model.ask(&ask).unwrap();
+        assert_eq!(answer, WAITING);
+        assert_eq!(model.unavailable(), None);
+
+        let cap = handle.join().unwrap();
+        assert!(cap.request_line.starts_with("POST /api/chat HTTP/"), "{}", cap.request_line);
+        assert!(
+            cap.headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer custom-literal-key-xyz"),
+            "{}",
+            cap.headers
+        );
+        let sent: serde_json::Value = serde_json::from_str(&cap.body).unwrap();
+        assert_eq!(sent["model"], "qwen2.5:7b");
+        assert_eq!(sent["stream"], false);
+        assert_eq!(sent["options"]["num_predict"], ask.max_tokens);
+        let sys = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.contains("Respond with exactly one of: yes, no"), "{sys}");
+        let user = sent["messages"][1]["content"].as_str().unwrap();
+        assert!(!user.contains("sk_live_abc1234567890"), "{user}");
+        assert!(!user.contains("custom-literal-key-xyz"), "{user}");
+        assert!(!user.contains("ghp_1234567890abcdefghijklmnop"), "{user}");
+        assert!(user.contains("[REDACTED]"), "{user}");
+    }
+
+    #[test]
+    fn mlx_and_openai_compatible_path_joining_and_choices_validation() {
+        for (suffix, expected_path) in [
+            ("", "/v1/chat/completions"),
+            ("/v1", "/v1/chat/completions"),
+            ("/v1/chat/completions", "/v1/chat/completions"),
+        ] {
+            let (base_url, handle) = spawn_http_once(
+                "HTTP/1.1 200 OK",
+                "",
+                br#"{"choices":[{"message":{"content":"No!"}}]}"#.to_vec(),
+            );
+            let model = Model::with_helper(None);
+            model.configure(AiConfig {
+                enabled: true,
+                provider: AiProvider::Mlx,
+                endpoint: format!("{base_url}{suffix}"),
+                model: "mlx-community/Qwen".into(),
+                ..Default::default()
+            });
+            let ans = model.ask(&status("Codex", "> ")).unwrap();
+            assert_eq!(ans, IDLE);
+            let cap = handle.join().unwrap();
+            assert!(
+                cap.request_line
+                    .starts_with(&format!("POST {expected_path} HTTP/")),
+                "suffix={suffix} line={}",
+                cap.request_line
+            );
+        }
+
+        // Unrecognized choice returns Err.
+        let (base_url, handle) = spawn_http_once(
+            "HTTP/1.1 200 OK",
+            "",
+            br#"{"choices":[{"message":{"content":"maybe"}}]}"#.to_vec(),
+        );
+        let model = Model::with_helper(None);
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::OpenaiCompatible,
+            endpoint: base_url,
+            model: "gpt-4o-mini".into(),
+            ..Default::default()
+        });
+        let err = model.ask(&status("Codex", "> ")).unwrap_err();
+        assert!(err.contains("allowed choices"), "{err}");
+        let _ = handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_send_guardrail_redirects_oversize_and_error_redaction() {
+        let model = Model::with_helper(None);
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::OpenaiCompatible,
+            endpoint: "https://api.example.com/v1".into(),
+            model: "gpt-4o-mini".into(),
+            allow_remote_send: false,
+            ..Default::default()
+        });
+        let err = model.ask(&explain("ls", Some(0))).unwrap_err();
+        assert!(err.contains("allow_remote_send"), "{err}");
+
+        // Redirects are rejected (max_redirects(0)) and Authorization is never echoed in errors.
+        let (base_url, handle) = spawn_http_once(
+            "HTTP/1.1 302 Found",
+            "Location: https://evil.example.com/steal\r\n",
+            b"{}".to_vec(),
+        );
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::OpenaiCompatible,
+            endpoint: base_url,
+            model: "gpt-4o-mini".into(),
+            api_key: Some(RedactedSecret::new("super-secret-bearer-token-999".into())),
+            ..Default::default()
+        });
+        let err = model.ask(&explain("ls", Some(0))).unwrap_err();
+        assert!(err.contains("redirect"), "{err}");
+        assert!(!err.contains("super-secret-bearer-token-999"), "{err}");
+        let _ = handle.join().unwrap();
+
+        // Oversized (> 1 MiB) response is rejected.
+        let oversized = vec![b'a'; MAX_AI_RESPONSE_BYTES + 128];
+        let (base_url, handle) = spawn_http_once("HTTP/1.1 200 OK", "", oversized);
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Ollama,
+            endpoint: base_url,
+            model: "llama3".into(),
+            ..Default::default()
+        });
+        let err = model.ask(&explain("ls", Some(0))).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+        let _ = handle.join().unwrap();
+        // Transient HTTP error does NOT latch 300s unavailable().
+        assert_eq!(model.unavailable(), None);
+    }
+
+    #[test]
+    fn http_timeout_does_not_block_configure_or_concurrent_ask() {
+        // Stalled server holds connection open without writing headers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let stalled_server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stream);
+        });
+
+        let model = Arc::new(Model::with_helper(None));
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Ollama,
+            endpoint: format!("http://{addr}"),
+            model: "llama3".into(),
+            timeout_secs: 2,
+            ..Default::default()
+        });
+
+        let m2 = Arc::clone(&model);
+        let slow_call = std::thread::spawn(move || m2.ask(&explain("sleep 10", Some(0))));
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // While `slow_call` is blocked on HTTP I/O, `configure()` and another `ask()` against a
+        // fast server must complete immediately without blocking on `slow_call`.
+        let (fast_url, fast_handle) = spawn_http_once(
+            "HTTP/1.1 200 OK",
+            "",
+            br#"{"choices":[{"message":{"content":"Fast reply."}}]}"#.to_vec(),
+        );
+        let t0 = Instant::now();
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Mlx,
+            endpoint: fast_url,
+            model: "fast-model".into(),
+            timeout_secs: 5,
+            ..Default::default()
+        });
+        let fast_res = model.ask(&explain("echo ok", Some(0))).unwrap();
+        assert_eq!(fast_res, "Fast reply.");
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "configure/ask blocked on stalled HTTP call: {:?}",
+            t0.elapsed()
+        );
+        let _ = fast_handle.join().unwrap();
+
+        // Slow call finishes with timeout (no 300s unavailable latch).
+        let slow_err = slow_call.join().unwrap().unwrap_err();
+        assert!(
+            slow_err.contains("timed out") || slow_err.contains("AI request failed"),
+            "{slow_err}"
+        );
+        assert_eq!(model.unavailable(), None);
+        let _ = release_tx.send(());
+        let _ = stalled_server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apple_provider_ignores_invalid_api_key_env() {
+        let path = fake_helper(
+            "apple-ignore-env",
+            r#"echo '{"ready":true}'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *sk-proj-*) echo "{\"id\":$id,\"error\":\"unredacted secret leaked\"}" ;;
+    *stale-word*) echo "{\"id\":$id,\"text\":\"Apple ok.\"}" ;;
+    *) echo "{\"id\":$id,\"error\":\"stale key redacted or missing prompt\"}" ;;
+  esac
+done
+"#,
+        );
+        let model = Model::with_helper(Some(path.clone()));
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Apple,
+            api_key_env: "INVALID=ENV_NAME".into(),
+            api_key: Some(RedactedSecret::new("stale-word".into())),
+            ..Default::default()
+        });
+        let reply = model
+            .ask(&explain(
+                "echo stale-word sk-proj-1234567890abcdef1234",
+                Some(0),
+            ))
+            .unwrap();
+        assert_eq!(reply, "Apple ok.");
+
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Apple,
+            api_key_env: "A".repeat(129),
+            api_key: Some(RedactedSecret::new("[REDACTED]".into())),
+            ..Default::default()
+        });
+        let reply2 = model.ask(&explain("echo stale-word", Some(0))).unwrap();
+        assert_eq!(reply2, "Apple ok.");
+        let _ = std::fs::remove_file(path);
     }
 }

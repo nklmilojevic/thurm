@@ -99,6 +99,7 @@ fn complete_with(
 ) -> Completions {
     let path = path
         .map(str::to_owned)
+        .or_else(|| thurm_config::resolved_path_env().and_then(|p| p.into_string().ok()))
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     let segment = last_segment(line);

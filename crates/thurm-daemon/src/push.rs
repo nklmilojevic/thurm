@@ -84,8 +84,9 @@ pub struct Follow {
     pub generation: u64,
 }
 
-/// What a Live Activity shows: no terminal content.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// What a Live Activity shows: structured status and git/progress metadata, never raw terminal
+/// content or verbatim permission requests.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct ActivityState {
     /// The agent's name ("Claude Code").
     pub agent: String,
@@ -95,15 +96,84 @@ pub struct ActivityState {
     /// When the status began (Unix seconds).
     pub since: u64,
     pub permission: Option<u64>,
+    /// Current git branch of the pane's working tree, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Uncommitted git additions/deletions, when non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u32>,
+    /// Concise status/phase summary (OSC 7501 program lead or hook message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Deterministic progress percentage (0..=100), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Progress state ("normal", "error", "indeterminate", "paused"), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_state: Option<String>,
+    /// Last finished turn duration in whole seconds (when `status == "done"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_seconds: Option<u32>,
+    /// Completed turns in this session, when > 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
+    /// OSC 7501 blocked kind ("permission", "question", "auth") when `status == "needs_input"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<String>,
+    /// Whether `[agents.policy]` escalated this permission prompt for urgent attention.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub escalated: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl ActivityState {
-    /// Nothing worth an update: same status, agent and prompt. Title changes ride along with
-    /// the next of those (agents animate their titles, and iOS budgets activity updates).
+    /// Whether any optional enrichment field beyond the original 5-field relay schema is set.
+    fn has_enrichment(&self) -> bool {
+        self.branch.is_some()
+            || self.added.is_some()
+            || self.removed.is_some()
+            || self.detail.is_some()
+            || self.progress.is_some()
+            || self.progress_state.is_some()
+            || self.turn_seconds.is_some()
+            || self.turns.is_some()
+            || self.blocked_kind.is_some()
+            || self.escalated
+    }
+
+    /// Core 5-field payload compatible with older relays that reject optional enrichment keys.
+    fn minimal(&self) -> ActivityState {
+        ActivityState {
+            agent: self.agent.clone(),
+            status: self.status.clone(),
+            title: self.title.clone(),
+            since: self.since,
+            permission: self.permission,
+            ..Default::default()
+        }
+    }
+
+    fn progress_bucket(&self) -> Option<u8> {
+        self.progress.map(|p| if p >= 100 { 4 } else { p / 25 })
+    }
+
+    /// Nothing worth an update: same status, agent, prompt, blocked kind, and coarse progress
+    /// milestone (plus non-working detail). Noisy title, git diff, and minor progress ticks ride
+    /// along with the next state change so APNs update budgets stay healthy.
     fn same_as(&self, other: &ActivityState) -> bool {
         self.status == other.status
             && self.agent == other.agent
             && self.permission == other.permission
+            && self.blocked_kind == other.blocked_kind
+            && self.progress_state == other.progress_state
+            && self.progress_bucket() == other.progress_bucket()
+            && self.escalated == other.escalated
+            && (self.status == "working" || self.detail == other.detail)
     }
 }
 
@@ -146,6 +216,10 @@ struct ActivityJob {
 const MAX_DEVICE_ACTIVITIES: usize = 4;
 /// How long an un-adopted Push-to-Start attempt suppresses duplicate `"start"` posts.
 const PENDING_START_TTL: Duration = Duration::from_secs(45 * 60);
+/// How long a relay worker remembers that its relay rejected enriched `/v1/activity` fields with
+/// HTTP 400 and accepted the 5-field minimal payload, avoiding repeated 400 retries while still
+/// re-probing after relay upgrades.
+const STRICT_RELAY_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug)]
 struct PendingStart {
@@ -183,7 +257,7 @@ pub enum NoticeKind {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Notice {
     pub pane: PaneId,
     pub title: String,
@@ -191,6 +265,8 @@ pub struct Notice {
     pub permission: Option<u64>,
     /// What kind of agent state triggered the notice (optional for older callers).
     pub kind: Option<NoticeKind>,
+    /// Whether `[agents.policy]` escalated this notice for urgent delivery.
+    pub escalated: bool,
 }
 
 /// Maximum registered push devices kept by the daemon.
@@ -464,6 +540,7 @@ impl Pusher {
             .name(format!("thurm-push-{relay_key}"))
             .spawn(move || {
                 let agent = http_agent();
+                let mut strict_relay_until: Option<std::time::Instant> = None;
                 let still_active =
                     || on.load(Ordering::Acquire) && !queue.shutdown_flag.load(Ordering::Acquire);
                 let send = |path: &str,
@@ -505,7 +582,39 @@ impl Pusher {
                         if !still_active() {
                             break;
                         }
-                        send("/v1/push", "push", devices, &|d| body(d, notice, *seq));
+                        for d in devices.iter().take_while(|_| still_active()) {
+                            let _sending = queue.sending.lock();
+                            // Queued before it was revoked or registered again: not for it now.
+                            if !still_active() || !store.registered(d) {
+                                continue;
+                            }
+                            let use_minimal = strict_relay_until
+                                .is_some_and(|until| std::time::Instant::now() < until);
+                            let mut first_notice = notice.clone();
+                            if use_minimal {
+                                first_notice.escalated = false;
+                            }
+                            let mut r =
+                                post(&agent, d, "/v1/push", &body(d, &first_notice, *seq));
+                            if !use_minimal {
+                                if r.is_ok() {
+                                    if notice.escalated {
+                                        strict_relay_until = None;
+                                    }
+                                } else if matches!(r, Err(PostError::BadRequest(_)))
+                                    && notice.escalated
+                                {
+                                    let mut fallback = notice.clone();
+                                    fallback.escalated = false;
+                                    r = post(&agent, d, "/v1/push", &body(d, &fallback, *seq));
+                                    if r.is_ok() {
+                                        strict_relay_until =
+                                            Some(std::time::Instant::now() + STRICT_RELAY_TTL);
+                                    }
+                                }
+                            }
+                            store.check(d, "push", r);
+                        }
                     }
                     for r in &reads {
                         if !still_active() {
@@ -527,6 +636,8 @@ impl Pusher {
                             }
                             continue;
                         }
+                        let use_minimal = strict_relay_until
+                            .is_some_and(|until| std::time::Instant::now() < until);
                         if job.start {
                             if !store.start_allowed(&job.device, job.push_start_gen)
                                 || !store.pending_start_active(
@@ -542,8 +653,31 @@ impl Pusher {
                                 );
                                 continue;
                             }
-                            let body = start_activity_body(&job.device, job.pane, &job.state);
-                            let r = post(&agent, &job.device, "/v1/activity", &body);
+                            let first_state = if use_minimal {
+                                job.state.minimal()
+                            } else {
+                                job.state.clone()
+                            };
+                            let body = start_activity_body(&job.device, job.pane, &first_state);
+                            let mut r = post(&agent, &job.device, "/v1/activity", &body);
+                            if !use_minimal {
+                                if r.is_ok() {
+                                    strict_relay_until = None;
+                                } else if matches!(r, Err(PostError::BadRequest(_)))
+                                    && job.state.has_enrichment()
+                                {
+                                    let fallback = start_activity_body(
+                                        &job.device,
+                                        job.pane,
+                                        &job.state.minimal(),
+                                    );
+                                    r = post(&agent, &job.device, "/v1/activity", &fallback);
+                                    if r.is_ok() {
+                                        strict_relay_until =
+                                            Some(std::time::Instant::now() + STRICT_RELAY_TTL);
+                                    }
+                                }
+                            }
                             store.check_start(
                                 &job.device,
                                 job.pane,
@@ -552,14 +686,39 @@ impl Pusher {
                                 r,
                             );
                         } else {
+                            let first_state = if use_minimal {
+                                job.state.minimal()
+                            } else {
+                                job.state.clone()
+                            };
                             let body = activity_body(
                                 &job.device,
                                 &job.token,
                                 job.pane,
-                                &job.state,
+                                &first_state,
                                 job.end,
                             );
-                            let r = post(&agent, &job.device, "/v1/activity", &body);
+                            let mut r = post(&agent, &job.device, "/v1/activity", &body);
+                            if !use_minimal {
+                                if r.is_ok() {
+                                    strict_relay_until = None;
+                                } else if matches!(r, Err(PostError::BadRequest(_)))
+                                    && job.state.has_enrichment()
+                                {
+                                    let fallback = activity_body(
+                                        &job.device,
+                                        &job.token,
+                                        job.pane,
+                                        &job.state.minimal(),
+                                        job.end,
+                                    );
+                                    r = post(&agent, &job.device, "/v1/activity", &fallback);
+                                    if r.is_ok() {
+                                        strict_relay_until =
+                                            Some(std::time::Instant::now() + STRICT_RELAY_TTL);
+                                    }
+                                }
+                            }
                             store.check_activity(&job.device, &job.token, job.generation, r);
                         }
                     }
@@ -1283,6 +1442,7 @@ impl Pusher {
                         title: String::new(),
                         permission: None,
                         kind: None,
+                        escalated: false,
                     },
                     0,
                     Vec::new(),
@@ -1518,12 +1678,8 @@ impl Store {
                     self.clear_pending_start(&device.device, pane, generation);
                 }
             }
-            Err(PostError::Other(e)) => {
-                log::warn!(
-                    "push-to-start to {} for {}: {e}",
-                    device.relay,
-                    device.name
-                );
+            Err(PostError::BadRequest(e) | PostError::Other(e)) => {
+                log::warn!("push-to-start to {} for {}: {e}", device.relay, device.name);
                 self.clear_pending_start(&device.device, pane, generation);
             }
             Err(PostError::Gone) => {
@@ -1576,7 +1732,7 @@ impl Store {
                     device.name
                 );
             }
-            Err(PostError::Other(e)) => {
+            Err(PostError::BadRequest(e) | PostError::Other(e)) => {
                 log::warn!("{what} to {} for {}: {e}", device.relay, device.name);
             }
         }
@@ -1592,6 +1748,9 @@ enum PostError {
     /// `X-Thurm-Activity: unknown`): drop only that follow, keep the device. Any plain `404`/`410`
     /// without that header (e.g. from a proxy or an unverified relay) keeps both.
     ActivityGone,
+    /// HTTP `400 Bad Request` (for example, an older relay rejecting newer optional enrichment
+    /// fields on `/v1/activity`).
+    BadRequest(String),
     Other(String),
 }
 
@@ -1648,15 +1807,13 @@ fn shown_state(
     match state {
         Some(s) => (s.clone(), false),
         None => {
-            let mut s = last.cloned().unwrap_or(ActivityState {
-                agent: String::new(),
-                status: String::new(),
-                title: String::new(),
-                since: 0,
-                permission: None,
-            });
+            let mut s = last.cloned().unwrap_or_default();
             s.status = "ended".into();
             s.since = now_secs();
+            s.permission = None;
+            s.progress = None;
+            s.progress_state = None;
+            s.blocked_kind = None;
             (s, true)
         }
     }
@@ -1702,7 +1859,7 @@ pub fn start_activity_body(device: &Device, pane: PaneId, state: &ActivityState)
 /// from when the agent's status began, so an activity followed twenty minutes into a turn shows
 /// twenty minutes; from now when that is not known.
 pub fn activity_state(info: &thurm_proto::PaneInfo) -> Option<ActivityState> {
-    use thurm_proto::AgentStatus;
+    use thurm_proto::{AgentStatus, BlockedKind, ProgramState, ProgressState};
     let agent = info.agent.as_ref()?;
     let status = if agent.permission.is_some() {
         "permission"
@@ -1722,6 +1879,66 @@ pub fn activity_state(info: &thurm_proto::PaneInfo) -> Option<ActivityState> {
         .map(clean_title)
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| clean_title(&info.title));
+    let branch = info
+        .git
+        .as_ref()
+        .map(|g| g.branch.trim())
+        .filter(|b| !b.is_empty())
+        .map(|b| b.chars().take(60).collect());
+    let (added, removed) = match info.git.as_ref() {
+        Some(g) if g.added > 0 || g.removed > 0 => (Some(g.added), Some(g.removed)),
+        _ => (None, None),
+    };
+    let (progress, progress_state) = if matches!(status, "working" | "needs_input" | "permission") {
+        if let Some(p) = info.progress {
+            let state_str = match p.state {
+                ProgressState::Normal => "normal",
+                ProgressState::Error => "error",
+                ProgressState::Indeterminate => "indeterminate",
+                ProgressState::Paused => "paused",
+            };
+            (p.percent.map(|v| v.min(100)), Some(state_str.to_owned()))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    let turn_seconds = (status == "done")
+        .then_some(agent.turn_ms)
+        .flatten()
+        .filter(|ms| *ms >= 1000)
+        .and_then(|ms| u32::try_from(ms / 1000).ok());
+    let turns = (agent.turns > 0).then_some(agent.turns);
+    let blocked_kind = if status == "needs_input" {
+        info.programs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.seen && r.state == ProgramState::Blocked)
+            .max_by_key(|(i, _)| *i)
+            .and_then(|(_, r)| r.kind)
+            .map(|k| {
+                match k {
+                    BlockedKind::Permission => "permission",
+                    BlockedKind::Question => "question",
+                    BlockedKind::Auth => "auth",
+                }
+                .to_owned()
+            })
+    } else {
+        None
+    };
+    // Never forward permission prompt text through the relay; the iOS app reads verbatim
+    // permission requests directly from the daemon over SSH/Tailscale.
+    let detail = if status == "permission" {
+        None
+    } else {
+        agent
+            .message
+            .as_deref()
+            .map(|m| clean_activity_detail(m, &agent.name))
+            .filter(|d| !d.is_empty() && d != &title)
+    };
     Some(ActivityState {
         agent: agent.name.clone(),
         status: status.to_owned(),
@@ -1731,7 +1948,43 @@ pub fn activity_state(info: &thurm_proto::PaneInfo) -> Option<ActivityState> {
             .map(|ms| ms / 1000)
             .unwrap_or_else(now_secs),
         permission: agent.permission,
+        branch,
+        added,
+        removed,
+        detail,
+        progress,
+        progress_state,
+        turn_seconds,
+        turns,
+        blocked_kind,
+        escalated: false,
     })
+}
+
+/// Concise single-line status detail for the Lock Screen, trimming agent-name prefixes
+/// ("Claude needs your permission..." -> "Needs your permission...") and capping to 80 chars.
+fn clean_activity_detail(message: &str, agent: &str) -> String {
+    let collapsed: String = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let shortened = if let Some(first) = agent.split_whitespace().next() {
+        let prefix = format!("{first} ");
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            let mut chars = rest.chars();
+            match chars.next() {
+                Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    shortened.chars().take(80).collect()
 }
 
 /// HTTPS only, except to this machine when explicitly allowed (`allow_local_http` or exact
@@ -1781,7 +2034,7 @@ pub fn body(device: &Device, notice: &Notice, seq: u64) -> String {
         Some(NoticeKind::Error) => "failed",
         None => "needs your attention",
     };
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "device": device.device,
         "host": device.host,
         "pane": notice.pane,
@@ -1789,8 +2042,11 @@ pub fn body(device: &Device, notice: &Notice, seq: u64) -> String {
         "body": text,
         "permission": notice.permission,
         "seq": seq,
-    })
-    .to_string()
+    });
+    if notice.escalated {
+        payload["escalated"] = serde_json::Value::Bool(true);
+    }
+    payload.to_string()
 }
 
 /// The request body the relay gets when `pane` was read, up to its notice `seq`, for `device`.
@@ -1931,6 +2187,7 @@ fn post(agent: &ureq::Agent, device: &Device, path: &str, body: &str) -> Result<
                 .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
             match status.as_u16() {
                 200..=299 => Ok(()),
+                400 => Err(PostError::BadRequest(format!("http status: {status}"))),
                 404 | 410 if unknown_device => Err(PostError::Gone),
                 404 | 410 if target.relative_path == "v1/activity" && unknown_activity => {
                     Err(PostError::ActivityGone)
@@ -1964,6 +2221,7 @@ mod tests {
             title: "Claude Code".into(),
             permission,
             kind: None,
+            escalated: false,
         };
         assert!(p.fresh(&n(1, None)));
         assert!(
@@ -2003,6 +2261,7 @@ mod tests {
             title: "Claude Code".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         p.notify(n(1), &[]);
         let _stuck = held.join().unwrap();
@@ -2087,6 +2346,7 @@ mod tests {
             title: "Claude Code".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         let wait = Duration::from_secs(10);
         p.notify(n(1), &[]);
@@ -2123,6 +2383,7 @@ mod tests {
             title: "⠴ nix-config".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         let spun = ActivityState {
             title: "⠦ nix-config".into(),
@@ -2184,6 +2445,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(9),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             42,
         ))
@@ -2217,6 +2479,7 @@ mod tests {
                     title: "Codex".into(),
                     permission: None,
                     kind: Some(kind),
+                    escalated: false,
                 },
                 99,
             ))
@@ -2321,6 +2584,7 @@ mod tests {
             title: "private-task".into(),
             since: 1,
             permission: Some(11),
+            ..Default::default()
         };
         p.follow("tailnet-1", 7, "aaaa".into(), Some(asking.clone()))
             .unwrap();
@@ -2393,6 +2657,7 @@ mod tests {
             title: "t".into(),
             since: 1,
             permission: Some(1),
+            ..Default::default()
         };
         for (d, token) in [("d-ssh", "aa"), ("d-tailnet", "bb"), ("d-ipad", "cc")] {
             p.follow(d, 7, token.into(), Some(asking.clone())).unwrap();
@@ -2508,6 +2773,7 @@ mod tests {
             title: "Codex".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         p.notify(notice(1), &[]);
         posts
@@ -2567,12 +2833,14 @@ mod tests {
             title: "nix-config".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         let notice = |pane| Notice {
             pane,
             title: "Codex".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         p.notify(notice(1), &[]);
         posts
@@ -2635,6 +2903,7 @@ mod tests {
             title: "nix-config".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         p.follow("d1", 4, "aa".into(), Some(working.clone()))
             .unwrap();
@@ -2727,6 +2996,7 @@ mod tests {
             title: "nix-config".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         p.follow("d1", 4, "aa".into(), Some(working.clone()))
             .unwrap();
@@ -2792,6 +3062,7 @@ mod tests {
                 title: "Codex".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &["d2".to_owned()],
         );
@@ -2850,6 +3121,7 @@ mod tests {
                     title: "Codex".into(),
                     permission: Some(1),
                     kind: Some(NoticeKind::Permission),
+                    escalated: false,
                 },
                 &[],
             );
@@ -2953,6 +3225,7 @@ mod tests {
             title: "nix-config".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         // Following a non-permission state immediately pushes it so a resolved permission prompt
         // or stale Lock Screen state is cleared right away.
@@ -3065,6 +3338,7 @@ mod tests {
                 title: "proj".into(),
                 since: 1,
                 permission: None,
+                ..Default::default()
             };
             p.follow("d1", 1, "aaaa".into(), Some(working.clone()))
                 .unwrap();
@@ -3136,6 +3410,7 @@ mod tests {
             title: "proj".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         p.follow("d1", 1, "aaaa".into(), Some(working.clone()))
             .unwrap();
@@ -3211,6 +3486,7 @@ mod tests {
                 title: "proj".into(),
                 since: 1,
                 permission: None,
+                ..Default::default()
             };
             // Following `"working"` starts the first `/v1/activity` request immediately.
             p.follow("d1", 1, "aaaa".into(), Some(working.clone()))
@@ -3280,6 +3556,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3296,6 +3573,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3315,6 +3593,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(3),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3369,6 +3648,7 @@ mod tests {
             title: "nix-config".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         p.follow("d1", 4, "ab12".into(), Some(working.clone()))
             .unwrap();
@@ -3407,6 +3687,7 @@ mod tests {
             title: "t".into(),
             since: 1,
             permission: None,
+            ..Default::default()
         };
         let tmp = dir.join("push-activities.json.tmp");
         std::fs::create_dir(&tmp).unwrap();
@@ -3478,6 +3759,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3590,6 +3872,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3758,6 +4041,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3776,6 +4060,7 @@ mod tests {
                 title: "Codex".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3798,6 +4083,7 @@ mod tests {
             title: "task".into(),
             since: 100,
             permission: None,
+            ..Default::default()
         };
         p.follow("dev-b", 3, "aabb".into(), Some(state)).unwrap();
         let (path, val) = b_rx
@@ -3862,6 +4148,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3931,6 +4218,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3959,6 +4247,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4002,6 +4291,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4087,6 +4377,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4144,6 +4435,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4237,6 +4529,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4272,6 +4565,7 @@ mod tests {
             title: "Fix the sidebar".into(),
             since: 1,
             permission: Some(7),
+            ..Default::default()
         };
         p.follow("d-target", 9, "aa11".into(), Some(asking.clone()))
             .unwrap();
@@ -4753,6 +5047,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(9),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4773,6 +5068,7 @@ mod tests {
                 title: "thurm".into(),
                 since: before,
                 permission: None,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -4799,6 +5095,7 @@ mod tests {
                 title: "thurm".into(),
                 since: before,
                 permission: None,
+                ..Default::default()
             }),
             &[],
         );
@@ -4855,6 +5152,7 @@ mod tests {
                     title: "Claude Code".into(),
                     permission,
                     kind,
+                    escalated: false,
                 },
                 42,
             );
@@ -4907,6 +5205,7 @@ mod tests {
                     title: "thurm".into(),
                     since: 1_700_000_000,
                     permission,
+                    ..Default::default()
                 },
                 end,
             );
@@ -4960,6 +5259,7 @@ mod tests {
                     title: "thurm".into(),
                     since: 1_700_000_000,
                     permission,
+                    ..Default::default()
                 },
             );
             let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -5179,6 +5479,7 @@ mod tests {
             title: "Task".into(),
             since: 1_700_000_000,
             permission: Some(1),
+            ..Default::default()
         };
         p.follow("dev-legacy", 1, "aa11".into(), Some(perm_state))
             .unwrap();
@@ -5256,6 +5557,7 @@ mod tests {
             title: "Task".into(),
             since: 1_700_000_000,
             permission: Some(1),
+            ..Default::default()
         };
         p.set_rules("d1", custom_rules.clone()).unwrap();
         let gen_after_rules = p.devices.lock()[0].push_start_gen;
@@ -5367,6 +5669,7 @@ mod tests {
                 title: "Claude".into(),
                 permission: None,
                 kind: Some(NoticeKind::Done),
+                escalated: false,
             },
             &[],
         );
@@ -5418,6 +5721,7 @@ mod tests {
                 title: "Claude".into(),
                 permission: None,
                 kind: Some(NoticeKind::NeedsInput),
+                escalated: false,
             },
             &[],
         );
@@ -5432,6 +5736,7 @@ mod tests {
                 title: "Claude".into(),
                 permission: None,
                 kind: Some(NoticeKind::Error),
+                escalated: false,
             },
             &[],
         );
@@ -5457,6 +5762,7 @@ mod tests {
                 title: "terraform".into(),
                 permission: None,
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -5501,6 +5807,7 @@ mod tests {
             title: "Task".into(),
             since,
             permission,
+            ..Default::default()
         };
 
         // Non-start statuses do not trigger start.
@@ -5616,6 +5923,7 @@ mod tests {
                     title: "Hold".into(),
                     permission: None,
                     kind: None,
+                    escalated: false,
                 },
                 &[],
             );
@@ -5716,6 +6024,7 @@ mod tests {
                 title: "Task".into(),
                 since: 1_700_000_000,
                 permission: Some(1),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -5880,6 +6189,7 @@ mod tests {
             title: "Task".into(),
             since,
             permission,
+            ..Default::default()
         };
 
         // Pin worker inside post() for pane 1.
@@ -5964,6 +6274,7 @@ mod tests {
             title: "Task".into(),
             since,
             permission: None,
+            ..Default::default()
         };
 
         // Pin worker inside post() for pane 1.
@@ -6051,6 +6362,7 @@ mod tests {
             title: "Task".into(),
             since,
             permission: None,
+            ..Default::default()
         };
 
         // Start pane 1 and pin the worker inside post() before the relay responds.
@@ -6147,5 +6459,373 @@ mod tests {
         assert_eq!(n, 2, "client should have sent a TLS ClientHello");
         // TLS record type 0x16 (Handshake), legacy record version 0x03 (TLS 1.x).
         assert_eq!(header, [0x16, 0x03]);
+    }
+
+    #[test]
+    fn activity_state_populates_git_progress_detail_and_turn_enrichment() {
+        use thurm_proto::{
+            AgentState, AgentStatus, BlockedKind, GitInfo, PaneInfo, ProgramRecord, ProgramState,
+            Progress, ProgressState,
+        };
+
+        let mut info = PaneInfo {
+            id: 4,
+            title: "✳ Fix auth".into(),
+            git: Some(GitInfo {
+                root: "/tmp/repo".into(),
+                branch: "feat/live-activity".into(),
+                added: 142,
+                removed: 38,
+            }),
+            progress: Some(Progress {
+                state: ProgressState::Normal,
+                percent: Some(65),
+            }),
+            agent: Some(AgentState {
+                updated_at_ms: None,
+                status_since_ms: Some(1_800_000_000_000),
+                name: "Claude Code".into(),
+                kind: "claude".into(),
+                status: AgentStatus::Working,
+                session_id: None,
+                message: Some("Claude is running cargo test".into()),
+                turn_ms: None,
+                turns: 3,
+                hooked: true,
+                topic: Some("Polish Live Activity".into()),
+                permission: None,
+            }),
+            ..Default::default()
+        };
+
+        let working = activity_state(&info).unwrap();
+        assert_eq!(working.status, "working");
+        assert_eq!(working.branch.as_deref(), Some("feat/live-activity"));
+        assert_eq!(working.added, Some(142));
+        assert_eq!(working.removed, Some(38));
+        assert_eq!(working.progress, Some(65));
+        assert_eq!(working.progress_state.as_deref(), Some("normal"));
+        assert_eq!(working.turns, Some(3));
+        assert_eq!(working.turn_seconds, None);
+        assert_eq!(working.detail.as_deref(), Some("Running cargo test"));
+        assert_eq!(working.blocked_kind, None);
+
+        // Coalescing: minor progress tick & diff count churn stay same_as; crossing a 25% bucket does not.
+        let mut minor = working.clone();
+        minor.progress = Some(70);
+        minor.added = Some(150);
+        assert!(working.same_as(&minor));
+        let mut milestone = working.clone();
+        milestone.progress = Some(75);
+        assert!(!working.same_as(&milestone));
+
+        // Done status carries turn_seconds and drops active progress.
+        info.agent.as_mut().unwrap().status = AgentStatus::Done;
+        info.agent.as_mut().unwrap().turn_ms = Some(92_400);
+        let done = activity_state(&info).unwrap();
+        assert_eq!(done.status, "done");
+        assert_eq!(done.turn_seconds, Some(92));
+        assert_eq!(done.progress, None);
+        assert_eq!(done.progress_state, None);
+
+        // NeedsInput carries OSC 7501 blocked_kind.
+        info.agent.as_mut().unwrap().status = AgentStatus::NeedsInput;
+        info.programs = vec![ProgramRecord {
+            id: "q".into(),
+            state: ProgramState::Blocked,
+            kind: Some(BlockedKind::Question),
+            progress: None,
+            app: Some("claude".into()),
+            title: None,
+            message: Some("Which database?".into()),
+            seen: false,
+        }];
+        let waiting = activity_state(&info).unwrap();
+        assert_eq!(waiting.status, "needs_input");
+        assert_eq!(waiting.blocked_kind.as_deref(), Some("question"));
+
+        // Permission status never forwards agent.message as detail over the relay.
+        info.agent.as_mut().unwrap().permission = Some(42);
+        info.agent.as_mut().unwrap().message = Some("Bash: rm -rf /tmp/secret".into());
+        let perm = activity_state(&info).unwrap();
+        assert_eq!(perm.status, "permission");
+        assert_eq!(perm.permission, Some(42));
+        assert_eq!(perm.detail, None);
+    }
+
+    #[test]
+    fn activity_post_falls_back_to_minimal_payload_on_400_and_remembers_strict_relay() {
+        use std::io::{Read as _, Write as _};
+
+        let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut conn, _) = ln.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break String::new();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        if raw.len() >= body_start + content_len {
+                            break String::from_utf8_lossy(
+                                &raw[body_start..body_start + content_len],
+                            )
+                            .to_string();
+                        }
+                    }
+                };
+                tx.send(body).unwrap();
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-400-fallback-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+        let dev = Device {
+            device: "d1".into(),
+            relay: format!("http://{addr}"),
+            secret: "s".repeat(32),
+            host: "mac".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        p.register(dev).unwrap();
+        let enriched = ActivityState {
+            agent: "Claude Code".into(),
+            status: "working".into(),
+            title: "Build".into(),
+            since: 1_800_000_000,
+            permission: None,
+            branch: Some("main".into()),
+            added: Some(12),
+            removed: Some(3),
+            progress: Some(50),
+            progress_state: Some("normal".into()),
+            ..Default::default()
+        };
+        p.follow("d1", 1, "aa11".into(), Some(enriched.clone()))
+            .unwrap();
+
+        let first: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+
+        // Subsequent enriched update skips the 400 probe and posts minimal() directly.
+        let mut next = enriched;
+        next.status = "done".into();
+        next.turn_seconds = Some(42);
+        p.agent_changed(1, Some(next), &[]);
+
+        let third: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(first["state"]["branch"], "main");
+        assert_eq!(first["state"]["added"], 12);
+        assert!(second["state"].get("branch").is_none());
+        assert!(second["state"].get("added").is_none());
+        assert_eq!(second["state"]["agent"], "Claude Code");
+        assert_eq!(second["state"]["status"], "working");
+        assert!(third["state"].get("branch").is_none());
+        assert!(third["state"].get("turn_seconds").is_none());
+        assert_eq!(third["state"]["status"], "done");
+
+        p.settle();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escalated_omits_false_on_wire_and_triggers_strict_relay_enrichment() {
+        let dev = Device {
+            device: "d1".into(),
+            relay: "https://relay.example.com".into(),
+            secret: "s".repeat(32),
+            host: "mac".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        let normal = Notice {
+            pane: 1,
+            title: "Claude Code".into(),
+            permission: Some(7),
+            kind: Some(NoticeKind::Permission),
+            escalated: false,
+        };
+        let normal_json: serde_json::Value =
+            serde_json::from_str(&body(&dev, &normal, 1)).unwrap();
+        assert!(
+            normal_json.get("escalated").is_none(),
+            "non-escalated push body must omit `escalated` for older strict relays: {normal_json}"
+        );
+
+        let escalated = Notice {
+            escalated: true,
+            ..normal
+        };
+        let escalated_json: serde_json::Value =
+            serde_json::from_str(&body(&dev, &escalated, 2)).unwrap();
+        assert_eq!(escalated_json["escalated"], true);
+
+        let mut act = ActivityState {
+            agent: "Claude Code".into(),
+            status: "permission".into(),
+            title: "Build".into(),
+            since: 1_800_000_000,
+            permission: Some(7),
+            ..Default::default()
+        };
+        assert!(!act.has_enrichment());
+        let act_plain: serde_json::Value = serde_json::to_value(&act).unwrap();
+        assert!(act_plain.get("escalated").is_none());
+
+        let mut act_esc = act.clone();
+        act_esc.escalated = true;
+        assert!(act_esc.has_enrichment());
+        assert!(!act.same_as(&act_esc));
+        let act_esc_val: serde_json::Value = serde_json::to_value(&act_esc).unwrap();
+        assert_eq!(act_esc_val["escalated"], true);
+
+        let min = act_esc.minimal();
+        assert!(!min.escalated);
+        assert!(!min.has_enrichment());
+        act.escalated = false;
+        assert!(act.same_as(&min));
+    }
+
+    #[test]
+    fn push_post_falls_back_without_escalated_on_400_and_remembers_strict_relay() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break String::new();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        if raw.len() >= body_start + content_len {
+                            break String::from_utf8_lossy(
+                                &raw[body_start..body_start + content_len],
+                            )
+                            .to_string();
+                        }
+                    }
+                };
+                tx.send(body).unwrap();
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-escalated-400-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+        let dev = Device {
+            device: "d1".into(),
+            relay: format!("http://{addr}"),
+            secret: "s".repeat(32),
+            host: "mac".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        p.register(dev).unwrap();
+
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(11),
+                kind: Some(NoticeKind::Permission),
+                escalated: true,
+            },
+            &[],
+        );
+
+        let first: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+
+        // Subsequent escalated notice skips the 400 probe and omits `escalated` immediately.
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(12),
+                kind: Some(NoticeKind::Permission),
+                escalated: true,
+            },
+            &[],
+        );
+        let third: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(first["escalated"], true);
+        assert_eq!(first["permission"], 11);
+        assert!(second.get("escalated").is_none());
+        assert_eq!(second["permission"], 11);
+        assert!(third.get("escalated").is_none());
+        assert_eq!(third["permission"], 12);
+
+        p.settle();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

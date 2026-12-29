@@ -10,6 +10,9 @@ use thurm_proto::{CreatePane, Layout, LayoutNode, PaneId, PaneInfo, Request, Res
 #[derive(Subcommand)]
 pub enum LayoutCmd {
     /// Export the tab that contains this pane. Commands are not copied.
+    ///
+    /// Fails if the tab contains tiled browser or plugin block surfaces. Floating panes and
+    /// floating plugin blocks are omitted with a warning on stderr.
     Export {
         #[arg(long)]
         pane: Option<PaneId>,
@@ -48,8 +51,8 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
                     ids.contains(&pane)
                 })
                 .ok_or("pane is not in the saved layout")?;
-            if !tab.floating.is_empty() {
-                eprintln!("note: floating panes are not part of layout templates");
+            for note in floating_export_notes(tab) {
+                eprintln!("{note}");
             }
             let Response::Panes(panes) = c.request(Request::ListPanes)? else {
                 return Err("unexpected pane list response".into());
@@ -92,6 +95,17 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
                     floating: Vec::new(),
                     floating_hidden: false,
                     pinned: false,
+                    muted: false,
+                    unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
+                    floating_plugin_blocks: Vec::new(),
+                    focused_plugin_block: None,
+                    zoomed_plugin_block: None,
+                    floating_order: Vec::new(),
+                    focused_plugin_block_host: None,
+                    zoomed_plugin_block_host: None,
                 };
                 // Once sent, only a confirmed pre-commit failure permits cleanup.
                 rollback = false;
@@ -130,6 +144,17 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+fn floating_export_notes(tab: &TabLayout) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    if !tab.floating.is_empty() {
+        notes.push("note: floating panes are not part of layout templates");
+    }
+    if !tab.floating_plugin_blocks.is_empty() {
+        notes.push("note: floating plugin blocks are not part of layout templates");
+    }
+    notes
+}
+
 fn export_node(
     node: &LayoutNode,
     infos: &HashMap<PaneId, PaneInfo>,
@@ -145,6 +170,15 @@ fn export_node(
         }
         LayoutNode::Pane { host: Some(_), .. } => {
             return Err("export the layout through its remote daemon".into());
+        }
+        LayoutNode::Browser { .. } => {
+            return Err("layout export does not support browser surfaces".into());
+        }
+        LayoutNode::PluginBlock { .. } => {
+            return Err("layout export does not support plugin block surfaces".into());
+        }
+        LayoutNode::Unknown(_) => {
+            return Err("layout export does not support unknown surfaces".into());
         }
         LayoutNode::Split {
             dir,
@@ -214,5 +248,74 @@ mod tests {
         assert_eq!(cwd.as_deref(), Some("/tmp/project"));
         assert!(command.is_none());
         assert!(export_node(&LayoutNode::local(4), &infos).is_err());
+        let browser = LayoutNode::Browser {
+            id: "b1".into(),
+            url: "http://localhost:5173".into(),
+            title: None,
+            host: None,
+            pane: Some(3),
+        };
+        let err = export_node(&browser, &infos).unwrap_err();
+        assert!(err.contains("browser"), "{err}");
+        let block = LayoutNode::PluginBlock {
+            id: "blk-1".into(),
+            plugin: "plugin:demo".into(),
+            kind: "board".into(),
+            title: "Board".into(),
+            icon: None,
+            host: None,
+            pane: Some(3),
+        };
+        let err = export_node(&block, &infos).unwrap_err();
+        assert!(err.contains("plugin block"), "{err}");
+        let err = export_node(
+            &LayoutNode::Unknown(serde_json::json!({ "type": "future" })),
+            &infos,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown"), "{err}");
+    }
+
+    #[test]
+    fn export_notes_warn_for_floating_plugin_blocks() {
+        let mut tab = TabLayout {
+            title: None,
+            root: LayoutNode::local(1),
+            focused: 1,
+            zoomed: None,
+            handoff: None,
+            wall: None,
+            floating: Vec::new(),
+            floating_hidden: false,
+            pinned: false,
+            muted: false,
+            unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
+            floating_plugin_blocks: vec![thurm_proto::layout::FloatingPluginBlock {
+                id: "blk-f".into(),
+                plugin: "plugin:demo".into(),
+                kind: "notes".into(),
+                title: "Notes".into(),
+                icon: None,
+                host: None,
+                pane: None,
+                frame: [0.1, 0.1, 0.4, 0.4],
+                zoomed: false,
+                minimized: false,
+                chip: None,
+            }],
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
+        };
+        let notes = floating_export_notes(&tab);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("floating plugin blocks"), "{notes:?}");
+        tab.floating_plugin_blocks.clear();
+        assert!(floating_export_notes(&tab).is_empty());
     }
 }

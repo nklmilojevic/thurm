@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import Network
+import QuartzCore
 import CThurm
 
 // Remote workspaces (specs/remote-workspaces.md): `thurmd` on other machines, reached through
@@ -24,10 +25,44 @@ struct RemoteStatus: Sendable {
     var os: String?
     var arch: String?
     var linger: String?
-    /// "ssh" or "tailnet".
+    /// "ssh", "tailnet", "wireguard", "iroh", or "direct".
     var transport: String
     /// For a tailnet host once connected: "node" (Thurm's own Tailscale) or "system".
     var via: String?
+    /// PID of the supervising `ssh` process for an SSH tunnel, when connected.
+    var tunnelPid: UInt64?
+
+    init(
+        name: String,
+        host: String,
+        phase: String,
+        message: String? = nil,
+        socket: String = "",
+        retryAt: Date? = nil,
+        remoteBuild: String? = nil,
+        upgradeAvailable: Bool = false,
+        os: String? = nil,
+        arch: String? = nil,
+        linger: String? = nil,
+        transport: String = "ssh",
+        via: String? = nil,
+        tunnelPid: UInt64? = nil
+    ) {
+        self.name = name
+        self.host = host
+        self.phase = phase
+        self.message = message
+        self.socket = socket
+        self.retryAt = retryAt
+        self.remoteBuild = remoteBuild
+        self.upgradeAvailable = upgradeAvailable
+        self.os = os
+        self.arch = arch
+        self.linger = linger
+        self.transport = transport
+        self.via = via
+        self.tunnelPid = tunnelPid
+    }
 
     init?(json: Any?) {
         guard let d = json as? [String: Any], let name = jsonString(d["name"]) else { return nil }
@@ -44,10 +79,14 @@ struct RemoteStatus: Sendable {
         linger = jsonString(d["linger"])
         transport = jsonString(d["transport"]) ?? "ssh"
         via = jsonString(d["via"])
+        tunnelPid = jsonUInt64(d["tunnel_pid"])
     }
 
     /// How the host is reached, for its details.
     var transportLabel: String {
+        if transport == "direct" { return "Direct SSH / Mosh" }
+        if transport == "wireguard" { return "WireGuard" }
+        if transport == "iroh" { return "Iroh" }
         guard transport == "tailnet" else { return "SSH" }
         switch via {
         case "node": return "Tailscale, through Thurm's own node"
@@ -66,11 +105,21 @@ struct RemoteStatus: Sendable {
     }
 }
 
+/// Validated loopback family for an OAuth callback forward, matching Rust's
+/// `thurm_proto::stream::Loopback`.
+enum CallbackLoopback: String, Equatable, Sendable {
+    case any = "Any"
+    case v4 = "V4"
+    case v6 = "V6"
+}
+
 /// What a cmd-click on a link does, as `policy::link` answers.
 enum LinkAction: Equatable, Sendable {
     case open
     /// Through a forward of `port` from the pane's host.
     case forward(port: Int?)
+    /// External URL carrying an OAuth loopback callback on `(port, at)` from the pane's host.
+    case forwardCallback(port: Int, at: CallbackLoopback = .any)
     case reveal(path: String?)
     case ask
     case copyPath(path: String?)
@@ -81,6 +130,20 @@ enum LinkAction: Equatable, Sendable {
         switch jsonString(d?["action"]) {
         case "open": self = .open
         case "forward": self = .forward(port: jsonInt(d?["port"]))
+        case "forward_callback":
+            if let port = jsonInt(d?["port"]), (1...65535).contains(port) {
+                if let rawAt = d?["at"] {
+                    guard let atStr = jsonString(rawAt), let at = CallbackLoopback(rawValue: atStr) else {
+                        self = .ignore
+                        return
+                    }
+                    self = .forwardCallback(port: port, at: at)
+                } else {
+                    self = .forwardCallback(port: port, at: .any)
+                }
+            } else {
+                self = .ignore
+            }
         case "reveal": self = .reveal(path: jsonString(d?["path"]))
         case "ask": self = .ask
         case "copy_path": self = .copyPath(path: jsonString(d?["path"]))
@@ -166,6 +229,84 @@ struct SleepGapDetector: Sendable {
     }
 }
 
+/// Coalesces rapid duplicate macOS wake notifications (`didWake` + `screensDidWake` often fire
+/// within tens of milliseconds of each other on lid open) so the second notification does not
+/// cancel the in-flight probe/reconnect started by the first, while tracking a short post-wake
+/// window during which a duplicate `.satisfied` `NWPathMonitor` update (same Wi-Fi SSID after
+/// DHCP renewal) can still wake disconnected hosts.
+struct WakeResetCoalescer: Sendable {
+    let wakeCooldown: Duration
+    let postWakePathWindow: Duration
+    private var lastWakeResetAt: ContinuousClock.Instant?
+    private var postWakeDeadline: ContinuousClock.Instant?
+
+    init(
+        wakeCooldown: Duration = .seconds(2),
+        postWakePathWindow: Duration = .seconds(15)
+    ) {
+        self.wakeCooldown = wakeCooldown
+        self.postWakePathWindow = postWakePathWindow
+    }
+
+    /// Returns `true` if a wake-triggered reset should run now. Network-path changes (`isPathChange`)
+    /// always bypass the wake cooldown because a new route supersedes an in-flight dial.
+    mutating func shouldTriggerReset(
+        isPathChange: Bool,
+        now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        if isPathChange {
+            postWakeDeadline = nil
+            return true
+        }
+        if let last = lastWakeResetAt, (now - last) < wakeCooldown {
+            return false
+        }
+        lastWakeResetAt = now
+        postWakeDeadline = now + postWakePathWindow
+        return true
+    }
+
+    /// Returns `true` when we are within the post-wake window and a `.satisfied` path update
+    /// (even with identical interface/gateway on the same Wi-Fi SSID) should wake disconnected hosts.
+    func isInPostWakePathWindow(now: ContinuousClock.Instant = .now) -> Bool {
+        guard let deadline = postWakeDeadline else { return false }
+        return now <= deadline
+    }
+}
+
+/// Snapshot of the active network path used to filter `NWPathMonitor` callbacks so offline
+/// transitions and duplicate satisfied callbacks do not launch doomed connects or abort live ones.
+struct NetworkPathSnapshot: Equatable, Sendable {
+    let satisfied: Bool
+    /// Ordered by Network.framework interface preference so switching preferred route (e.g.
+    /// Wi-Fi <-> Ethernet on the same LAN) is detected even with identical interface sets.
+    let interfaces: [String]
+    let gateways: [String]
+
+    init(satisfied: Bool, interfaces: [String], gateways: [String] = []) {
+        self.satisfied = satisfied
+        self.interfaces = interfaces
+        self.gateways = gateways.sorted()
+    }
+
+    init(_ path: NWPath) {
+        self.satisfied = path.status == .satisfied
+        self.interfaces = path.availableInterfaces.map(\.name)
+        self.gateways = path.gateways.map { String(describing: $0) }.sorted()
+    }
+
+    static func shouldResetOnUpdate(
+        previous: NetworkPathSnapshot?,
+        current: NetworkPathSnapshot
+    ) -> Bool {
+        guard let previous else { return false }
+        guard current.satisfied else { return false }
+        return !previous.satisfied
+            || previous.interfaces != current.interfaces
+            || previous.gateways != current.gateways
+    }
+}
+
 /// Every remote host's state in the app. Main thread only.
 @MainActor
 final class Remotes {
@@ -237,36 +378,75 @@ final class Remotes {
     var handoffErrors: [String: String] = [:]
 
     private var countdown: Timer?
+    /// Latest structured attention error per direct host (e.g. `passphrase_required`,
+    /// `host_key_changed`, `unsafe_agent_socket`) so retry storms halt and UI offers recovery.
+    private(set) var directAttentionErrors: [HostId: DirectHostConnectError] = [:]
+    /// Pending backoff retry tokens exposed for unit verification.
+    private(set) var connectRetries: [HostId: Int] = [:]
     /// Failed connects in a row through a tunnel that is up, and the hosts waiting to retry.
     private var connectFailures: [HostId: Int] = [:]
-    /// The pending retry of each host, by token: a retry superseded by a newer one, or by the
-    /// tunnel going down meanwhile, does nothing.
-    private var connectRetries: [HostId: Int] = [:]
     private var nextRetryToken = 0
     private var pathMonitor: NWPathMonitor?
-    private var sawInitialPath = false
+    private var lastNetworkPath: NetworkPathSnapshot?
     private var started = false
     private var wakeObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var sleepCheckTimer: Timer?
     private var sleepGapDetector = SleepGapDetector()
+    private var wakeCoalescer = WakeResetCoalescer()
+    private var hostBookDelegateProxy: HostBookEventDelegateProxy?
+    private var localConnectionObserver: NSObjectProtocol?
 
     private init() {}
+
+    func attentionError(for host: HostId) -> DirectHostConnectError? {
+        directAttentionErrors[host]
+    }
 
     func start() {
         guard !started else { return }
         started = true
         sleepGapDetector = SleepGapDetector()
+        wakeCoalescer = WakeResetCoalescer()
         reloadHandoffs()
+        Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_start(remoteStatusCallback, nil)
+        if !(Core.shared.delegate is HostBookEventDelegateProxy) {
+            let proxy = HostBookEventDelegateProxy(upstream: Core.shared.delegate)
+            hostBookDelegateProxy = proxy
+            Core.shared.delegate = proxy
+        }
+        localConnectionObserver = NotificationCenter.default.addObserver(
+            forName: Core.localDaemonConnectionDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+                    RemoteHosts.shared.refreshHostBook(syncFromConfig: false)
+                }
+            }
+        }
+        if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+            RemoteHosts.shared.refreshHostBook(syncFromConfig: false)
+        }
         // After sleep or on another network, a tunnel may look alive and be dead: check now
-        // rather than after ssh's keepalive gives up.
+        // rather than after ssh's keepalive gives up. Observe both `didWake` and `screensDidWake`
+        // so lid open after macOS Dark Wake / Power Nap still triggers immediate recovery.
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { _ in
             MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "wake", force: true) }
+        }
+        screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "screen-wake", force: true) }
         }
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -275,39 +455,95 @@ final class Remotes {
         ) { _ in
             MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "active") }
         }
+        lastNetworkPath = nil
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { _ in
+        monitor.pathUpdateHandler = { path in
+            let snapshot = NetworkPathSnapshot(path)
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { Remotes.shared.handlePathUpdate() }
+                MainActor.assumeIsolated { Remotes.shared.handlePathUpdate(snapshot) }
             }
         }
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        monitor.start(queue: DispatchQueue(label: "com.thurm.network-path", qos: .utility))
         pathMonitor = monitor
         syncSleepCheckTimer()
     }
 
-    private func handlePathUpdate() {
-        if !sawInitialPath {
-            sawInitialPath = true
-            return
+    /// Clears pending Swift reconnect backoff timers for hosts not waiting on user attention so
+    /// wake or network recovery reconnects immediately.
+    func clearTransientRetryBackoff() {
+        for host in Array(connectRetries.keys) where directAttentionErrors[host] == nil {
+            connectRetries.removeValue(forKey: host)
         }
-        thurm_remote_kick(nil, true)
-        checkSleepGap(reason: "path")
+        for host in Array(connectFailures.keys) where directAttentionErrors[host] == nil {
+            connectFailures.removeValue(forKey: host)
+        }
     }
 
-    private func checkSleepGap(reason: String, force: Bool = false) {
+    private func handlePathUpdate(_ snapshot: NetworkPathSnapshot) {
+        let previous = lastNetworkPath
+        lastNetworkPath = snapshot
+        if NetworkPathSnapshot.shouldResetOnUpdate(previous: previous, current: snapshot) {
+            checkSleepGap(reason: "path", force: true, isPathChange: true)
+            return
+        }
+        // On wake onto the same Wi-Fi SSID, macOS often emits a duplicate `.satisfied` update with
+        // identical interface/gateway once DHCP/DNS finishes renewing. Wake any host that is still
+        // disconnected without disturbing already-connected hosts.
+        if snapshot.satisfied, wakeCoalescer.isInPostWakePathWindow() {
+            resetDisconnectedHostsAfterWake()
+        }
+    }
+
+    private func resetDisconnectedHostsAfterWake() {
+        let disconnected = statuses.values.filter { s in
+            !Core.shared.isConnected(s.name)
+                && !Core.shared.isConnecting(s.name)
+                && directAttentionErrors[s.name] == nil
+                && !["needs_attention", "not_installed", "upgrade_needed", "disabled", "stopped"]
+                    .contains(s.phase)
+        }
+        guard !disconnected.isEmpty else { return }
+        thurm_iroh_network_change()
+        for s in disconnected {
+            connectRetries.removeValue(forKey: s.name)
+            connectFailures.removeValue(forKey: s.name)
+            thurm_remote_reset(s.name)
+        }
+    }
+
+    private func checkSleepGap(reason: String, force: Bool = false, isPathChange: Bool = false) {
         let gap = sleepGapDetector.check()
         guard force || gap != nil else { return }
+        guard wakeCoalescer.shouldTriggerReset(isPathChange: isPathChange) else { return }
         if let gap {
             tlog("sleep gap detected (\(reason)): \(gap)")
         }
-        thurm_remote_kick(nil, true)
+        clearTransientRetryBackoff()
+        thurm_iroh_network_change()
+        thurm_remote_reset(nil)
+        Core.shared.wakeDirectHosts()
+        probeConnectedRemotes(reason: reason)
+    }
+
+    private func probeConnectedRemotes(reason: String) {
         for host in Core.shared.connectedRemotes {
             let epoch = Core.shared.connectionEpoch(for: host)
-            Core.shared.requestAsync(object: "Ping", host: host, timeout: 4) { resp in
+            let start = CACurrentMediaTime()
+            Core.shared.requestAsync(object: "Ping", host: host, timeout: 3) { resp in
+                let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+                let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
+                DiagnosticsCollector.shared.recordRPC(
+                    host: host, method: "Ping", durationMs: elapsedMs,
+                    isError: !ok,
+                    summary: ok ? "\(reason)-check ok" : "\(reason)-check failed"
+                )
                 guard Core.shared.isConnected(host),
                       Core.shared.connectionEpoch(for: host) == epoch
                 else { return }
+                DiagnosticsCollector.shared.recordNetworkSample(
+                    host: host, state: ok ? .connected : .reconnecting,
+                    rttMs: ok ? elapsedMs : nil, isError: !ok
+                )
                 if resp == nil {
                     Remotes.shared.connectionLost(host)
                 }
@@ -331,9 +567,23 @@ final class Remotes {
 
     func stop() {
         started = false
+        if let proxy = hostBookDelegateProxy {
+            if Core.shared.delegate === proxy {
+                Core.shared.delegate = proxy.upstream
+            }
+            hostBookDelegateProxy = nil
+        }
+        if let obs = localConnectionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            localConnectionObserver = nil
+        }
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
+        }
+        if let obs = screenWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            screenWakeObserver = nil
         }
         if let obs = activeObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -350,21 +600,44 @@ final class Remotes {
 
     func configChanged() {
         guard started else { return }
+        Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_sync()
         let names = Set(SessionManager.shared.config.remoteNames)
-        for host in statuses.keys where !names.contains(host) {
+        reconcileRemovedHosts(remainingNames: names, configLoadError: SessionManager.shared.config.loadError)
+        syncCountdown()
+        syncSleepCheckTimer()
+        RemoteHosts.shared.handleLocalConfigChanged()
+        RemoteHosts.shared.reload()
+        Notices.shared.refresh()
+    }
+
+    func reconcileRemovedHosts(remainingNames: Set<HostId>, configLoadError: String?) {
+        for host in statuses.keys where !remainingNames.contains(host) {
             statuses.removeValue(forKey: host)
             // A host added again under this name starts afresh (its pending retry does nothing).
             connectRetries[host] = nil
             connectFailures[host] = nil
+            directAttentionErrors.removeValue(forKey: host)
+            Core.shared.setDirectHost(host, isDirect: false)
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
+            if configLoadError == nil {
+                AgentMediaLoader.shared.purgeHost(host)
+                AgentStreamStore.shared.discardTerminalDrafts(for: host)
+                AgentPromptQueue.shared.clearHost(host)
+            }
+            HandoffCoordinator.shared.refreshFromSession()
             Core.shared.clearRetained(host: host)
         }
-        syncCountdown()
-        syncSleepCheckTimer()
-        RemoteHosts.shared.reload()
-        Notices.shared.refresh()
+    }
+
+    func setStatusForTesting(_ status: RemoteStatus?, for host: HostId) {
+        statuses[host] = status
+    }
+
+    func handleStatusForTesting(_ json: Any?) {
+        statusChanged(json)
     }
 
     func phaseLabel(_ host: HostId) -> String {
@@ -383,10 +656,76 @@ final class Remotes {
         let before = statuses[s.name]
         statuses[s.name] = s
         let host = s.name
-        if s.phase == "connected" {
+        Core.shared.setDirectHost(host, isDirect: s.transport == "direct")
+        let transport = TransportKind(remoteTransport: s.transport)
+        let healthState: ConnectionHealthState = s.phase == "connected"
+            ? .connected
+            : ((s.phase == "connecting" || s.phase == "reconnecting") ? .reconnecting : .disconnected)
+        if before?.phase != s.phase {
+            let phaseErr = ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase)
+            DiagnosticsCollector.shared.recordEvent(
+                direction: .event, host: host, kind: "RemoteStatus",
+                isError: phaseErr, summary: "phase=\(s.phase) transport=\(s.transport)"
+            )
+            DiagnosticsCollector.shared.recordNetworkSample(host: host, transport: transport, state: healthState)
+        }
+        if s.transport == "direct" {
+            switch s.phase {
+            case "connected":
+                directAttentionErrors.removeValue(forKey: host)
+                if !Core.shared.isConnected(host), !Core.shared.isConnecting(host), connectRetries[host] == nil {
+                    connectDirectHost(host)
+                }
+            case "connecting":
+                if Core.shared.isConnected(host) {
+                    connectionLost(host, kickSupervisor: false)
+                }
+            case "needs_attention":
+                connectRetries[host] = nil
+                connectFailures[host] = nil
+                if directAttentionErrors[host] == nil, !Core.shared.isConnecting(host), let msg = s.message {
+                    directAttentionErrors[host] = DirectHostConnectError(
+                        kind: .authFailed,
+                        message: msg,
+                        fingerprint: nil,
+                        url: nil
+                    )
+                }
+                if Core.shared.isConnected(host) {
+                    connectionLost(host, kickSupervisor: false)
+                }
+            case "disabled", "stopped":
+                connectRetries[host] = nil
+                directAttentionErrors.removeValue(forKey: host)
+                if Core.shared.isConnected(host) {
+                    connectionLost(host, kickSupervisor: false)
+                } else if Core.shared.isConnecting(host) {
+                    Core.shared.disconnect(host)
+                    HandoffCoordinator.shared.refreshFromSession()
+                }
+            default:
+                if Core.shared.isConnected(host) {
+                    connectionLost(host, kickSupervisor: Self.shouldKickOnDirectStatusDrop(phase: s.phase))
+                }
+            }
+        } else if s.phase == "connected" {
+            // If the supervisor seamlessly replaced the underlying SSH tunnel process, drop any
+            // stale client attached to the old tunnel so we reconnect immediately to the new one.
+            if Core.shared.isConnected(host),
+               let oldPid = before?.tunnelPid,
+               let newPid = s.tunnelPid,
+               oldPid != newPid {
+                connectionLost(host, kickSupervisor: false)
+            }
             if !Core.shared.isConnected(host), connectRetries[host] == nil {
                 let targetSocket = s.socket
+                let connectStart = CACurrentMediaTime()
                 Core.shared.connectRemoteAsync(host, socket: targetSocket) { err in
+                    let elapsedMs = max(0, (CACurrentMediaTime() - connectStart) * 1000)
+                    DiagnosticsCollector.shared.recordRPC(
+                        host: host, method: "ConnectRemote", durationMs: elapsedMs,
+                        isError: err != nil, summary: err == nil ? "connected" : "failed"
+                    )
                     let remotes = Remotes.shared
                     guard remotes.statuses[host]?.phase == "connected",
                           remotes.statuses[host]?.socket == targetSocket,
@@ -395,6 +734,9 @@ final class Remotes {
                     if let err {
                         remotes.connectFailed(host, err)
                     } else {
+                        DiagnosticsCollector.shared.recordNetworkSample(
+                            host: host, transport: transport, state: .connected, rttMs: elapsedMs
+                        )
                         SessionManager.shared.remoteConnected(host)
                         remotes.updateOverlays(host)
                         remotes.syncCountdown()
@@ -410,13 +752,17 @@ final class Remotes {
             // down and up, which must not start the backoff over.
             connectRetries[host] = nil
             if Core.shared.isConnected(host) {
-                connectionLost(host)
+                connectionLost(host, kickSupervisor: false)
             } else if Core.shared.isConnecting(host) {
                 Core.shared.disconnect(host)
+                HandoffCoordinator.shared.refreshFromSession()
             }
         }
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
             tlog("\(host): \(s.label): \(s.message ?? "")")
+        }
+        if SessionManager.isTerminalRemoteReconciliationStatus(s) {
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
         }
         updateOverlays(host)
         syncCountdown()
@@ -426,29 +772,191 @@ final class Remotes {
         Notices.shared.refresh()
     }
 
+    func connectDirectHost(_ host: HostId, passphrase: String? = nil) {
+        if passphrase != nil {
+            connectRetries[host] = nil
+            connectFailures[host] = nil
+            directAttentionErrors.removeValue(forKey: host)
+        }
+        let connectStart = CACurrentMediaTime()
+        Core.shared.connectDirectAsync(host, passphrase: passphrase) { err in
+            let elapsedMs = max(0, (CACurrentMediaTime() - connectStart) * 1000)
+            DiagnosticsCollector.shared.recordRPC(
+                host: host, method: "ConnectDirect", durationMs: elapsedMs,
+                isError: err != nil, summary: err == nil ? "connected" : (err?.kind.rawValue ?? "failed")
+            )
+            let remotes = Remotes.shared
+            let phase = remotes.statuses[host]?.phase
+            guard phase != "disabled", phase != "stopped", remotes.connectRetries[host] == nil else {
+                if err == nil {
+                    Core.shared.disconnect(host)
+                }
+                return
+            }
+            if let err {
+                remotes.connectDirectFailed(host, err)
+            } else {
+                remotes.directAttentionErrors.removeValue(forKey: host)
+                remotes.connectFailures[host] = nil
+                remotes.connectRetries[host] = nil
+                if var st = remotes.statuses[host] {
+                    st.phase = "connected"
+                    st.message = nil
+                    remotes.statuses[host] = st
+                }
+                DiagnosticsCollector.shared.recordNetworkSample(
+                    host: host, transport: .direct, state: .connected, rttMs: elapsedMs
+                )
+                SessionManager.shared.remoteConnected(host)
+                remotes.updateOverlays(host)
+                remotes.syncCountdown()
+                RemoteHosts.shared.reload()
+                SessionManager.shared.refreshSidebars()
+                Notices.shared.refresh()
+            }
+        }
+    }
+
     func markConnected(_ host: HostId) {
         connectFailures[host] = nil
+        directAttentionErrors.removeValue(forKey: host)
+    }
+
+    func clearRetryState(_ host: HostId) {
+        connectRetries[host] = nil
+        connectFailures[host] = nil
+        directAttentionErrors.removeValue(forKey: host)
+    }
+
+    /// Direct hosts in `Offline` (reported as `reconnecting`) do not retry on their own and need
+    /// the non-restarting kick to transition back to `Ready`; other non-connected phases must not.
+    static func shouldKickOnDirectStatusDrop(phase: String) -> Bool {
+        phase == "reconnecting"
     }
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
-    func connectionLost(_ host: HostId) {
+    func connectionLost(_ host: HostId, kickSupervisor: Bool = true) {
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .event, host: host, kind: "Disconnected",
+            isError: true, summary: "connection lost"
+        )
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host, state: .reconnecting, incrementReconnect: true
+        )
+        let isDirect = Core.shared.isDirectHost(host)
         SessionManager.shared.clipboardSpool.cancel(host: host)
+        PendingPermissionStore.shared.evictHost(host)
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
+        HandoffCoordinator.shared.refreshFromSession()
         SessionManager.shared.remotePortsUnknown(host)
+        BringToMiddleCoordinator.shared.refresh()
         updateOverlays(host)
         syncCountdown()
         SessionManager.shared.refreshSidebars()
-        // The tunnel may still look alive; have it checked and replaced now.
-        thurm_remote_kick(host, true)
+        guard kickSupervisor else { return }
+        if isDirect {
+            // Never clear NeedsAttention automatically after a drop; transient drops kick with restart = false.
+            if statuses[host]?.phase != "needs_attention" {
+                thurm_remote_kick(host, false)
+            }
+        } else {
+            // The tunnel may still look alive; have it checked and replaced now.
+            thurm_remote_kick(host, true)
+        }
+    }
+
+    /// Handles a failed `connectDirectAsync` attempt. Attention-class failures (`unknown_host_key`,
+    /// `host_key_changed`, `passphrase_required`, `auth_failed`, etc.) halt retry storms immediately;
+    /// transient network failures schedule bounded backoff and kick with `restart = false`.
+    func connectDirectFailed(
+        _ host: HostId,
+        _ err: DirectHostConnectError,
+        scheduleRetry: ((HostId, TimeInterval, Int) -> Void)? = nil
+    ) {
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .event, host: host, kind: "ConnectDirectFailed",
+            isError: true, summary: err.kind.requiresAttention ? "needs_attention:\(err.kind.rawValue)" : "retry scheduled"
+        )
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host,
+            transport: .direct,
+            state: err.kind.requiresAttention ? .disconnected : .reconnecting,
+            incrementReconnect: !err.kind.requiresAttention
+        )
+        SessionManager.shared.resetRemoteLayoutState(for: host)
+        Core.shared.disconnect(host)
+        HandoffCoordinator.shared.refreshFromSession()
+        SessionManager.shared.remotePortsUnknown(host)
+
+        if err.kind.requiresAttention {
+            directAttentionErrors[host] = err
+            connectRetries.removeValue(forKey: host)
+            connectFailures.removeValue(forKey: host)
+            if var s = statuses[host] {
+                s.phase = "needs_attention"
+                s.message = err.message
+                statuses[host] = s
+            } else {
+                statuses[host] = RemoteStatus(
+                    name: host,
+                    host: host,
+                    phase: "needs_attention",
+                    message: err.message,
+                    transport: "direct"
+                )
+            }
+            tlog("direct host \(host) needs attention (\(err.kind.rawValue)): \(err.message)")
+            updateOverlays(host)
+            syncCountdown()
+            RemoteHosts.shared.reload()
+            SessionManager.shared.refreshSidebars()
+            SessionManager.shared.noteRemoteReconciliationFailed(host)
+            return
+        }
+
+        directAttentionErrors.removeValue(forKey: host)
+        let failures = (connectFailures[host] ?? 0) + 1
+        connectFailures[host] = failures
+        let delay = min(60, pow(2, Double(failures - 1)))
+        nextRetryToken += 1
+        let token = nextRetryToken
+        connectRetries[host] = token
+        tlog("connecting to direct host \(host): \(err.message); again in \(Int(delay)) s")
+        updateOverlays(host)
+        RemoteHosts.shared.reload()
+        SessionManager.shared.refreshSidebars()
+        if let scheduleRetry {
+            scheduleRetry(host, delay, token)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    guard Remotes.shared.connectRetries[host] == token else { return }
+                    Remotes.shared.connectRetries[host] = nil
+                    thurm_remote_kick(host, false)
+                }
+            }
+        }
     }
 
     /// Connecting to `host`'s daemon through a tunnel that is up failed (or its panes could not
     /// be listed): try again after a growing delay, not straight away, which against a daemon
     /// this build cannot talk to would loop on the main thread.
-    func connectFailed(_ host: HostId, _ why: String) {
+    func connectFailed(
+        _ host: HostId,
+        _ why: String,
+        scheduleRetry: ((HostId, TimeInterval, Int) -> Void)? = nil
+    ) {
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .event, host: host, kind: "ConnectFailed",
+            isError: true, summary: "retry scheduled"
+        )
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host, state: .reconnecting, incrementReconnect: true
+        )
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
+        HandoffCoordinator.shared.refreshFromSession()
         SessionManager.shared.remotePortsUnknown(host)
         let failures = (connectFailures[host] ?? 0) + 1
         connectFailures[host] = failures
@@ -459,11 +967,15 @@ final class Remotes {
         tlog("connecting to \(host) through its tunnel: \(why); again in \(Int(delay)) s")
         updateOverlays(host)
         SessionManager.shared.refreshSidebars()
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            MainActor.assumeIsolated {
-                guard Remotes.shared.connectRetries[host] == token else { return }
-                Remotes.shared.connectRetries[host] = nil
-                thurm_remote_kick(host, true)
+        if let scheduleRetry {
+            scheduleRetry(host, delay, token)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    guard Remotes.shared.connectRetries[host] == token else { return }
+                    Remotes.shared.connectRetries[host] = nil
+                    thurm_remote_kick(host, true)
+                }
             }
         }
     }
@@ -648,9 +1160,9 @@ final class Remotes {
     /// Ends the modal session of `window`, once it is the one in front.
     private static func abortWhenFront(_ window: NSWindow) {
         // Answered or closed meanwhile: nothing to end.
-        guard window.isVisible, NSApp.modalWindow != nil else { return }
-        if NSApp.modalWindow === window {
-            NSApp.abortModal()
+        guard window.isVisible, NSApp?.modalWindow != nil else { return }
+        if NSApp?.modalWindow === window {
+            NSApp?.abortModal()
             return
         }
         let retry = Timer(timeInterval: 0.5, repeats: false) { _ in
@@ -845,7 +1357,7 @@ extension SessionManager {
     // MARK: Connecting
 
     private func isCurrentConnection(_ host: HostId, epoch: Int) -> Bool {
-        Core.shared.isConnected(host) && Core.shared.connectionEpoch(for: host) == epoch
+        isSessionHostConnected(host) && sessionLinkTransport.connectionEpoch(host) == epoch
     }
 
     /// Joins the parallel `ListPanes` and `GetLayoutVersioned`/`GetLayout` connect queries.
@@ -857,62 +1369,124 @@ extension SessionManager {
         var layoutDone = false
     }
 
+    static let directCreatePaneTimeout: TimeInterval = 35
+
+    static func shouldShowGonePanesToast(gone: Int, isDirectHost: Bool, fetchedCount: Int) -> Bool {
+        gone > 0 && !(isDirectHost && fetchedCount == 0)
+    }
+
+    static func paletteEligibleDaemonHosts(
+        connectedRemotes: [HostId],
+        isDirect: (HostId) -> Bool
+    ) -> [HostId] {
+        connectedRemotes.filter { !isDirect($0) }
+    }
+
+    static func shouldShowForwardPortInPalette(
+        focusedHost: HostId,
+        connectedRemotes: [HostId],
+        isDirect: (HostId) -> Bool
+    ) -> Bool {
+        if focusedHost != localHost {
+            return !isDirect(focusedHost)
+        }
+        return connectedRemotes.contains { !isDirect($0) }
+    }
+
     /// `host` connected (again): its panes attach, its layout reconciles (splits, floating cards,
     /// tabs, workspaces), vanished panes close with a notice, truly orphaned panes open as new
     /// tabs in its workspace, and the current agent state shows (no missed notifications are replayed).
     func remoteConnected(_ host: HostId) {
         let epoch = Core.shared.connectionEpoch(for: host)
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        reconcilingRemoteEpochs[host] = epoch
+        Extensions.shared.connected(host: host)
         sendAppearance(to: host)
         resetRemoteLayoutState(for: host)
-        remoteLayoutStates[host] = RemoteLayoutSyncState(fetchInFlight: true)
-        let versioned = Core.shared.hasCapability(host, "layout-sync")
+        let isDirect = Core.shared.isDirectHost(host)
+        if !isDirect {
+            remoteLayoutStates[host] = RemoteLayoutSyncState(fetchInFlight: true)
+        }
+        let versioned = !isDirect && Core.shared.hasCapability(host, "layout-sync")
         let barrier = RemoteConnectBarrier()
 
         let maybeFinish: @MainActor () -> Void = { [weak self] in
             guard let self, barrier.panesDone, barrier.layoutDone else { return }
             guard self.isCurrentConnection(host, epoch: epoch) else {
+                if self.reconcilingRemoteEpochs[host] == epoch {
+                    self.reconcilingRemoteEpochs.removeValue(forKey: host)
+                }
                 self.remoteLayoutStates[host]?.fetchInFlight = false
                 self.remoteLayoutStates[host]?.pendingExternalSync = false
                 return
             }
             self.remoteLayoutStates[host]?.fetchInFlight = false
-            guard let v = JSON.variant(barrier.panesResp), ["Panes", "PanesWithActivity"].contains(v.name),
+            guard let v = JSON.variant(barrier.panesResp), PaneInfo.listVariantNames.contains(v.name),
                   let list = v.payload as? [Any]
             else {
+                if self.reconcilingRemoteEpochs[host] == epoch {
+                    self.reconcilingRemoteEpochs.removeValue(forKey: host)
+                }
                 self.resetRemoteLayoutState(for: host)
                 Remotes.shared.connectFailed(host, "its panes could not be listed")
                 return
             }
             Remotes.shared.markConnected(host)
+            TodoStore.shared.syncAll(host: host)
             let fetched = list.compactMap { PaneInfo(json: $0, host: host) }
-            let remoteLayout = self.parseRemoteLayoutResponse(barrier.layoutResp, versioned: versioned)
+            let remoteLayout = isDirect ? nil : self.parseRemoteLayoutResponse(barrier.layoutResp, versioned: versioned)
             self.finishRemoteConnected(host, epoch: epoch, fetched: fetched, remoteLayout: remoteLayout)
         }
 
+        let panesStart = CACurrentMediaTime()
         Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { resp in
+            let elapsedMs = max(0, (CACurrentMediaTime() - panesStart) * 1000)
+            let ok = JSON.variant(resp).map { PaneInfo.listVariantNames.contains($0.name) } ?? false
+            DiagnosticsCollector.shared.recordRPC(
+                host: host, method: "ListPanes", durationMs: elapsedMs,
+                isError: !ok, summary: ok ? "ok" : "failed"
+            )
+            DiagnosticsCollector.shared.recordNetworkSample(
+                host: host, state: ok ? .connected : .reconnecting,
+                rttMs: ok ? elapsedMs : nil, isError: !ok
+            )
             barrier.panesResp = resp
             barrier.panesDone = true
             maybeFinish()
         }
+        if isDirect {
+            barrier.layoutDone = true
+            return
+        }
+        let layoutMethod = versioned ? "GetLayoutVersioned" : "GetLayout"
+        let layoutStart = CACurrentMediaTime()
         Core.shared.requestAsync(
-            object: versioned ? "GetLayoutVersioned" : "GetLayout",
+            object: layoutMethod,
             host: host,
             timeout: 5
         ) { resp in
+            let elapsedMs = max(0, (CACurrentMediaTime() - layoutStart) * 1000)
+            let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
+            DiagnosticsCollector.shared.recordRPC(
+                host: host, method: layoutMethod, durationMs: elapsedMs,
+                isError: !ok, summary: ok ? "ok" : "failed"
+            )
             barrier.layoutResp = resp
             barrier.layoutDone = true
             maybeFinish()
         }
     }
 
-    private func finishRemoteConnected(
+    func finishRemoteConnected(
         _ host: HostId,
         epoch: Int,
         fetched: [PaneInfo],
-        remoteLayout: (layout: Layout, rev: UInt64?)?
+        remoteLayout: (layout: Layout, rev: UInt64?)?,
+        isDirectHost: Bool? = nil
     ) {
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        let isDirect = isDirectHost ?? Core.shared.isDirectHost(host)
+        let liveCoreConnected = Core.shared.isConnected(host)
         // Closes queued while it was away. They apply to the pane still running the process
         // it had, or restored from the daemon's session (same number, a new shell); any other
         // pane under that number is a new one and the close is dropped. One the daemon doesn't
@@ -943,10 +1517,12 @@ extension SessionManager {
         let infos = fetched.filter { !isClosed($0) }
         // Its forwards learn which panes it has: a host back with no pane sends no port list,
         // and a forward listed before would otherwise never close on its own.
-        let paneNumbers = infos.map { NSNumber(value: $0.id) }
-        let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
-        DispatchQueue.global(qos: .utility).async {
-            _ = Core.shared.remoteCallRaw(hostPanesJSON)
+        if !isDirect && liveCoreConnected {
+            let paneNumbers = infos.map { NSNumber(value: $0.id) }
+            let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
+            DispatchQueue.global(qos: .utility).async {
+                _ = Core.shared.remoteCallRaw(hostPanesJSON)
+            }
         }
         let listed = Set(infos.map(\.key))
         for key in panes.keys where key.host == host && !listed.contains(key) {
@@ -971,6 +1547,8 @@ extension SessionManager {
             if panes[info.key] == nil { panes[info.key] = info }
             paneInfoUpdated(info)
         }
+        AgentStreamStore.shared.noteHostResynced(host)
+        PendingPermissionStore.shared.syncFromPanes(infos, hostFilter: host)
         if let remoteLayout {
             reconcileRemoteLayout(remoteLayout.layout, revision: remoteLayout.rev, host: host, livePanes: listed)
             if !toClose.isEmpty {
@@ -981,43 +1559,68 @@ extension SessionManager {
             view.setOffline(nil)
             view.resubscribe()
         }
+        BrowserManager.shared.remoteReconnected(host)
+        for t in liveTabs {
+            for pane in t.content.chatPanes where pane.host == host {
+                AgentStreamStore.shared.subscribe(pane)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for pane in tab.content.chatPanes where pane.host == host {
+                    AgentStreamStore.shared.subscribe(pane)
+                }
+            }
+        }
         // Panes the layout doesn't know about: new tabs in the host's workspace.
         var known = Set(liveTabs.flatMap { $0.content.paneIds })
         known.formUnion(workspaces.flatMap { $0.hiddenTabs.flatMap { $0.panes } })
         let unknown = infos.filter { !known.contains($0.key) }.map(\.key).sorted { $0.id < $1.id }
         if !unknown.isEmpty { adoptRemotePanes(unknown, host: host) }
 
-        Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
-            guard let self, self.isCurrentConnection(host, epoch: epoch),
-                  let v = JSON.variant(resp), v.name == "AgentPresets",
-                  let list = v.payload as? [[String: Any]]
-            else { return }
-            Remotes.shared.presets[host] = list.compactMap { p in
-                jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
+        if liveCoreConnected {
+            Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+                guard let self, self.isCurrentConnection(host, epoch: epoch),
+                      let v = JSON.variant(resp), v.name == "AgentPresets",
+                      let list = v.payload as? [[String: Any]]
+                else { return }
+                Remotes.shared.presets[host] = list.compactMap { p in
+                    jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
+                }
             }
         }
-        if gone > 0 {
+        if Self.shouldShowGonePanesToast(
+            gone: gone,
+            isDirectHost: isDirect,
+            fetchedCount: fetched.count
+        ) {
             currentController?.content.focusedView?.showToast(
                 "\(gone) \(gone == 1 ? "pane" : "panes") on \(host) ended while it was away", duration: 5)
         }
+        // Drain queued deep links AFTER pane placement AND the gone-panes notice so an explicit
+        // user link open targeting a vanished pane keeps its own failure notice visible.
+        noteRemoteReconciliationCompleted(host, epoch: epoch)
+        BringToMiddleCoordinator.shared.refresh()
         // Just added (here or with `thurm remote add`) and empty: a first workspace on it, so it
         // shows in the sidebar. Taken once it has its shell, or once the host shows it has
         // panes or a workspace already: an empty host that connects again gets none, and one
         // whose first shell couldn't be made gets another try.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
-            guard wasAdded else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
-                    let empty = !self.panes.keys.contains(where: { $0.host == host })
-                        && !self.workspaces.contains(where: { $0.host == host })
-                    if !empty {
-                        DispatchQueue.global(qos: .utility).async {
-                            _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+        if liveCoreConnected {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
+                guard wasAdded else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
+                        let empty = !self.panes.keys.contains(where: { $0.host == host })
+                            && !self.workspaces.contains(where: { $0.host == host })
+                        if !empty {
+                            DispatchQueue.global(qos: .utility).async {
+                                _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+                            }
+                        } else {
+                            self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                         }
-                    } else {
-                        self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                     }
                 }
             }
@@ -1042,7 +1645,8 @@ extension SessionManager {
         let size = currentController.map { gridSize(forPoints: $0.content.bounds.size) }
             ?? (cols: config.columns, rows: config.rows)
         let payload = createPanePayload(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host)
-        Core.shared.requestAsync(object: payload, host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+        let timeout = Core.shared.isDirectHost(host) ? SessionManager.directCreatePaneTimeout : Core.mainThreadTimeout
+        Core.shared.requestAsync(object: payload, host: host, timeout: timeout) { [weak self] resp in
             guard let self, self.isCurrentConnection(host, epoch: epoch),
                   let v = JSON.variant(resp), v.name == "PaneCreated",
                   let body = v.payload as? [String: Any], let id = jsonUInt64(body["pane"])
@@ -1057,7 +1661,7 @@ extension SessionManager {
             Core.shared.requestAsync(object: ["PaneInfo": ["pane": key.number]], host: host,
                                      timeout: Core.mainThreadTimeout) { [weak self] infoResp in
                 guard let self, self.isCurrentConnection(host, epoch: epoch),
-                      let iv = JSON.variant(infoResp), ["PaneInfo", "PaneActivity"].contains(iv.name),
+                      let iv = JSON.variant(infoResp), PaneInfo.singleVariantNames.contains(iv.name),
                       let info = PaneInfo(json: iv.payload, host: host)
                 else { return }
                 self.paneInfoUpdated(info)
@@ -1111,29 +1715,58 @@ extension SessionManager {
 
     // MARK: Links
 
-    /// Cmd-click on a link (`policy::link`): web and mail links open; other schemes ask; file://
-    /// paths are revealed in Finder for this Mac's panes, and offered for copying for a remote
-    /// pane (they are the host's), never opened. A remote pane's link to its own localhost opens
-    /// through a forward of that port.
-    func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?) {
+    /// Opens a link clicked in `pane`. By default (`preferLeaf == false`, `Cmd+click`), HTTP(S)
+    /// links open in the default browser (remote localhost links via a port forward) and local
+    /// `file://` links reveal in Finder. When `preferLeaf == true` (`Cmd+Option+click` or
+    /// "Open in Leaf") and Leaf is active on `pane`'s host, web links open in Leaf's website view
+    /// (`leaf.browser`, or `leaf.pr` for GitHub PRs/issues, falling back to `leaf.open`), local
+    /// regular files open in Leaf, local directories reveal in Finder, explicit trailing-`/` remote
+    /// directory links keep the copy/download dialog, and other remote `file://` links are handed
+    /// to `leaf.open`.
+    func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = false) {
+        guard !TerminalURLPolicy.hasUnsafeURLScalars(url) else { return }
         var call: [String: Any] = ["op": "link", "url": url.absoluteString]
         if pane.isRemote { call["host"] = pane.host }
+        let hasLeafAction: (String) -> Bool = { Extensions.shared.hasAction($0, on: pane.host) }
         switch LinkAction(json: Core.shared.remoteCall(call)) {
         case .open:
-            NSWorkspace.shared.open(url)
+            if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                TerminalURLRouter.shared.open(url, sourceHost: pane.isRemote ? pane.host : nil)
+            }
         case .forward:
-            openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
+            if preferLeaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
+            }
+        case .forwardCallback(let port, let at):
+            if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                openWithCallbackForward(host: pane.host, port: port, at: at, url: url, from: view(for: pane))
+            }
         case .reveal(let path):
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path ?? url.path)])
+            let filePath = path ?? url.path
+            let fileURL = URL(fileURLWithPath: filePath)
+            let isRegularFile = (try? fileURL.resolvingSymlinksInPath()
+                .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            if preferLeaf, isRegularFile,
+               let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            }
         case .ask:
-            let alert = NSAlert()
-            alert.messageText = pane.isRemote ? "Open this link from \(pane.host)?" : "Open this link?"
-            alert.informativeText = url.absoluteString
-            alert.addButton(withTitle: "Open")
-            alert.addButton(withTitle: "Cancel")
-            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+            TerminalURLRouter.shared.open(url, sourceHost: pane.isRemote ? pane.host : nil)
         case .copyPath(let path):
             let path = path ?? url.path
+            if preferLeaf, !url.hasDirectoryPath,
+               let action = LeafViewer.fileAction(path: path, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+                return
+            }
             let transfers = Core.shared.canTransfer(pane.host)
             let alert = NSAlert()
             alert.messageText = "This is a file on \(pane.host)"
@@ -1161,6 +1794,15 @@ extension SessionManager {
         }
     }
 
+    /// Runs a Leaf plugin action directly on `pane`'s daemon host.
+    func runLeafAction(_ action: LeafViewer.Action, on pane: PaneKey) {
+        let targetView = view(for: pane) ?? currentController?.content.focusedView
+        Extensions.shared.run(action.name, args: action.argsJSON, pane: pane.id, noPane: false,
+                              host: pane.host) { error in
+            if let error { targetView?.showToast("\(action.name): \(error)", duration: 5) }
+        }
+    }
+
     /// Copies the file at `path` on `pane`'s host into ~/Downloads (under a free name), and
     /// shows it in Finder.
     func downloadRemoteFile(_ path: String, from pane: PaneKey) {
@@ -1174,7 +1816,10 @@ extension SessionManager {
         var items: [CommandPalette.Item] = []
         let c = currentController
         if let c, !c.isQuick, c.host == localHost, let root = panes[c.focusedPane]?.git?.root {
-            for host in Core.shared.connectedRemotes {
+            for host in Self.paletteEligibleDaemonHosts(
+                connectedRemotes: Core.shared.connectedRemotes,
+                isDirect: { Core.shared.isDirectHost($0) }
+            ) {
                 items.append(CommandPalette.Item(title: "Hand Off to \(host)…",
                                                  detail: (root as NSString).lastPathComponent) {
                     SessionManager.shared.showHandoffPicker(host: host, repo: root)
@@ -1189,10 +1834,17 @@ extension SessionManager {
         }
         for host in config.remoteNames where !Core.shared.isConnected(host) {
             items.append(CommandPalette.Item(title: "Reconnect to \(host)", detail: Remotes.shared.phaseLabel(host)) {
-                thurm_remote_kick(host, true)
+                Remotes.shared.clearRetryState(host)
+                thurm_remote_reset(host)
             })
         }
-        if forwardHost != .none {
+        let focusedHost = c?.focusedPane.host ?? currentHost
+        if forwardHost != .none,
+           Self.shouldShowForwardPortInPalette(
+               focusedHost: focusedHost,
+               connectedRemotes: Core.shared.connectedRemotes,
+               isDirect: { Core.shared.isDirectHost($0) }
+           ) {
             items.append(CommandPalette.Item(title: "Forward Port…", detail: "open a remote host's port on this Mac") {
                 SessionManager.shared.showForwardPortPicker()
             })
@@ -1391,6 +2043,7 @@ extension SessionManager {
 
     /// Installs this build on `host` and upgrades its daemon in place, asking first.
     func installOnRemote(_ host: HostId) {
+        guard !Core.shared.isDirectHost(host) else { return }
         let bins: Any = Core.helpersPath ?? NSNull()
         let requestJSON = JSON.encode(["op": "plan", "name": host, "bins": bins])
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1416,7 +2069,7 @@ extension SessionManager {
         let upgradeDaemon: @MainActor @Sendable () -> Void = {
             guard let d = daemon, jsonBool(d["running"]) == true,
                   jsonString(d["build"]) != Core.buildId else {
-                thurm_remote_kick(host, true)
+                thurm_remote_reset(host)
                 RemoteHosts.shared.recheck(host)
                 return
             }
@@ -1440,7 +2093,7 @@ extension SessionManager {
                         if (r as? [String: Any])?["error"] != nil {
                             SessionManager.shared.remoteError("Could not upgrade the daemon on \(host)", r)
                         }
-                        thurm_remote_kick(host, true)
+                        thurm_remote_reset(host)
                         RemoteHosts.shared.reload()
                         RemoteHosts.shared.recheck(host)
                     }
@@ -1487,6 +2140,465 @@ extension SessionManager {
     }
 }
 
+// MARK: - Tailnet Discovery & Host-Book Sync
+
+/// Error returned by `RemoteHosts` tailnet discovery / host-book RPC helpers.
+struct RemoteCallError: LocalizedError, Equatable, Sendable {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// A tailnet machine discovered via `Call::DiscoverTailnet` (`thurm_proto::DiscoveredPeer`).
+struct DiscoveredTailnetPeer: Identifiable, Equatable, Codable, Sendable {
+    enum Status: String, Codable, Equatable, Sendable {
+        case ready = "ready"
+        case protocolMismatch = "protocol_mismatch"
+        case notThurm = "not_thurm"
+        case offline = "offline"
+    }
+
+    var name: String
+    var dnsName: String
+    var addrs: [String]
+    var online: Bool
+    var status: Status
+    var url: String?
+    var via: String?
+    var protocolVersion: UInt32?
+    var build: String?
+    var daemonId: String?
+    var alreadySaved: Bool
+    var detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case dnsName = "dns_name"
+        case addrs
+        case online
+        case status
+        case url
+        case via
+        case protocolVersion = "protocol"
+        case build
+        case daemonId = "daemon_id"
+        case alreadySaved = "already_saved"
+        case detail
+    }
+
+    var id: String {
+        if let daemonId, !daemonId.isEmpty { return daemonId }
+        if !dnsName.isEmpty { return dnsName }
+        return name
+    }
+
+    var connectAddress: String {
+        if let url, !url.isEmpty { return url }
+        let trimmed = dnsName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return trimmed.isEmpty ? "" : "wss://\(trimmed)/v1/connect"
+    }
+
+    var suggestedHostName: String {
+        let base = !dnsName.isEmpty ? dnsName : name
+        let fromHost = RemoteHostAdoption.sanitizeRemoteName(
+            String(base.split(separator: ".").first ?? Substring(base))
+        )
+        return fromHost
+    }
+}
+
+/// Secret-free host-book record synced across paired devices (`thurm_proto::SyncedHostRecord`).
+struct SyncedHostRecord: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var name: String
+    var sshHost: String?
+    var sshPort: UInt16?
+    var sshUser: String?
+    var sshTarget: String?
+    var sshSocket: String?
+    var sshHostKeys: [String]
+    var tailnetUrl: String?
+    var plainUrls: [String]
+    var daemonId: String?
+    var icon: String?
+    var forwardLinks: Bool
+    var enabled: Bool
+    var rev: UInt64
+    var updatedAtMs: UInt64
+    var writerId: String
+    var deleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case sshHost = "ssh_host"
+        case sshPort = "ssh_port"
+        case sshUser = "ssh_user"
+        case sshTarget = "ssh_target"
+        case sshSocket = "ssh_socket"
+        case sshHostKeys = "ssh_host_keys"
+        case tailnetUrl = "tailnet_url"
+        case plainUrls = "plain_urls"
+        case daemonId = "daemon_id"
+        case icon
+        case forwardLinks = "forward_links"
+        case enabled
+        case rev
+        case updatedAtMs = "updated_at_ms"
+        case writerId = "writer_id"
+        case deleted
+    }
+
+    init(
+        id: String,
+        name: String,
+        sshHost: String? = nil,
+        sshPort: UInt16? = nil,
+        sshUser: String? = nil,
+        sshTarget: String? = nil,
+        sshSocket: String? = nil,
+        sshHostKeys: [String] = [],
+        tailnetUrl: String? = nil,
+        plainUrls: [String] = [],
+        daemonId: String? = nil,
+        icon: String? = nil,
+        forwardLinks: Bool = false,
+        enabled: Bool = true,
+        rev: UInt64 = 1,
+        updatedAtMs: UInt64 = 0,
+        writerId: String = "local",
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.sshHost = sshHost
+        self.sshPort = sshPort
+        self.sshUser = sshUser
+        self.sshTarget = sshTarget
+        self.sshSocket = sshSocket
+        self.sshHostKeys = sshHostKeys
+        self.tailnetUrl = tailnetUrl
+        self.plainUrls = plainUrls
+        self.daemonId = daemonId
+        self.icon = icon
+        self.forwardLinks = forwardLinks
+        self.enabled = enabled
+        self.rev = rev
+        self.updatedAtMs = updatedAtMs
+        self.writerId = writerId
+        self.deleted = deleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        sshHost = try c.decodeIfPresent(String.self, forKey: .sshHost)
+        sshPort = try c.decodeIfPresent(UInt16.self, forKey: .sshPort)
+        sshUser = try c.decodeIfPresent(String.self, forKey: .sshUser)
+        sshTarget = try c.decodeIfPresent(String.self, forKey: .sshTarget)
+        sshSocket = try c.decodeIfPresent(String.self, forKey: .sshSocket)
+        sshHostKeys = try c.decodeIfPresent([String].self, forKey: .sshHostKeys) ?? []
+        tailnetUrl = try c.decodeIfPresent(String.self, forKey: .tailnetUrl)
+        plainUrls = try c.decodeIfPresent([String].self, forKey: .plainUrls) ?? []
+        daemonId = try c.decodeIfPresent(String.self, forKey: .daemonId)
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        forwardLinks = try c.decodeIfPresent(Bool.self, forKey: .forwardLinks) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        rev = try c.decode(UInt64.self, forKey: .rev)
+        updatedAtMs = try c.decode(UInt64.self, forKey: .updatedAtMs)
+        writerId = try c.decode(String.self, forKey: .writerId)
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+    }
+}
+
+/// Signed host-book payload returned by `HostBookGet`, `HostBookSyncFromConfig`, and `HostBookUpdated`.
+struct SignedHostBook: Codable, Equatable, Sendable {
+    var bookId: String
+    var revision: UInt64
+    var updatedAtMs: UInt64
+    var signingPubkey: String
+    var signature: String
+    var records: [SyncedHostRecord]
+
+    enum CodingKeys: String, CodingKey {
+        case bookId = "book_id"
+        case revision
+        case updatedAtMs = "updated_at_ms"
+        case signingPubkey = "signing_pubkey"
+        case signature
+        case records
+    }
+}
+
+/// A non-local host-book record ready for explicit user adoption into Mac `[[remote]]`.
+struct HostBookAdoptionCandidate: Identifiable, Equatable, Sendable {
+    let record: SyncedHostRecord
+    let nameCollision: Bool
+    let isDirectCollision: Bool
+    let invalidMacName: Bool
+    let defaultAdoptedName: String
+
+    var id: String { record.id }
+    var needsRename: Bool { nameCollision || invalidMacName }
+    var dismissalKey: String { "\(record.id)@\(record.rev)" }
+
+    var destinationSummary: String {
+        if let tailnet = record.tailnetUrl, !tailnet.isEmpty { return tailnet }
+        if let plain = record.plainUrls.first, !plain.isEmpty { return plain }
+        if let target = record.sshTarget, !target.isEmpty { return target }
+        if let host = record.sshHost, !host.isEmpty {
+            if let user = record.sshUser, !user.isEmpty {
+                if let port = record.sshPort, port != 22 { return "\(user)@\(host):\(port)" }
+                return "\(user)@\(host)"
+            }
+            if let port = record.sshPort, port != 22 { return "\(host):\(port)" }
+            return host
+        }
+        return ""
+    }
+}
+
+/// Validation, sanitization, and collision-protection rules for adopting synced hosts onto Mac.
+enum RemoteHostAdoption {
+    /// Validates a `[[remote]]` name strictly over `unicodeScalars` matching
+    /// `thurm_config::remote::validate_remote_name`.
+    static func validateMacRemoteName(_ name: String) -> String? {
+        if name.isEmpty || name.utf8.count > 32 {
+            return "Remote name must be 1–32 characters."
+        }
+        for scalar in name.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || scalar == "-" || scalar == "_"
+            if !ok {
+                return "Remote name may only contain ASCII letters, digits, '-' and '_'."
+            }
+        }
+        if name.lowercased() == "local" {
+            return "\"local\" is reserved for this Mac."
+        }
+        return nil
+    }
+
+    /// Mirrors `RemoteConfig::suggest_name` over `unicodeScalars`.
+    static func sanitizeRemoteName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(min(trimmed.unicodeScalars.count, 32))
+        var prevDash = false
+        for scalar in trimmed.unicodeScalars {
+            if scalars.count >= 32 { break }
+            let v = scalar.value
+            let isAllowed = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || scalar == "-" || scalar == "_"
+            if isAllowed {
+                scalars.append(scalar)
+                prevDash = false
+            } else if !scalars.isEmpty && !prevDash {
+                scalars.append("-")
+                prevDash = true
+            }
+        }
+        while let last = scalars.last, last == "-" || last == "_" {
+            scalars.removeLast()
+        }
+        let out = String(String.UnicodeScalarView(scalars))
+        if out.isEmpty || out.lowercased() == "local" {
+            return "remote-host"
+        }
+        return out
+    }
+
+    /// Produces a valid, non-colliding remote name (case-insensitively distinct from `existingNames`).
+    static func uniqueSuggestedName(for raw: String, existingNames: Set<String>) -> String {
+        let existingLower = Set(existingNames.map { $0.lowercased() })
+        let base = sanitizeRemoteName(raw)
+        if !existingLower.contains(base.lowercased()) {
+            return base
+        }
+        for suffix in 2...999 {
+            let tag = "-\(suffix)"
+            let prefixMax = max(1, 32 - tag.count)
+            let truncated = String(base.prefix(prefixMax))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+            let stem = truncated.isEmpty ? "host" : truncated
+            let candidate = stem + tag
+            if !existingLower.contains(candidate.lowercased()) && validateMacRemoteName(candidate) == nil {
+                return candidate
+            }
+        }
+        return base
+    }
+
+    private static func normalizedTailnetKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func normalizedSSHUserAndHost(_ raw: String?) -> (user: String?, host: String)? {
+        guard let raw else { return nil }
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.lowercased().hasPrefix("ssh://") {
+            s = String(s.dropFirst("ssh://".count))
+            if let slash = s.firstIndex(of: "/") {
+                s = String(s[..<slash])
+            }
+        }
+        var user: String?
+        if let at = s.lastIndex(of: "@") {
+            let rawUser = String(s[..<at]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !rawUser.isEmpty { user = rawUser }
+            s = String(s[s.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let host: String
+        if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
+            host = String(s[s.index(after: s.startIndex)..<close])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        } else if let firstColon = s.firstIndex(of: ":"),
+                  firstColon == s.lastIndex(of: ":") {
+            let portPart = s[s.index(after: firstColon)...]
+            if portPart.isEmpty || portPart.allSatisfy(\.isNumber) {
+                host = String(s[..<firstColon]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            } else {
+                host = s.lowercased()
+            }
+        } else {
+            host = s.lowercased()
+        }
+        guard !host.isEmpty else { return nil }
+        return (user: user, host: host)
+    }
+
+    private static func sshUsersCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
+        if let lhs, !lhs.isEmpty, let rhs, !rhs.isEmpty {
+            return lhs == rhs
+        }
+        return true
+    }
+
+    private static func hasDestinationMatch(_ record: SyncedHostRecord, entry: RemoteHostEntry) -> Bool {
+        if let cfgTailnet = normalizedTailnetKey(entry.tailnet) {
+            if normalizedTailnetKey(record.tailnetUrl) == cfgTailnet {
+                return true
+            }
+            if record.plainUrls.contains(where: { normalizedTailnetKey($0) == cfgTailnet }) {
+                return true
+            }
+        }
+        let cfgTarget = entry.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cfgTarget.isEmpty {
+            if let recTarget = record.sshTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !recTarget.isEmpty, recTarget.lowercased() == cfgTarget.lowercased() {
+                return true
+            }
+            if let cfgParsed = normalizedSSHUserAndHost(cfgTarget) {
+                let entryUser = cfgParsed.user ?? entry.user?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let cfgUser = (entryUser?.isEmpty == false) ? entryUser : nil
+
+                if let recTargetParsed = normalizedSSHUserAndHost(record.sshTarget),
+                   recTargetParsed.host == cfgParsed.host,
+                   sshUsersCompatible(recTargetParsed.user, cfgUser) {
+                    return true
+                }
+                if let recHost = normalizedSSHUserAndHost(record.sshHost)?.host,
+                   recHost == cfgParsed.host {
+                    let recUserTrimmed = record.sshUser?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    let recUser = (recUserTrimmed?.isEmpty == false) ? recUserTrimmed : nil
+                    if sshUsersCompatible(recUser, cfgUser) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    static func pendingAdoptions(
+        from book: SignedHostBook,
+        configuredHosts: [RemoteHostEntry],
+        configuredDaemonIds: Set<String> = [],
+        dismissedKeys: Set<String> = []
+    ) -> [HostBookAdoptionCandidate] {
+        let existingNames = Set(configuredHosts.map(\.name))
+        let existingLowerMap = Dictionary(
+            configuredHosts.map { ($0.name.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var out: [HostBookAdoptionCandidate] = []
+        for record in book.records {
+            guard !record.deleted,
+                  record.writerId != "local",
+                  !dismissedKeys.contains("\(record.id)@\(record.rev)")
+            else { continue }
+
+            if let did = record.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines), !did.isEmpty {
+                if did == book.bookId || configuredDaemonIds.contains(did) {
+                    continue
+                }
+            }
+
+            let hasEndpoint = !(record.tailnetUrl ?? "").isEmpty
+                || !record.plainUrls.isEmpty
+                || !(record.sshTarget ?? "").isEmpty
+                || !(record.sshHost ?? "").isEmpty
+            guard hasEndpoint else { continue }
+
+            let matchingDaemonHost = configuredHosts.first { entry in
+                !entry.isDirect && hasDestinationMatch(record, entry: entry)
+            }
+            if matchingDaemonHost != nil {
+                continue
+            }
+
+            let colliding = existingLowerMap[record.name.lowercased()]
+            let nameCollision = colliding != nil
+            let isDirectCollision = colliding?.isDirect == true
+            let invalidMacName = validateMacRemoteName(record.name) != nil
+            let defaultName = uniqueSuggestedName(for: record.name, existingNames: existingNames)
+
+            out.append(HostBookAdoptionCandidate(
+                record: record,
+                nameCollision: nameCollision,
+                isDirectCollision: isDirectCollision,
+                invalidMacName: invalidMacName,
+                defaultAdoptedName: defaultName
+            ))
+        }
+        return out
+    }
+}
+
+/// Forwards `CoreDelegate` events to `SessionManager` while intercepting `HostBookUpdated`.
+@MainActor
+private final class HostBookEventDelegateProxy: CoreDelegate {
+    weak var upstream: CoreDelegate?
+
+    init(upstream: CoreDelegate?) {
+        self.upstream = upstream
+    }
+
+    func coreDidReceiveEvent(_ name: String, payload: Any?, host: HostId) {
+        upstream?.coreDidReceiveEvent(name, payload: payload, host: host)
+        if name == "HostBookUpdated" && host == localHost {
+            RemoteHosts.shared.handleHostBookUpdatedEvent(payload)
+        }
+    }
+}
+
 // MARK: - Remote hosts
 
 /// A sheet of Settings › Remotes.
@@ -1517,6 +2629,75 @@ final class RemoteHosts: ObservableObject {
     /// The sheet open over the settings window.
     @Published var sheet: RemoteHostSheet?
 
+    /// Tailnet auto-discovery state for `AddHostSheet`.
+    @Published private(set) var discoveredPeers: [DiscoveredTailnetPeer] = []
+    @Published private(set) var discoveringTailnet = false
+    @Published private(set) var discoveryError: String?
+
+    /// Signed host book and explicit non-local adoption candidates.
+    @Published private(set) var hostBook: SignedHostBook?
+    @Published private(set) var pendingHostBookAdoptions: [HostBookAdoptionCandidate] = []
+    @Published private(set) var adoptingHostIds: Set<String> = []
+    @Published var hostBookError: String?
+
+    private final class RemoteWorkerPool: @unchecked Sendable {
+        private let lock = NSCondition()
+        private var queue: [@Sendable () -> Void] = []
+        private var activeWorkers = 0
+        private let maxWorkers: Int
+
+        init(maxWorkers: Int) {
+            self.maxWorkers = max(1, maxWorkers)
+        }
+
+        func async(_ work: @escaping @Sendable () -> Void) {
+            lock.lock()
+            queue.append(work)
+            if activeWorkers < maxWorkers {
+                activeWorkers += 1
+                lock.unlock()
+                Thread.detachNewThread { [self] in
+                    self.workerLoop()
+                }
+                return
+            }
+            lock.signal()
+            lock.unlock()
+        }
+
+        private func workerLoop() {
+            while true {
+                lock.lock()
+                while queue.isEmpty {
+                    let deadline = Date(timeIntervalSinceNow: 15)
+                    if !lock.wait(until: deadline), queue.isEmpty {
+                        activeWorkers -= 1
+                        lock.unlock()
+                        return
+                    }
+                }
+                let job = queue.removeFirst()
+                lock.unlock()
+                job()
+            }
+        }
+    }
+
+    private static let remoteWorkerQueue = RemoteWorkerPool(maxWorkers: 6)
+
+    private var discoveryGeneration: UInt64 = 0
+    private var hostBookGeneration: UInt64 = 0
+    private var configStateGeneration: UInt64 = 0
+    private var configuredRemoteEntries: [RemoteHostEntry] = []
+    private var configuredDaemonIds: Set<String> = []
+    private var dismissedAdoptionKeys: Set<String> = []
+
+    typealias RemoteCallRunner = @Sendable (_ requestJSON: String) -> String?
+    typealias ConfiguredRemoteStateLoader = @Sendable () -> (entries: [RemoteHostEntry], daemonIds: Set<String>)
+    var remoteCallRunnerForTesting: RemoteCallRunner?
+    var configuredRemoteStateLoaderForTesting: ConfiguredRemoteStateLoader?
+    var reloadConfigAfterAdoptForTesting: (() -> Void)?
+
     func show() {
         SettingsWindow.shared.show(section: "remotes")
     }
@@ -1540,6 +2721,11 @@ final class RemoteHosts: ObservableObject {
 
     /// Runs `doctor` for `host` again (after a fix, an install, Check Again).
     func recheck(_ host: HostId) {
+        guard !Core.shared.isDirectHost(host) else {
+            checking.remove(host)
+            recheckAfter.remove(host)
+            return
+        }
         guard !checking.contains(host) else {
             // The config changed under a check: its answer may be for the old target.
             recheckAfter.insert(host)
@@ -1565,6 +2751,7 @@ final class RemoteHosts: ObservableObject {
     }
 
     func runFix(_ host: HostId, id: String, title: String, confirm: String?, terminal: String?) {
+        guard !Core.shared.isDirectHost(host) else { return }
         // Installing and the daemon go through the install flow (it asks how, and about panes).
         if id == "thurm" || id == "daemon" {
             SessionManager.shared.installOnRemote(host)
@@ -1598,7 +2785,7 @@ final class RemoteHosts: ObservableObject {
                             self.runInTab(host, script: terminal, title: title)
                         }
                     }
-                    thurm_remote_kick(host, true)
+                    thurm_remote_reset(host)
                     self.recheck(host)
                 }
             }
@@ -1608,6 +2795,7 @@ final class RemoteHosts: ObservableObject {
     /// Runs `script` on `host` in a tab of this Mac (`ssh -t`): for what needs you there, a
     /// sudo password or a sign-in.
     func runInTab(_ host: HostId, script: String, title: String) {
+        guard !Core.shared.isDirectHost(host) else { return }
         let requestJSON = JSON.encode(["op": "terminal_argv", "name": host, "script": script])
         DispatchQueue.global(qos: .userInitiated).async {
             let responseJSON = Core.shared.remoteCallRaw(requestJSON)
@@ -1632,19 +2820,61 @@ final class RemoteHosts: ObservableObject {
     }
 
     func retry(_ host: HostId) {
-        thurm_remote_kick(host, true)
+        Remotes.shared.clearRetryState(host)
+        thurm_remote_reset(host)
+    }
+
+    /// Adds a `mode = "direct"` SSH/Mosh host without running `thurmd` probe or ControlMaster.
+    func addDirect(
+        name: String,
+        address: String,
+        transport: DirectHostTransport,
+        user: String?,
+        identityFile: String?,
+        moshServer: String?,
+        moshPorts: String?,
+        wireguard: String?,
+        hostKeys: [String],
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        var call: [String: Any] = [
+            "op": "add_direct",
+            "name": name,
+            "address": address,
+            "transport": transport.rawValue,
+            "host_keys": hostKeys,
+        ]
+        if let user, !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["user"] = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let identityFile, !identityFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["identity_file"] = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let moshServer, !moshServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["mosh_server"] = moshServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let moshPorts, !moshPorts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["mosh_ports"] = moshPorts.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let wireguard, !wireguard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["wireguard"] = wireguard.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        edit(call, done: done)
     }
 
     // MARK: Hosts in the config
 
-    /// Adds `name` at `address`, read as `thurm remote add` reads it: over ssh once ssh logs in
-    /// there, over the tailnet once its daemon answers. `done` gets nil, or why it was not added
-    /// and, apart, what was said.
-    func add(name: String, address: String,
+    /// Adds `name` at `address`, read as `thurm remote add` reads it: over ssh (optionally through
+    /// `wireguard`) once ssh logs in there, or over the tailnet once its daemon answers. `done`
+    /// gets nil, or why it was not added and, apart, what was said.
+    func add(name: String, address: String, wireguard: String? = nil,
              done: @escaping @MainActor @Sendable (_ error: String?, _ detail: String?) -> Void) {
-        let requestJSON = JSON.encode(["op": "add", "name": name, "address": address])
+        let trimmedWG = wireguard?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wgParam = (trimmedWG?.isEmpty == false) ? trimmedWG : nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
+            let raw = thurm_remote_add_with_wireguard(name, address, wgParam)
+            let responseJSON = raw.map { String(cString: $0) }
+            if let raw { thurm_string_free(raw) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
@@ -1661,9 +2891,34 @@ final class RemoteHosts: ObservableObject {
         }
     }
 
+    /// Adds a `[[remote]]` host reached over Iroh peer-to-peer QUIC (with optional SSH fallback).
+    func addIroh(
+        name: String,
+        endpointId: String,
+        relayUrl: String?,
+        host: String?,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        var call: [String: Any] = [
+            "op": "add_iroh",
+            "name": name,
+            "endpoint_id": endpointId,
+        ]
+        if let relayUrl, !relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["relay_url"] = relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let host, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["host"] = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        edit(call, done: done)
+    }
+
     func remove(_ host: HostId, done: @escaping @MainActor @Sendable (String?) -> Void) {
         edit(["op": "remove", "name": host]) { error in
             if error == nil {
+                AgentMediaLoader.shared.purgeHost(host)
+                AgentStreamStore.shared.discardTerminalDrafts(for: host)
+                AgentPromptQueue.shared.clearHost(host)
                 self.reports[host] = nil
                 self.busy[host] = nil
                 if self.sheet == .details(host) { self.sheet = nil }
@@ -1672,15 +2927,81 @@ final class RemoteHosts: ObservableObject {
         }
     }
 
-    /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet` or `icon`) of `host`.
+    /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet`, `icon`,
+    /// `wireguard`, or direct fields `transport`, `user`, `identity_file`, `mosh_server`,
+    /// `mosh_ports`, `host_keys`) of `host`.
     func set(_ host: HostId, _ key: String, _ value: Any,
              done: @escaping @MainActor @Sendable (String?) -> Void = { _ in }) {
         edit(["op": "set", "name": host, "key": key, "value": value]) { error in
-            if error == nil, key == "host" {
-                self.reports[host] = nil
-                self.recheck(host)
+            if error == nil {
+                if ["host", "wireguard", "iroh", "transport", "user", "identity_file", "mosh_server", "mosh_ports", "host_keys"].contains(key) {
+                    Remotes.shared.clearRetryState(host)
+                }
+                if key == "host" || key == "wireguard" {
+                    self.reports[host] = nil
+                    self.recheck(host)
+                }
             }
             done(error)
+        }
+    }
+
+    /// Creates or updates `[wireguard.<name>]` in `settings.toml` off `@MainActor`, then reloads.
+    func saveWireGuard(
+        name: String,
+        payload: [String: Any],
+        preserveExistingSecrets: Bool,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        // Encode directly instead of via `JSON.encode` so raw key material can never reach `tlog`.
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let profileJSON = String(data: data, encoding: .utf8)
+        else {
+            tlog("wireguard save: failed to encode profile JSON")
+            done("Could not encode WireGuard profile.")
+            return
+        }
+        runWireGuardCall({ thurm_wireguard_save(name, profileJSON, preserveExistingSecrets) }, done: done)
+    }
+
+    /// Imports a `wg-quick` `.conf` file into `[wireguard.<name>]` off `@MainActor`, then reloads.
+    func importWireGuardConf(
+        name: String,
+        path: String,
+        referenceFile: Bool,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        runWireGuardCall({ thurm_wireguard_import_conf(name, path, referenceFile) }, done: done)
+    }
+
+    /// Removes `[wireguard.<name>]` off `@MainActor`, then reloads.
+    func removeWireGuard(
+        name: String,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        runWireGuardCall({ thurm_wireguard_remove(name) }, done: done)
+    }
+
+    /// Runs a blocking WireGuard FFI mutation off `@MainActor`, frees any returned error string,
+    /// and reloads config + Settings on success before invoking `done`.
+    private func runWireGuardCall(
+        _ call: @escaping @Sendable () -> UnsafeMutablePointer<CChar>?,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let raw = call()
+            let error = raw.map { String(cString: $0) }
+            if let raw { thurm_string_free(raw) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if error == nil {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                    }
+                    done(error)
+                }
+            }
         }
     }
 
@@ -1698,6 +3019,347 @@ final class RemoteHosts: ObservableObject {
                         SettingsWindow.shared.reload()
                     }
                     done(error)
+                }
+            }
+        }
+    }
+
+    // MARK: Tailnet Peer Discovery & Host-Book Sync
+
+    nonisolated static func loadConfiguredRemoteState() -> (entries: [RemoteHostEntry], daemonIds: Set<String>) {
+        guard let raw = thurm_config_json(false) else { return ([], []) }
+        defer { thurm_string_free(raw) }
+        let text = String(cString: raw)
+        guard let root = JSON.decode(text) as? [String: Any],
+              let cfg = root["config"] as? [String: Any] else { return ([], []) }
+        let entries = RemoteHostEntry.entries(cfg["remote"])
+        let rawRemotes = cfg["remote"] as? [[String: Any]] ?? []
+        var daemonIds: Set<String> = []
+        for item in rawRemotes {
+            if let did = jsonString(item["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !did.isEmpty {
+                daemonIds.insert(did)
+            }
+        }
+        return (entries, daemonIds)
+    }
+
+    /// Parses a `DiscoverTailnet` JSON response string (`[DiscoveredPeer]` or `{"error": ...}`).
+    nonisolated static func parseDiscoveredPeersResponse(_ responseJSON: String?) -> Result<[DiscoveredTailnetPeer], RemoteCallError> {
+        guard let responseJSON, let data = responseJSON.data(using: .utf8) else {
+            return .failure(RemoteCallError("Thurm's core did not answer."))
+        }
+        if let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = jsonString(errObj["error"]) {
+            return .failure(RemoteCallError(err))
+        }
+        do {
+            let peers = try JSONDecoder().decode([DiscoveredTailnetPeer].self, from: data)
+            return .success(peers)
+        } catch {
+            return .failure(RemoteCallError("Could not decode tailnet discovery response."))
+        }
+    }
+
+    /// Parses a `HostBookGet` / `HostBookSyncFromConfig` JSON response string.
+    nonisolated static func parseSignedHostBookResponse(_ responseJSON: String?) -> Result<SignedHostBook, RemoteCallError> {
+        guard let responseJSON, let data = responseJSON.data(using: .utf8) else {
+            return .failure(RemoteCallError("Thurm's core did not answer."))
+        }
+        if let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = jsonString(errObj["error"]) {
+            return .failure(RemoteCallError(err))
+        }
+        do {
+            let book = try JSONDecoder().decode(SignedHostBook.self, from: data)
+            return .success(book)
+        } catch {
+            return .failure(RemoteCallError("Could not decode host book response."))
+        }
+    }
+
+    private var shouldLoadConfiguredRemoteState: Bool {
+        remoteCallRunnerForTesting == nil || configuredRemoteStateLoaderForTesting != nil
+    }
+
+    private func currentConfigStateLoader() -> ConfiguredRemoteStateLoader {
+        configuredRemoteStateLoaderForTesting ?? { Self.loadConfiguredRemoteState() }
+    }
+
+    /// Discovers tailnet peers off the main thread via `Call::DiscoverTailnet`.
+    func discoverTailnet(
+        includeNonThurm: Bool = false,
+        includeOffline: Bool = false,
+        includePlain: Bool = true,
+        timeoutMs: UInt32? = nil,
+        completion: (@MainActor @Sendable (Result<[DiscoveredTailnetPeer], RemoteCallError>) -> Void)? = nil
+    ) {
+        discoveryGeneration &+= 1
+        let gen = discoveryGeneration
+        discoveringTailnet = true
+        discoveryError = nil
+
+        var payload: [String: Any] = [
+            "op": "discover_tailnet",
+            "include_non_thurm": includeNonThurm,
+            "include_offline": includeOffline,
+            "include_plain": includePlain,
+        ]
+        if let timeoutMs {
+            payload["timeout_ms"] = NSNumber(value: timeoutMs)
+        }
+        let requestJSON = JSON.encode(payload)
+        let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
+
+        Self.remoteWorkerQueue.async {
+            let responseJSON = runner(requestJSON)
+            let result = Self.parseDiscoveredPeersResponse(responseJSON)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard self.discoveryGeneration == gen else { return }
+                    self.discoveringTailnet = false
+                    switch result {
+                    case .success(let peers):
+                        self.discoveredPeers = peers
+                        self.discoveryError = nil
+                    case .failure(let err):
+                        self.discoveredPeers = []
+                        self.discoveryError = err.message
+                    }
+                    completion?(result)
+                }
+            }
+        }
+    }
+
+    /// Fetches `SignedHostBook` (`host_book_get` or `host_book_sync_from_config`) off the main thread.
+    func refreshHostBook(
+        syncFromConfig: Bool = false,
+        completion: (@MainActor @Sendable (Result<SignedHostBook, RemoteCallError>) -> Void)? = nil
+    ) {
+        hostBookGeneration &+= 1
+        let gen = hostBookGeneration
+        let loadConfig = shouldLoadConfiguredRemoteState
+        let cfgGen: UInt64
+        if loadConfig {
+            configStateGeneration &+= 1
+            cfgGen = configStateGeneration
+        } else {
+            cfgGen = 0
+        }
+        let op = syncFromConfig ? "host_book_sync_from_config" : "host_book_get"
+        let requestJSON = JSON.encode(["op": op])
+        let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
+        let configLoader = currentConfigStateLoader()
+
+        Self.remoteWorkerQueue.async {
+            let responseJSON = runner(requestJSON)
+            let result = Self.parseSignedHostBookResponse(responseJSON)
+            let cfgState = loadConfig ? configLoader() : (entries: [], daemonIds: Set<String>())
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if loadConfig, self.configStateGeneration == cfgGen {
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                    guard self.hostBookGeneration == gen else {
+                        completion?(result)
+                        return
+                    }
+                    switch result {
+                    case .success(let book):
+                        if let current = self.hostBook,
+                           current.bookId == book.bookId,
+                           book.revision < current.revision {
+                            // Ignore stale snapshot superseded by a newer HostBookUpdated event.
+                        } else {
+                            self.applyHostBookSnapshot(book)
+                        }
+                        self.hostBookError = nil
+                    case .failure(let err):
+                        self.hostBookError = err.message
+                    }
+                    completion?(result)
+                }
+            }
+        }
+    }
+
+    /// Handles a pushed `Event::HostBookUpdated` payload from `CoreDelegate`.
+    func handleHostBookUpdatedEvent(_ payload: Any?) {
+        guard let payload,
+              JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let book = try? JSONDecoder().decode(SignedHostBook.self, from: data)
+        else { return }
+        if let current = hostBook, current.bookId == book.bookId, book.revision < current.revision {
+            return
+        }
+        applyHostBookSnapshot(book)
+        if shouldLoadConfiguredRemoteState {
+            configStateGeneration &+= 1
+            let cfgGen = configStateGeneration
+            let configLoader = currentConfigStateLoader()
+            Self.remoteWorkerQueue.async {
+                let cfgState = configLoader()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard self.configStateGeneration == cfgGen else { return }
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                }
+            }
+        }
+    }
+
+    func handleLocalConfigChanged() {
+        if shouldLoadConfiguredRemoteState {
+            configStateGeneration &+= 1
+            let cfgGen = configStateGeneration
+            let configLoader = currentConfigStateLoader()
+            Self.remoteWorkerQueue.async {
+                let cfgState = configLoader()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard self.configStateGeneration == cfgGen else { return }
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                }
+            }
+        }
+        if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+            refreshHostBook(syncFromConfig: false)
+        }
+    }
+
+    /// Updates the configured hosts snapshot (for tests or immediate UI updates) and recomputes adoptions.
+    func updateConfiguredHostsForTesting(_ entries: [RemoteHostEntry], daemonIds: Set<String> = []) {
+        configStateGeneration &+= 1
+        configuredRemoteEntries = entries
+        configuredDaemonIds = daemonIds
+        recomputePendingAdoptions()
+    }
+
+    func resetHostBookStateForTesting() {
+        hostBookGeneration &+= 1
+        configStateGeneration &+= 1
+        discoveryGeneration &+= 1
+        hostBook = nil
+        hostBookError = nil
+        pendingHostBookAdoptions = []
+        adoptingHostIds = []
+        dismissedAdoptionKeys = []
+        discoveredPeers = []
+        discoveringTailnet = false
+        discoveryError = nil
+        configuredRemoteEntries = []
+        configuredDaemonIds = []
+    }
+
+    private func applyHostBookSnapshot(_ book: SignedHostBook) {
+        hostBook = book
+        recomputePendingAdoptions()
+    }
+
+    func recomputePendingAdoptions() {
+        guard let book = hostBook else {
+            pendingHostBookAdoptions = []
+            return
+        }
+        pendingHostBookAdoptions = RemoteHostAdoption.pendingAdoptions(
+            from: book,
+            configuredHosts: configuredRemoteEntries,
+            configuredDaemonIds: configuredDaemonIds,
+            dismissedKeys: dismissedAdoptionKeys
+        )
+    }
+
+    func dismissHostBookAdoption(_ candidate: HostBookAdoptionCandidate) {
+        dismissedAdoptionKeys.insert(candidate.dismissalKey)
+        recomputePendingAdoptions()
+    }
+
+    /// Explicitly adopts a `SyncedHostRecord` into Mac `[[remote]]` via `Call::HostBookAdopt`.
+    /// Validates target name and checks collisions before touching config, never overwriting
+    /// existing `[[remote]]` or `Direct` hosts.
+    func adoptHostBookRecord(
+        _ record: SyncedHostRecord,
+        asName customName: String? = nil,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        var finalRecord = record
+        let targetName = (customName ?? record.name).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let nameErr = RemoteHostAdoption.validateMacRemoteName(targetName) {
+            hostBookError = nameErr
+            done(nameErr)
+            return
+        }
+        if let existing = configuredRemoteEntries.first(where: { $0.name.lowercased() == targetName.lowercased() }) {
+            let msg = existing.isDirect
+                ? "A Direct SSH/Mosh host named \"\(existing.name)\" exists already; choose another name."
+                : "A remote host named \"\(existing.name)\" exists already; choose another name."
+            hostBookError = msg
+            done(msg)
+            return
+        }
+        finalRecord.name = targetName
+
+        guard let encodedData = try? JSONEncoder().encode(finalRecord),
+              let recordObj = try? JSONSerialization.jsonObject(with: encodedData)
+        else {
+            let msg = "Could not encode synced host record."
+            hostBookError = msg
+            done(msg)
+            return
+        }
+
+        adoptingHostIds.insert(record.id)
+        hostBookError = nil
+        let requestJSON = JSON.encode(["op": "host_book_adopt", "record": recordObj])
+        let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
+        let loadConfig = shouldLoadConfiguredRemoteState
+        let cfgGen: UInt64
+        if loadConfig {
+            configStateGeneration &+= 1
+            cfgGen = configStateGeneration
+        } else {
+            cfgGen = 0
+        }
+        let configLoader = currentConfigStateLoader()
+
+        Self.remoteWorkerQueue.async {
+            let responseJSON = runner(requestJSON)
+            let cfgState = loadConfig ? configLoader() : (entries: [], daemonIds: Set<String>())
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.adoptingHostIds.remove(record.id)
+                    let r = responseJSON.flatMap(JSON.decode)
+                    let error = (r as? [String: Any])?["error"] as? String
+                        ?? (r == nil ? "Thurm's core did not answer." : nil)
+                    if let error {
+                        self.hostBookError = error
+                        done(error)
+                        return
+                    }
+                    if loadConfig, self.configStateGeneration == cfgGen {
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                    }
+                    self.dismissedAdoptionKeys.insert("\(record.id)@\(record.rev)")
+                    self.recomputePendingAdoptions()
+                    if let reloadForTesting = self.reloadConfigAfterAdoptForTesting {
+                        reloadForTesting()
+                    } else {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                        self.refreshHostBook(syncFromConfig: false)
+                    }
+                    done(nil)
                 }
             }
         }

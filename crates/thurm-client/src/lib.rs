@@ -18,6 +18,7 @@ use parking_lot::{Condvar, Mutex};
 
 pub mod stream;
 
+pub use thurm_config::unix_socket_pair;
 pub use thurm_proto as proto;
 use thurm_proto::{Envelope, Event, PROTOCOL_VERSION, Request, Response, ServerMessage, codec};
 
@@ -140,6 +141,8 @@ fn request_priority(req: &Request, frame_bytes: usize) -> WritePriority {
         | Request::GitDiff { .. }
         | Request::GitDiffScoped { .. }
         | Request::AgentStreamPage { .. }
+        | Request::AgentStreamPageV2 { .. }
+        | Request::ReadAgentMedia { .. }
         | Request::ApplyLayout { .. }
         | Request::ClipboardSet { .. }
         | Request::ClipboardClear { .. }
@@ -157,7 +160,10 @@ fn write_budget(req: &Request, frame_bytes: usize) -> WriteBudget {
         | Request::GitDiff { .. }
         | Request::GitDiffScoped { .. }
         | Request::SubscribeAgent { .. }
+        | Request::SubscribeAgentV2 { .. }
         | Request::AgentStreamPage { .. }
+        | Request::AgentStreamPageV2 { .. }
+        | Request::ReadAgentMedia { .. }
         | Request::ApplyLayout { .. } => WriteBudget::Bulk,
         Request::Paste { .. } if frame_bytes > BULK_CLIPBOARD_FRAME_BYTES => WriteBudget::Bulk,
         Request::Input { .. }
@@ -1220,7 +1226,72 @@ impl Client {
             on_disconnect,
         )
     }
+}
 
+/// Opt-in handoff gate for [`Client::from_stream_timeout_with_handoff`].
+///
+/// When passed to [`Client::from_stream_timeout_with_handoff`], the reader thread pauses
+/// immediately after delivering the initial `Hello` reply (`id == 1`) and before reading any
+/// post-Hello frames. This lets callers bound and replay pre-Hello events and commit their event
+/// callbacks before live post-Hello bursts arrive.
+///
+/// Dropping this gate automatically releases the paused reader so failure, cancellation, or
+/// unwind paths can never deadlock the reader thread.
+pub struct HelloHandoffGate {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct HelloHandoffWaiter {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl HelloHandoffWaiter {
+    fn wait(self) {
+        let (mu, cv) = &*self.state;
+        let mut released = mu.lock();
+        while !*released {
+            cv.wait(&mut released);
+        }
+    }
+}
+
+impl HelloHandoffGate {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    /// Releases the paused reader thread to continue processing post-Hello frames. Idempotent.
+    pub fn release(&self) {
+        let (mu, cv) = &*self.state;
+        let mut released = mu.lock();
+        if !*released {
+            *released = true;
+            cv.notify_all();
+        }
+    }
+
+    fn waiter(&self) -> HelloHandoffWaiter {
+        HelloHandoffWaiter {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Default for HelloHandoffGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HelloHandoffGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Client {
     /// Like [`Client::from_stream`], giving the Hello at most `hello_timeout`. Whenever the
     /// Hello fails the stream is shut down, so the reader (and whatever relays the stream) ends.
     pub fn from_stream_timeout(
@@ -1229,6 +1300,31 @@ impl Client {
         ui: bool,
         extra_capabilities: &[&str],
         hello_timeout: Option<Duration>,
+        on_event: impl Fn(Event) + Send + 'static,
+        on_disconnect: impl FnOnce() + Send + 'static,
+    ) -> Result<Arc<Client>, ClientError> {
+        Self::from_stream_timeout_with_handoff(
+            stream,
+            client_name,
+            ui,
+            extra_capabilities,
+            hello_timeout,
+            None,
+            on_event,
+            on_disconnect,
+        )
+    }
+
+    /// Like [`Client::from_stream_timeout`], optionally pausing `thurm-client-reader` right after
+    /// delivering the initial `Hello` reply until `hello_handoff` is released or dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_stream_timeout_with_handoff(
+        stream: UnixStream,
+        client_name: &str,
+        ui: bool,
+        extra_capabilities: &[&str],
+        hello_timeout: Option<Duration>,
+        hello_handoff: Option<&HelloHandoffGate>,
         on_event: impl Fn(Event) + Send + 'static,
         on_disconnect: impl FnOnce() + Send + 'static,
     ) -> Result<Arc<Client>, ClientError> {
@@ -1281,6 +1377,7 @@ impl Client {
             hello: Mutex::new(None),
         });
 
+        let mut handoff_waiter = hello_handoff.map(HelloHandoffGate::waiter);
         std::thread::Builder::new()
             .name("thurm-client-reader".into())
             .spawn(move || {
@@ -1313,17 +1410,29 @@ impl Client {
                     // A message of a newer daemon this client can't decode is skipped (the frames
                     // after it are intact); a response still ends its request, with an error.
                     let Ok(msg) = codec::decode_message(&frame) else {
-                        if let Some(id) = codec::response_id(&frame)
-                            && let Some(reply) = pending.lock().remove(&id)
-                        {
-                            reply.deliver(id, Err(UNREADABLE_ANSWER.into()));
+                        if let Some(id) = codec::response_id(&frame) {
+                            let reply = pending.lock().remove(&id);
+                            if let Some(reply) = reply {
+                                reply.deliver(id, Err(UNREADABLE_ANSWER.into()));
+                            }
+                            if id == 1
+                                && let Some(waiter) = handoff_waiter.take()
+                            {
+                                waiter.wait();
+                            }
                         }
                         continue;
                     };
                     match msg {
                         ServerMessage::Response { id, result } => {
-                            if let Some(reply) = pending.lock().remove(&id) {
+                            let reply = pending.lock().remove(&id);
+                            if let Some(reply) = reply {
                                 reply.deliver(id, result);
+                            }
+                            if id == 1
+                                && let Some(waiter) = handoff_waiter.take()
+                            {
+                                waiter.wait();
                             }
                         }
                         ServerMessage::Event(ev) => on_event(ev),
@@ -1714,6 +1823,15 @@ impl Client {
                     .into(),
             ));
         }
+        if matches!(env.request, Request::ResumeRecordsV2 { .. })
+            && !matches!(&*self.hello.lock(), Some(Response::Hello { capabilities, .. })
+                if capabilities.iter().any(|c| c == thurm_proto::CAP_PROGRAM_RESUME_V2))
+        {
+            return Err(ClientError::Daemon(
+                "this Thurm daemon does not support program resume v2 yet; update Thurm on the host you connected to"
+                    .into(),
+            ));
+        }
         Ok(codec::encode(env)?)
     }
 
@@ -2049,15 +2167,79 @@ impl Client {
         size: u64,
         batch: Option<thurm_proto::UploadBatch>,
     ) -> Result<stream::Ticket, ClientError> {
+        self.upload_begin_with(
+            pane,
+            name,
+            size,
+            batch,
+            thurm_proto::UploadDestination::Drops,
+            thurm_proto::UploadEntryKind::File,
+            None,
+            None,
+        )
+    }
+
+    /// Like [`Client::upload_begin`], specifying destination, entry kind, permission mode,
+    /// and top-level root index for direct-to-CWD file and folder uploads
+    /// ([`thurm_proto::CAP_TRANSFER_CWD`]).
+    ///
+    /// `entry_kind` (other than [`thurm_proto::UploadEntryKind::File`]), `mode`, and `root_index`
+    /// apply only to [`thurm_proto::UploadDestination::PaneCwd`] and are rejected when
+    /// `destination` is [`thurm_proto::UploadDestination::Drops`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_begin_with(
+        &self,
+        pane: thurm_proto::PaneId,
+        name: &str,
+        size: u64,
+        batch: Option<thurm_proto::UploadBatch>,
+        destination: thurm_proto::UploadDestination,
+        entry_kind: thurm_proto::UploadEntryKind,
+        mode: Option<u32>,
+        root_index: Option<u32>,
+    ) -> Result<stream::Ticket, ClientError> {
         if !self.has_capability(thurm_proto::CAP_TRANSFER) {
             return Err(ClientError::Daemon(NO_TRANSFER.into()));
         }
-        match self.request(Request::UploadBegin {
-            pane,
-            name: name.to_owned(),
-            size,
-            batch,
-        })? {
+        if destination == thurm_proto::UploadDestination::Drops {
+            if entry_kind != thurm_proto::UploadEntryKind::File {
+                return Err(ClientError::Daemon(
+                    "folders can only be uploaded to the pane working directory".into(),
+                ));
+            }
+            if mode.is_some() || root_index.is_some() {
+                return Err(ClientError::Daemon(
+                    "mode and root_index are only supported for pane working directory uploads"
+                        .into(),
+                ));
+            }
+        }
+        let needs_cwd_cap = destination != thurm_proto::UploadDestination::Drops;
+        if needs_cwd_cap && !self.has_capability(thurm_proto::CAP_TRANSFER_CWD) {
+            return Err(ClientError::Daemon(
+                "this host's thurmd needs an update to upload directly to the working directory or send folders".into(),
+            ));
+        }
+        let req = if needs_cwd_cap {
+            Request::UploadBeginCwd {
+                pane,
+                name: name.to_owned(),
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            }
+        } else {
+            Request::UploadBegin {
+                pane,
+                name: name.to_owned(),
+                size,
+                batch,
+            }
+        };
+        match self.request(req)? {
             Response::Ticket { ticket, expires_ms } => Ok(stream::Ticket { ticket, expires_ms }),
             _ => Err(ClientError::Daemon(UNREADABLE_ANSWER.into())),
         }
@@ -5253,6 +5435,42 @@ mod tests {
             WriteBudget::Bulk
         );
         assert_eq!(
+            request_priority(
+                &Request::SubscribeAgentV2 {
+                    pane: 1,
+                    limit: Some(50),
+                },
+                64
+            ),
+            WritePriority::Normal
+        );
+        assert_eq!(
+            write_budget(
+                &Request::SubscribeAgentV2 {
+                    pane: 1,
+                    limit: Some(50),
+                },
+                64
+            ),
+            WriteBudget::Bulk
+        );
+        for req in [
+            Request::AgentStreamPageV2 {
+                pane: 1,
+                before_seq: Some(10),
+                limit: Some(25),
+            },
+            Request::ReadAgentMedia {
+                pane: 1,
+                id: "a".repeat(64),
+                offset: 0,
+                max_bytes: 256 * 1024,
+            },
+        ] {
+            assert_eq!(request_priority(&req, 64), WritePriority::Bulk);
+            assert_eq!(write_budget(&req, 64), WriteBudget::Bulk);
+        }
+        assert_eq!(
             write_budget(
                 &Request::ApplyLayout {
                     json: "{}".into(),
@@ -5457,5 +5675,166 @@ mod tests {
             matches!(received[3], Request::Paste { ref text, .. } if text.len() == 17 * 1024 * 1024)
         );
         assert!(matches!(received[4], Request::Input { ref data, .. } if data == b"tail"));
+    }
+
+    #[test]
+    fn event_dropped_is_delivered_to_on_event_without_dropping_connection() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Event(Event::EventDropped { count: 19 }),
+            )
+            .unwrap();
+            let req: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            assert!(matches!(req.request, Request::CreatePaneIdempotent { .. }));
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: req.id,
+                    result: Ok(Response::PaneCreated { pane: 77 }),
+                },
+            )
+            .unwrap();
+        });
+
+        let (ev_tx, ev_rx) = crossbeam_channel::bounded(4);
+        let client = Client::from_stream(
+            client_stream,
+            "test",
+            false,
+            &[],
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(client.has_capability(thurm_proto::CAP_IDEMPOTENCY));
+        let ev = ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(ev, Event::EventDropped { count: 19 }));
+
+        let resp = client
+            .request(Request::CreatePaneIdempotent {
+                pane: thurm_proto::CreatePane::default(),
+                idempotency_key: Some("client-key".into()),
+            })
+            .unwrap();
+        assert!(matches!(resp, Response::PaneCreated { pane: 77 }));
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_with_reply_callback_does_not_hold_pending_lock_on_response_or_unreadable_frame() {
+        use std::io::Write;
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+
+            // 1. Normal Response whose callback re-enters `send_with_reply` (acquiring `pending`).
+            let req1: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: req1.id,
+                    result: Ok(Response::Ok),
+                },
+            )
+            .unwrap();
+
+            // 2. Follow-up request sent from inside req1's callback; reply with an unreadable
+            //    Response frame (valid envelope id, unknown variant) whose callback ALSO re-enters
+            //    `send_with_reply`.
+            let req2: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            let mut raw = codec::encode(&ServerMessage::Response {
+                id: req2.id,
+                result: Ok(Response::Ok),
+            })
+            .unwrap();
+            *raw.last_mut().unwrap() = 0xff;
+            assert!(codec::decode_message(&raw[4..]).is_err());
+            assert_eq!(codec::response_id(&raw[4..]), Some(req2.id));
+            peer.write_all(&raw).unwrap();
+            peer.flush().unwrap();
+
+            // 3. Final follow-up request sent from inside the unreadable-frame callback.
+            let req3: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: req3.id,
+                    result: Ok(Response::Ok),
+                },
+            )
+            .unwrap();
+        });
+
+        let client = Client::from_stream(client_stream, "test", false, &[], |_| {}, || {}).unwrap();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+
+        let c1 = client.clone();
+        client
+            .send_with_reply(Request::Ping, move |res1| {
+                assert!(matches!(res1, Ok(Response::Ok)), "{res1:?}");
+                let c2 = c1.clone();
+                c1.send_with_reply(Request::Ping, move |res2| {
+                    assert!(
+                        matches!(res2, Err(ref msg) if msg == UNREADABLE_ANSWER),
+                        "{res2:?}"
+                    );
+                    let done_tx_inner = done_tx.clone();
+                    c2.send_with_reply(Request::Ping, move |res3| {
+                        let _ = done_tx_inner.send(res3);
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            })
+            .unwrap();
+
+        let final_res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callbacks must not deadlock on pending.lock()");
+        assert!(matches!(final_res, Ok(Response::Ok)), "{final_res:?}");
+
+        drop(client);
+        server.join().unwrap();
     }
 }

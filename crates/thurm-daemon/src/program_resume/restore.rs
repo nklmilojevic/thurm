@@ -34,6 +34,36 @@ pub struct ResumeExecSpec {
     /// the owner's executable): the helper runs only a program found there. Empty: any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exe_dirs: Vec<String>,
+    /// Allowlisted environment variables to restore for this program (never persisted in plain
+    /// text or typed into a shell).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+}
+
+/// Validates restored environment variables against count/byte caps, syntax, duplicates, and
+/// hard denylist.
+pub fn validate_exec_env(env: &[(String, String)]) -> Result<(), &'static str> {
+    if env.len() > thurm_config::MAX_ENV_VARS {
+        return Err("too many resume environment variables");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(env.len());
+    let mut total = 0usize;
+    for (k, v) in env {
+        if !thurm_config::is_valid_env_name(k) || thurm_config::is_hard_denied_env(k) {
+            return Err("invalid or denied resume environment variable name");
+        }
+        if !seen.insert(k.as_str()) {
+            return Err("duplicate resume environment variable name");
+        }
+        if !thurm_config::is_valid_env_value(v) {
+            return Err("invalid or oversized resume environment variable value");
+        }
+        total = total.saturating_add(k.len() + v.len());
+        if total > thurm_config::MAX_ENV_TOTAL_BYTES {
+            return Err("resume environment exceeds size limit");
+        }
+    }
+    Ok(())
 }
 
 /// How long a restored pane's ticket waits for its shell to redeem it.
@@ -139,6 +169,9 @@ fn take_resume(ticket: &str) -> Result<ResumeExecSpec, String> {
         && !is_valid_cwd(dir)
     {
         return Err("invalid resume cwd".into());
+    }
+    if let Err(e) = validate_exec_env(&spec.env) {
+        return Err(e.into());
     }
     Ok(spec)
 }
@@ -306,10 +339,24 @@ pub fn exec_resume(ticket: &str, fallback_shell: &[String]) -> ! {
             }
         }
     };
-    let err = exec_no_shell_fallback(&program, path.as_deref(), |prog| {
-        unsafe { libc::execv(prog.as_ptr(), ptrs.as_ptr()) };
-        std::io::Error::last_os_error()
-    });
+    let err = if spec.env.is_empty() {
+        exec_no_shell_fallback(&program, path.as_deref(), |prog| {
+            unsafe { libc::execv(prog.as_ptr(), ptrs.as_ptr()) };
+            std::io::Error::last_os_error()
+        })
+    } else {
+        let Some(env_cstrings) = build_exec_envp(&spec.env) else {
+            eprintln!("thurm: resume environment contains invalid bytes");
+            fail(1);
+        };
+        let mut env_ptrs: Vec<*const libc::c_char> =
+            env_cstrings.iter().map(|c| c.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+        exec_no_shell_fallback(&program, path.as_deref(), |prog| {
+            unsafe { libc::execve(prog.as_ptr(), ptrs.as_ptr(), env_ptrs.as_ptr()) };
+            std::io::Error::last_os_error()
+        })
+    };
     let code = match err.raw_os_error() {
         Some(libc::EACCES | libc::ENOEXEC) => 126,
         _ => 127,
@@ -320,10 +367,32 @@ pub fn exec_resume(ticket: &str, fallback_shell: &[String]) -> ! {
         err.to_string()
     };
     eprintln!(
-        "thurm: cannot resume {}: {err}",
-        escape_display(&spec.argv[0])
+        "thurm: cannot resume {}: {}",
+        escape_display(&spec.argv[0]),
+        err
     );
     fail(code);
+}
+
+/// Builds a null-terminated `envp` `CString` vector by snapshotting `std::env::vars_os()`
+/// and overlaying validated `overrides`.
+pub(super) fn build_exec_envp(overrides: &[(String, String)]) -> Option<Vec<CString>> {
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    validate_exec_env(overrides).ok()?;
+    let mut merged: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (k, v) in overrides {
+        merged.insert(OsString::from(k), OsString::from(v));
+    }
+    let mut out = Vec::with_capacity(merged.len());
+    for (k, v) in merged {
+        let mut entry = k.into_vec();
+        entry.push(b'=');
+        entry.extend_from_slice(&v.into_vec());
+        out.push(CString::new(entry).ok()?);
+    }
+    Some(out)
 }
 
 /// A resume that failed: ends with `code`, or, for a pane whose only process this is

@@ -1,5 +1,239 @@
 # Changelog
 
+## v0.41.0 - 2026-12-28
+
+This release adds peer-to-peer phone and remote access, a native Agent Chat, and new terminal tools. It also fixes Codex, shell, and port forward problems.
+
+### New features
+
+- Iroh adds a peer-to-peer QUIC transport. Enable it with `[iroh.listen]` and manage it with `thurm iroh` commands.
+- `thurm remote add --iroh` adds a remote that connects over Iroh. The remote needs no SSH host.
+- `thurm-iroh-relay` runs a self-hosted relay with access control. Run `thurm iroh relay-check` to test it.
+- Pair an iPhone or iPad from the Mac with one scan and one click. The Mac asks before it allows access.
+- `thurm pair` pairs a phone from the terminal with one scan. It asks before it writes any key.
+- Pairing codes are short now. The phone gets the other setup details over the connection.
+- If your relay refuses a new code, the code uses public relays. Add the phone's Iroh ID to your relay allowlist afterward.
+- The browser client connects over Iroh when the URL has an `#iroh=` fragment.
+- Iroh uses the X25519MLKEM768 post-quantum key exchange when both peers support it.
+- `thurm ios run`, `publish`, `list`, and `remove` install iOS builds on a phone through Thurm. Set `[ios] manifest_url` to allow installs.
+- `thurm open` forwards OAuth callback ports from a remote host. Sign-in links work without manual forwards.
+- Drop files or folders on a pane to upload them to the shell directory. The pane header shows progress.
+- `thurm://session` links open a pane. Copy Session Link copies one.
+- Close Port Forward is available in the command palette.
+- Agent Chat opens first on capable hosts. It remembers the provider you choose for each host.
+- Codex Full Access is available when the host owner allows it. Standard access stays the default.
+- Agent Chat can start a new agent in a pane, optionally in a new Git worktree.
+- `thurm acp` and `thurm plain` start ACP agents. Opt-in shell wrappers provide the same commands.
+- Antigravity is found on the host and runs over ACP.
+- Chat and Terminal share one conversation per agent. `⌘J` shows a terminal drawer under Chat.
+- Follow-up prompts queue by default. You can reorder, pause, or steer them.
+- Agents that need input move to the middle of the window. `⇧⌘U` peeks at the agent that waited longest.
+- Floating panes sort by urgency. Permission requests appear first.
+- Claude Code permission prompts show the exact request. `[agents.policy]` rules can allow or deny it natively.
+- Plugin blocks are full-pane Lua views. They support tables, tabs, code, diffs, and inputs.
+- `thurm emit` writes rich cards into scrollback. Outside Thurm, it writes plain text.
+- Command lenses show a table or summary for finished commands. Raw output stays one click away.
+- Mobile clients show typed characters before the host echoes them.
+
+### Fixes
+
+- Port forwards open their listener again after iOS removes it.
+- Agent hooks stay in their pane when a nested terminal or fish runs them.
+- Codex hook installs keep trusted commands and do not ask for new trust at startup.
+- Codex started from Chat keeps its hooks in its own pane.
+- Clipboard shims stay first on PATH after prompt hooks reset it.
+- The first Codex prompt in a new pane no longer shows an error when it succeeds.
+- Codex completion previews no longer block the next prompt.
+- Codex exec activity shows the command, failed exit codes, and changed files.
+- Repeated Antigravity calls count as one turn.
+- Chat finds providers and SDKs under launchd.
+- Interrupts are rejected after the selected turn ends. Stop no longer reaches a new turn.
+- Handoff history keeps the first request and the latest turns.
+- Client response callbacks no longer deadlock when they take another lock.
+- Local Mac installs use Xcode linking.
+- Linux musl builds compile again.
+- Iroh drops a pooled connection when its hello fails, so reconnects are faster.
+- Chat controls return after a confirmed session resume.
+
+### Other changes
+
+- Agent transcripts stream within 50 ms of a write.
+- Git and process probes use less CPU on macOS.
+- Terminal parsing, search, and block tracking are faster.
+- Web terminal scrolling and chat rendering are faster.
+- Agent Chat trims old history without a full rebuild.
+
+## Unreleased
+
+### Breaking changes
+
+- Removed the parallel managed chat stack (`thurm chat`, managed daemon threads, and managed chat views) in favor of terminal-native agent chat. New builds cannot open old managed threads, and starting an agent in a terminal pane does not import managed transcripts.
+- Terminal handoffs on macOS and the CLI now read only the latest transcript page (up to 40 items), and `thurm task handoff --review-history` reviews that page without fetching older pages.
+- Before upgrading from a managed-chat build, finish or stop active turns and save needed transcripts privately with the old CLI (`thurm chat list` and `thurm --json chat page THREAD --after SEQ` until `more` is `false`). Save memory-only threads while the old daemon is still running because they disappear on a full restart.
+- Persisted encrypted journals (`managed-chat/state.seal` in the daemon state directory) are left untouched on disk and not deleted on startup. To recover a persisted journal later, preserve the encrypted state file, original keyring key, state path, trusted-root config, and a compatible old build (subject to the old journal's expiry behavior).
+
+## v0.40.0 - 2026-12-10
+
+This release lets you open remote folders in local Zed. It also adds pane drag handles and fixes macOS crashes, memory leaks, and accessibility issues.
+
+### New features
+- Run `zed .` in a remote pane to open that folder in Zed on your Mac. Run `thurm remote doctor` to add the `zed` shim.
+- Hover a pane header and drag its handle to swap panes. Drop on a pane edge to split that pane.
+- The Tasks and Inspector sidebar now opens and closes per tab. Each tab keeps its own mode and pinned list.
+- Short horizontal cursor moves no longer show a trail. Set `cursor.shader_min_distance` to `0` to show a trail on every move.
+
+### Fixes
+- Thurm no longer quits with SIGPIPE after sleep or wake on macOS.
+- Remote panes reconnect about 70% faster after sleep or wake. Remote work resumes sooner.
+- Display links, observers, and caches now release when panes and windows close. Memory use stays lower over time.
+- VoiceOver reads the selected terminal text and the correct pane name.
+- The Edit menu includes Undo, Redo, and Cut. `⌘W` closes the pane or window that has focus.
+- File open and save dialogs now appear as sheets on their window. They no longer block other windows.
+- Settings and Pair iPhone controls have clearer labels for VoiceOver and Voice Control.
+
+### Other changes
+- Agent chat, the attention inbox, and the inspector redraw less often.
+- Font and theme pickers no longer lag when the pointer moves over them.
+
+## v0.39.0 - 2026-12-08
+
+Thurm now has a new padding extend style. It stops edge highlights from spreading over large top and bottom insets.
+
+### New features
+
+- Adds the `dominantBackground` value for `PaddingExtendStyle`. It fills the outer padding with the dominant background color of the grid. Cursorline and statusline highlights no longer stretch across large top and bottom insets.
+
+## v0.38.1 - 2026-12-08
+
+This release fixes `Cmd+C` in terminal apps and speeds up SSH reconnects after macOS sleep.
+
+### Fixes
+
+- Apps that use the Kitty keyboard protocol, such as Codex, now receive `Cmd+C` when no native selection exists. Before, `Cmd+C` did nothing in these apps.
+- Thurm reconnects SSH remote hosts faster after macOS wakes from sleep. Before, reconnects stalled for 10 to 120 seconds.
+
+## v0.38.0 - 2026-12-07
+
+This release adds Agent Chat, a permission dock, a policy engine, and direct SSH and Mosh hosts. It also fixes clipboard, PATH, and Git safety problems.
+
+### New features
+
+- Agent Chat is a new, opt-in view for agent panes, with inline image previews. Set `[agents] default_view` to `chat`, or press `⇧⌘M`, to use it.
+- The permission dock shows the exact command or path an agent asks to run. You can allow, deny, or interrupt the agent there. Press `⌘⇧I` to open the Agent Attention Inbox for all hosts.
+- `[agents.policy]` sets rules that allow, deny, escalate, or ask for agent tool calls. Use `thurm agent audit` to read the log of policy decisions.
+- The Diff tab in the right inspector shows git changes and draws only visible rows, so large diffs stay fast. Select a file, hunk, or line range to send it to the agent as a review comment.
+- Use `thurm task` to run an agent in its own git worktree or jj workspace. Use `thurm task compare` to view several agents side by side and merge the best result.
+- Direct SSH and Mosh hosts connect without Tailscale. Add one with `thurm remote add --direct` or in the Remote Hosts settings.
+- Use `thurm wireguard` to manage profiles. Mosh works over WireGuard, `thurm remote doctor` checks OpenCode, and the `[wireguard.listen]` listener restarts cleanly on the same port.
+- Thurm finds hosts on your tailnet with `thurm remote discover`. Hosts can also share a signed host book between your devices.
+- A browser pane shows a web page beside your terminal, and remote dev servers open through an automatic tunnel. Control it with `thurm browser` or the `thurm.browser` Lua functions.
+- Each semantic command block has a sticky header, fold, pin, and Send Failure to Agent actions. Settings in `[terminal]`, such as `command_blocks_gutter`, change how blocks look.
+- Set `[ai]` to use Apple Intelligence, Ollama, MLX, or an OpenAI-compatible server. `thurm replay export` saves a pane as a redacted `.cast` file that starts at the first output.
+- Set `enabled` in `[daemon.persistent_scrollback]` to keep scrollback across a reboot, encrypted with a Keychain key. After a reboot, a picker lets you choose which programs to resume.
+- `thurm mcp` runs a Model Context Protocol server for agents, over stdio or a loopback HTTP port. It lets agents use panes, todo lists, diffs, ports, and browser pages in one workspace by default.
+- Plugins can show badges in the pane header and sidebar, and inspector panels. The `thurm.ui` Lua helpers build them.
+- `thurm share create` makes a guest link for one pane or a workspace. Guests can view the pane in a browser, and you approve any request to control it.
+- The web client adds clickable links, Copy Mode, scrollback search, a font popover, and light and dark theme sync. It also adds layout controls for splits and tabs.
+- thurm-nvim syncs Neovim tabs, splits, and window moves with Thurm. Neovim splits open as native Thurm panes.
+- The sidebar is compact and lists all hosts by default. Set `window.sidebar_compact` and `window.sidebar_by_host` to `false` to change it.
+
+### Fixes
+
+- Git safety checks no longer fail on clean repos when Thurm starts from the Dock.
+- Thurm finds `git` and `jj` from your login shell PATH, including Nix and Homebrew, when it starts from the Dock.
+- Copies from SSH sessions reach the desktop clipboard when the remote host runs macOS. `pbcopy` and `pbpaste` work on macOS hosts.
+- Pi copies reach attached Thurm clients. Thurm sets `PI_CLIPBOARD_OSC52=1` when `terminal.osc52` allows copy.
+
+### Other changes
+
+- The documentation covers the features in this release.
+- The documentation site uses the new thurm.rs theme and plain language.
+
+## v0.37.0 - 2026-12-06
+
+This release adds userspace WireGuard tunnels, Vim-style Copy Mode, `thurm migrate`, and a Diagnostics window. It also improves Settings and fixes macOS shortcuts, Program Resume, and concurrency races.
+
+### New features
+
+- Adds in-app WireGuard tunnels (`[wireguard.<name>]`) that connect remote hosts without a system VPN profile or root access. Includes a Settings tunnel manager for `.conf` imports, Add Host tunnel selection, and redacted secrets in settings output.
+- Adds the `ssh_agent` setting and `thurm remote forward NAME --ssh-agent`. Hosts can use a password manager or hardware SSH agent.
+- Adds Vim-style Copy Mode (`Cmd+Shift+C`) with motions, visual selections, and scrollback search.
+- Adds key sequences (such as `ctrl+a>c`) and modal keymaps for Lua plugins.
+- Adds a Shortcut Recorder in Settings to record shortcuts and key sequences with the keyboard.
+- Adds Undo Close with `Cmd+Shift+T` and `thurm undo-close`, backed by daemon support so closed panes or tabs stay available briefly.
+- Adds Tab Tear-Off, per-tab mute, and Mark as Unread. Drag a tab out of the tab strip to open it in a new window.
+- Adds a menu bar mode (`window.app_icon_visibility`) and an active-agent menu in the Dock and menu bar.
+- Adds a Diagnostics Inspector under Help. Copy Debug Info produces a report with private host names and secrets removed.
+- Adds `thurm migrate` to import fonts, colors, settings, and keybindings from Ghostty, tmux, WezTerm, Kitty, iTerm2, Alacritty, and Zellij (previewed by default unless `--apply` is passed).
+- Adds `thurm open` and `thurm.ui.open`. Links and files open on your Mac, even when the pane runs on a remote host.
+- Adds AppleScript commands, App Intents for Shortcuts, Finder Services, and Continuity Handoff from Mac to iPhone and iPad.
+- Adds Program Resume v2, removing risky flags from restored commands and detecting foreground programs.
+- Adds animated row reflow on window resize (`smooth_resize`), rounded selection corners, copy pulse (`copy_pulse`), and `[colors] linear_blending`.
+- Adds cursor trail shaders (`[cursor] shader`) with nine effects.
+- Adds encrypted temporary storage for idle pane scrollback (`[session] idle_suspend_secs`).
+- Adds font thickening on iPhone and iPad so text matches the desktop app more closely.
+- Adds idempotency keys for pane creation so retries after a lost connection never create duplicate panes.
+- Teaches coding agents to use `thurm todo` for multi-step tasks via the updated session context.
+- Redesigns Settings in the macOS System Settings style with Back/Forward navigation, Spotlight search, active-theme colors, and a live Theme Tweaker.
+
+### Fixes
+
+- Fixes a bug where pressing lowercase `f` toggled Full Screen (`Ctrl+Cmd+F`).
+- Fixes `Cmd+Shift+C` so Copy Mode starts even when focus is outside the terminal.
+- Fixes a stray line in the collapsed sidebar title bar that overlapped the pane header icon.
+- Fixes the copy pulse so it shows on text after the selection clears.
+- Fixes Program Resume detection for Python installed from the macOS Framework.
+- Fixes a race in remote pairing where concurrent edits to `authorized_keys` could overwrite each other or remove a live lock.
+- Fixes a race in user shell and user name lookups in the daemon and CLI.
+- Fixes Settings delays by opening faster and loading font and theme lists in the background.
+- Fixes helper commands that waited until timeout after exiting.
+
+### Other changes
+
+- Adds automatic signing identity selection to `macos/build.sh` so local builds keep macOS permissions after a rebuild.
+
+## v0.36.0 - 2026-12-05
+
+This release shows sidebar usage limits in a compact form. It also fixes blank terminal panes after switches and wake events.
+
+### New features
+
+- The macOS sidebar shows usage limits as one row of provider badges. The row uses less space than the old footer.
+- Each enabled provider has one badge. The ring shows the quota left. A warning color marks low quota, and a dot marks stale or failed data.
+- Hover over a badge to open the usage card. Click a badge to pin the card open.
+- The usage card shows each limit window with a progress bar and a reset countdown.
+- The usage card shows an update age for each provider. Click Refresh to update the usage data.
+- The usage card does not take keyboard focus. Typing continues in the terminal.
+- Click outside the card, press `Escape`, or collapse the sidebar to close the card.
+
+### Fixes
+
+- Terminal panes no longer show a blank background after tab switches, workspace switches, or notification clicks.
+- Terminal panes redraw after the Mac wakes from sleep, the active Space changes, or a window is restored from the Dock.
+
+## v0.35.0 - 2026-12-05
+
+This release adds a todo checklist, remote plugin support, and theme-based icons. It also fixes blank panes and clipboard copies for desktop apps on the tailnet.
+
+### New features
+
+- Adds a native todo checklist for agents and users, with a drawer in the macOS app and web client. Agents learn to use `thurm todo` from the thurm skill.
+- Adds plugin actions over SSH and Tailscale. Focused remote panes show that host's plugin actions in the Command Palette.
+- Adds the Leaf plugin, which is built in and turns on when the `leaf` binary exists. Cmd-click opens web links in the browser, and Cmd-Option-click opens them and file previews in Leaf.
+- Adds `colors.theme_icons`, which is on by default. Shell and process icons now use the colors of the active theme.
+- Removes the divider lines beside the sidebar and adds Antigravity (`agy`) usage limits. Set `window.sidebar_usage_agy` to `true` to show them.
+- Adds more detail to Live Activity updates, such as branch, diff counts, progress, and turn time.
+- Plugins can now accept typed text in a pick and use search text and action keywords. Plugins can also remove actions with `thurm.unaction`.
+- Adds smoother scroll for full-screen terminal apps on iOS. The macOS app does not change.
+
+### Fixes
+
+- Panes no longer stay blank until you type after resize, sidebar, or window changes.
+- Panes no longer stay blank after a notification click or on the first draw with Display P3.
+- Desktop apps attached over the tailnet again receive clipboard copies from the host. Copy-on-select and OSC 52 copies now reach them.
+- Mobile apps now receive plugin action updates after they connect.
+- Nix package builds no longer fail on the bundled Leaf plugin.
+
 ## v0.34.1 - 2026-12-04
 
 This release gives thurm TLS connections a hybrid post-quantum key exchange. No action is needed to keep working.

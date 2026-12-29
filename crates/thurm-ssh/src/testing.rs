@@ -529,5 +529,6 @@ pub fn target(server: &TestServer) -> Target {
         socket: None,
         allow_tailscale_ssh: false,
         ssh_compression: None,
+        wireguard: None,
     }
 }

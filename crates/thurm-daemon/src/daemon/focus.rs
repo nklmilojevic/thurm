@@ -49,6 +49,7 @@ impl FocusLog {
 
     /// `pane` is gone: forget who focused it.
     pub fn pane_closed(&mut self, pane: PaneId) {
+        self.now.retain(|_, p| *p != pane);
         self.last.remove(&pane);
     }
 

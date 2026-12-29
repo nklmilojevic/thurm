@@ -13,3 +13,4 @@ flate2.workspace = true
 aes = { version = "0.9", default-features = false }
 ocb3 = { version = "0.2", default-features = false, features = ["alloc"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+thurm-wg.workspace = true

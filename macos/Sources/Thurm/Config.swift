@@ -61,7 +61,29 @@ enum RemoteIcon {
 
 /// `config.window.option_as_alt`.
 enum OptionAsAlt: String, Sendable {
-    case none, left, right, both
+    case none, left, right, both, automatic
+}
+
+/// `config.window.pane_headers`: how per-pane header strips are displayed.
+enum PaneHeadersMode: String, Sendable {
+    case always, hover, hidden
+}
+
+/// `config.window.toolbar_visibility`: how the top toolbar and tab strip are displayed.
+enum ToolbarVisibility: String, Sendable {
+    case always, hover, hidden
+}
+
+/// `config.window.app_icon_visibility`: where Thurm shows its icon on macOS.
+enum AppIconVisibility: String, Sendable {
+    case dockOnly = "dock_only"
+    case dockAndMenuBar = "dock_and_menu_bar"
+    case menuBarOnly = "menu_bar_only"
+}
+
+/// `config.terminal.custom_url_schemes`: policy for opening custom URL schemes from terminal links.
+enum CustomURLSchemesPolicy: String, Sendable {
+    case ask, always, never
 }
 
 /// `config.quick_terminal.position`: the screen edge the quick terminal slides in from.
@@ -112,6 +134,27 @@ extension Theme {
         }
         self = theme
     }
+
+    func jsonObject() -> [String: Any] {
+        var pal = Array(palette.prefix(16))
+        while pal.count < 16 {
+            pal.append(pal.last ?? foreground)
+        }
+        return [
+            "name": name,
+            "foreground": foreground,
+            "background": background,
+            "cursor": cursor,
+            "cursor_text": cursorText,
+            "selection_foreground": selectionForeground,
+            "selection_background": selectionBackground,
+            "palette": pal,
+        ]
+    }
+
+    func toJSONString() -> String {
+        JSON.encode(jsonObject())
+    }
 }
 
 struct ThemeChoice: Sendable {
@@ -146,14 +189,25 @@ struct UserCommand: Equatable, Sendable {
     let name: String
     let key: String
     var title: String = ""
+    var description: String = ""
     /// A submenu of the Commands menu ("Git"); none for "" and "Commands".
     var category: String = ""
     /// Only on its key, not in the menu or the palette.
     var hidden = false
     /// What the action gets on this entry, as JSON (a key bound with arguments).
     var args: String? = nil
+    /// Extra search terms for the command palette (not shown in menus).
+    var keywords: [String] = []
+    /// Daemon host that provides this action (`nil` means `localHost`).
+    var host: HostId? = nil
 
     var displayTitle: String { title.isEmpty ? name : title }
+
+    /// Extra text indexed by the command palette (keywords and description).
+    var searchExtras: String {
+        let parts = keywords.filter { !$0.isEmpty } + (description.isEmpty ? [] : [description])
+        return parts.joined(separator: " ")
+    }
 }
 
 /// `colors.display_p3` of the loaded config: theme colors are Display P3 values, as the
@@ -196,6 +250,8 @@ final class AppConfig {
     // [window]
     var paddingX: CGFloat = 8
     var paddingY: CGFloat = 6
+    var paddingExtend: PaddingExtendMode = .automatic
+    var programHeaderColor = false
     var opacity: CGFloat = 1
     var optionAsAlt: OptionAsAlt = .none
     var columns = 110
@@ -206,12 +262,16 @@ final class AppConfig {
     var activePaneBorder = false
     /// `window.auto_balance`: even out a tab's splits when a pane opens or closes.
     var autoBalance = true
-    var paneHeaders = true
+    var paneHeaders: PaneHeadersMode = .always
+    var toolbarVisibility: ToolbarVisibility = .always
     var paneGap: CGFloat = 6
+    var focusFollowsMouse = false
+    var pinchToZoom = true
     var animationSpeed = AnimationSpeed.normal
     /// `window.tab_style == "sidebar"`: vertical tabs instead of the native tab bar.
     var sidebarTabs = true
     var quitAfterLastWindow = false
+    var appIconVisibility: AppIconVisibility = .dockOnly
     /// `window.blur` > 0: blur what is behind a translucent window.
     var blur = 0
     /// `window.material`: the chrome's backdrop when the window is translucent.
@@ -222,25 +282,37 @@ final class AppConfig {
     /// `window.sidebar_all_workspaces`: every workspace's tabs in the sidebar.
     var sidebarAllWorkspaces = false
     /// `window.sidebar_by_host`: every host's tabs in the sidebar, under the host.
-    var sidebarByHost = false
+    var sidebarByHost = true
     /// `window.sidebar_host`: with `sidebarByHost`, the one host listed (nil: every host).
     var sidebarHost: HostId?
     /// `window.sidebar_active_only`: only the tabs where something is going on.
     var sidebarActiveOnly = false
     /// `window.sidebar_compact`: single-line rows in the sidebar (icon and title only).
-    var sidebarCompact = false
+    var sidebarCompact = true
     var mouseNavigationButtons = true
-    /// `window.sidebar_usage_claude` / `_codex`: whose subscription limits show below the tabs.
+    /// `window.sidebar_usage_claude` / `_codex` / `_agy`: whose subscription limits show below the tabs.
     var sidebarUsage: Set<UsageProvider> = []
 
     // [cursor]
     var cursorBlink = false
     var cursorThickness: CGFloat = 2
+    var cursorShader: CursorShaderPreset = .none
+    var cursorShaderCustomPath = ""
+    var cursorShaderMinDistance: Int = CursorEffectTimeline.defaultMinHorizontalDistance
 
     // [terminal]
     var scrollMultiplier: CGFloat = 3
     var smoothScroll = true
+    var smoothResize = true
     var tabCompletion = true
+    var selectionCornerRadius: Float = 3.0
+    var copyPulse = true
+    var terminalAnchor: TerminalAnchorMode = .top
+    var commandBlocksGutter: CommandBlockGutterMode = .quiet
+    var commandBlocksStickyHeader: CommandBlockStickyHeaderMode = .scrollback
+    var commandBlocksBadges = true
+    var customURLSchemes: CustomURLSchemesPolicy = .ask
+    var trustedURLSchemes: [String] = []
 
     // [session]
     var quitTerminates = false
@@ -266,6 +338,18 @@ final class AppConfig {
     // [ai]
     var aiExplain = false
 
+    // [agents]
+    static let defaultBringToMiddlePauseMs: UInt64 = 800
+    static let minBringToMiddlePauseMs: UInt64 = 200
+    static let maxBringToMiddlePauseMs: UInt64 = 5000
+    var agentDefaultView: AgentDefaultView = .terminal
+    var bringToMiddle = true
+    var bringToMiddlePauseMs: UInt64 = AppConfig.defaultBringToMiddlePauseMs
+    var parkedUrgencySort = true
+
+    // [programs]
+    var nvimSplitDelegation = true
+
     // [push]
     struct Push: Sendable {
         var enabled = true
@@ -278,6 +362,7 @@ final class AppConfig {
     var updateChannel = "auto"
     var checkForUpdates = true
     var downloadUpdates = false
+    var quietUpdateRelaunch = false
 
     // [quick_terminal]
     var quickHotkey = ""
@@ -295,6 +380,8 @@ final class AppConfig {
     var themePalette = false
     var blendBackgrounds = false
     var displayP3 = false
+    var linearBlending = false
+    var themeIcons = true
 
     /// What the renderer does to cell colors. The theme palette implies better contrast.
     var colorAdjustments: ColorAdjustments {
@@ -322,8 +409,13 @@ final class AppConfig {
     var programMarks: [String: String] = [:]
     /// `[[remote]]` hosts, by name (connected in the background; see Remote.swift).
     var remoteNames: [String] = []
+    /// Enabled `[[remote]]` hosts (`enabled != false`), which auto-connect at startup.
+    var enabledRemoteNames: [String] = []
     /// `[[remote]]` icons, by host name (preset id or SF Symbol; unset = default globe).
     var remoteIcons: [HostId: String] = [:]
+    /// Explicit session-link aliases (`[[remote]].aliases`) mapping an incoming host alias (e.g.
+    /// `"Work Mac"`) to its canonical configured `[[remote]].name` (e.g. `"Work-Mac"`).
+    var remoteSessionLinkAliases: [String: HostId] = [:]
     var configPath = ""
     var loadError: String?
     /// Settings the config file has that this build doesn't know (ignored).
@@ -413,6 +505,10 @@ final class AppConfig {
         if let w = c["window"] as? [String: Any] {
             paddingX = CGFloat(clamped(w["padding_x"], 0, 200) ?? Double(paddingX))
             paddingY = CGFloat(clamped(w["padding_y"], 0, 200) ?? Double(paddingY))
+            if let ext = jsonString(w["padding_extend"]).flatMap(PaddingExtendMode.init(rawValue:)) {
+                paddingExtend = ext
+            }
+            programHeaderColor = jsonBool(w["program_header_color"]) ?? programHeaderColor
             opacity = CGFloat(min(1, max(0.05, jsonDouble(w["opacity"]) ?? Double(opacity))))
             if let o = jsonString(w["option_as_alt"]), let v = OptionAsAlt(rawValue: o) { optionAsAlt = v }
             columns = min(1000, max(10, jsonInt(w["columns"]) ?? columns))
@@ -422,13 +518,25 @@ final class AppConfig {
                 ?? Double(unfocusedSplitDim))))
             activePaneBorder = jsonBool(w["active_pane_border"]) ?? activePaneBorder
             autoBalance = jsonBool(w["auto_balance"]) ?? autoBalance
-            paneHeaders = jsonBool(w["pane_headers"]) ?? paneHeaders
+            if let ph = jsonString(w["pane_headers"]).flatMap(PaneHeadersMode.init(rawValue:)) {
+                paneHeaders = ph
+            } else if let legacy = jsonBool(w["pane_headers"]) {
+                paneHeaders = legacy ? .always : .hidden
+            }
+            if let tv = jsonString(w["toolbar_visibility"]).flatMap(ToolbarVisibility.init(rawValue:)) {
+                toolbarVisibility = tv
+            }
             paneGap = CGFloat(clamped(w["pane_gap"], 0, 64) ?? Double(paneGap))
+            focusFollowsMouse = jsonBool(w["focus_follows_mouse"]) ?? focusFollowsMouse
+            pinchToZoom = jsonBool(w["pinch_to_zoom"]) ?? pinchToZoom
             if let a = jsonString(w["animation_speed"]).flatMap(AnimationSpeed.init(rawValue:)) { animationSpeed = a }
             if let style = jsonString(w["tab_style"]) { sidebarTabs = style == "sidebar" }
             blur = min(100, max(0, jsonInt(w["blur"]) ?? blur))
             if let m = jsonString(w["material"]).flatMap(WindowMaterial.init(rawValue:)) { material = m }
             quitAfterLastWindow = jsonBool(w["quit_after_last_window"]) ?? quitAfterLastWindow
+            if let v = jsonString(w["app_icon_visibility"]).flatMap(AppIconVisibility.init(rawValue:)) {
+                appIconVisibility = v
+            }
             sidebarWidth = CGFloat(min(480, max(180, jsonDouble(w["sidebar_width"]) ?? Double(sidebarWidth))))
             sidebarGroupByRepo = jsonBool(w["sidebar_group_by_repo"]) ?? sidebarGroupByRepo
             sidebarAllWorkspaces = jsonBool(w["sidebar_all_workspaces"]) ?? sidebarAllWorkspaces
@@ -448,16 +556,51 @@ final class AppConfig {
             themePalette = jsonBool(colors["theme_palette"]) ?? themePalette
             blendBackgrounds = jsonBool(colors["blend_backgrounds"]) ?? blendBackgrounds
             displayP3 = jsonBool(colors["display_p3"]) ?? displayP3
+            linearBlending = jsonBool(colors["linear_blending"]) ?? linearBlending
+            themeIcons = jsonBool(colors["theme_icons"]) ?? themeIcons
         }
         themeColorsAreDisplayP3 = displayP3
         if let cur = c["cursor"] as? [String: Any] {
             cursorBlink = jsonBool(cur["blink"]) ?? cursorBlink
             cursorThickness = CGFloat(clamped(cur["thickness"], 0, 20) ?? Double(cursorThickness))
+            if let s = jsonString(cur["shader"]).flatMap(CursorShaderPreset.init(rawValue:)) {
+                cursorShader = s
+            }
+            if let p = jsonString(cur["shader_custom_path"]) {
+                cursorShaderCustomPath = p
+            }
+            cursorShaderMinDistance = min(CursorEffectTimeline.maxMinHorizontalDistance,
+                                          max(0, jsonInt(cur["shader_min_distance"]) ?? cursorShaderMinDistance))
         }
         if let term = c["terminal"] as? [String: Any] {
             smoothScroll = jsonBool(term["smooth_scroll"]) ?? smoothScroll
+            smoothResize = jsonBool(term["smooth_resize"]) ?? smoothResize
             tabCompletion = jsonBool(term["tab_completion"]) ?? tabCompletion
             scrollMultiplier = CGFloat(clamped(term["scroll_multiplier"], 0.1, 100) ?? Double(scrollMultiplier))
+            selectionCornerRadius = Float(clamped(term["selection_corner_radius"], 0, 32)
+                ?? Double(selectionCornerRadius))
+            copyPulse = jsonBool(term["copy_pulse"]) ?? copyPulse
+            if let anchor = jsonString(term["terminal_anchor"]).flatMap(TerminalAnchorMode.init(rawValue:)) {
+                terminalAnchor = anchor
+            }
+            if let gutter = jsonString(term["command_blocks_gutter"]).flatMap(CommandBlockGutterMode.init(rawValue:)) {
+                commandBlocksGutter = gutter
+            }
+            if let sticky = jsonString(term["command_blocks_sticky_header"]).flatMap(CommandBlockStickyHeaderMode.init(rawValue:)) {
+                commandBlocksStickyHeader = sticky
+            }
+            commandBlocksBadges = jsonBool(term["command_blocks_badges"]) ?? commandBlocksBadges
+            if let policy = jsonString(term["custom_url_schemes"]).flatMap(CustomURLSchemesPolicy.init(rawValue:)) {
+                customURLSchemes = policy
+            }
+            if let trusted = term["trusted_url_schemes"] as? [String] {
+                var seen = Set<String>()
+                trustedURLSchemes = trusted.compactMap { raw in
+                    let normalized = raw.lowercased()
+                    guard seen.insert(normalized).inserted else { return nil }
+                    return normalized
+                }
+            }
         }
         if let session = c["session"] as? [String: Any] {
             quitTerminates = (jsonString(session["quit"]) ?? "detach") == "terminate"
@@ -484,6 +627,22 @@ final class AppConfig {
         if let ai = c["ai"] as? [String: Any] {
             aiExplain = (jsonBool(ai["enabled"]) ?? false) && (jsonBool(ai["explain"]) ?? true)
         }
+        if let agents = c["agents"] as? [String: Any] {
+            if let view = jsonString(agents["default_view"]).flatMap(AgentDefaultView.init(rawValue:)) {
+                agentDefaultView = view
+            }
+            bringToMiddle = jsonBool(agents["bring_to_middle"]) ?? bringToMiddle
+            if let pause = jsonUInt64(agents["bring_to_middle_pause_ms"]) {
+                bringToMiddlePauseMs = min(
+                    max(pause, Self.minBringToMiddlePauseMs),
+                    Self.maxBringToMiddlePauseMs
+                )
+            }
+            parkedUrgencySort = jsonBool(agents["parked_urgency_sort"]) ?? parkedUrgencySort
+        }
+        if let programs = c["programs"] as? [String: Any] {
+            nvimSplitDelegation = jsonBool(programs["nvim_split_delegation"]) ?? nvimSplitDelegation
+        }
         if let p = c["push"] as? [String: Any] {
             push = Push(enabled: jsonBool(p["enabled"]) ?? true,
                         relay: jsonString(p["relay"]).flatMap { $0.isEmpty ? nil : $0 },
@@ -493,6 +652,7 @@ final class AppConfig {
             updateChannel = jsonString(u["channel"]) ?? updateChannel
             checkForUpdates = jsonBool(u["check_automatically"]) ?? checkForUpdates
             downloadUpdates = jsonBool(u["download_automatically"]) ?? downloadUpdates
+            quietUpdateRelaunch = jsonBool(u["quiet_update_relaunch"]) ?? quietUpdateRelaunch
         }
         if let q = c["quick_terminal"] as? [String: Any] {
             quickHotkey = jsonString(q["hotkey"]) ?? quickHotkey
@@ -505,12 +665,37 @@ final class AppConfig {
         }
         if let remotes = c["remote"] as? [[String: Any]] {
             remoteNames = remotes.compactMap { jsonString($0["name"]) }
+            enabledRemoteNames = remotes.compactMap { r in
+                guard let name = jsonString(r["name"]) else { return nil }
+                let enabled = jsonBool(r["enabled"]) ?? true
+                return enabled ? name : nil
+            }
             remoteIcons = Dictionary(uniqueKeysWithValues: remotes.compactMap { r in
                 guard let name = jsonString(r["name"]),
                       let icon = jsonString(r["icon"])?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !icon.isEmpty else { return nil }
                 return (name, icon)
             })
+            let knownNames = Set(remoteNames)
+            var aliasMap: [String: HostId] = [:]
+            var ambiguousAliases = Set<String>()
+            for r in remotes {
+                guard let name = jsonString(r["name"]),
+                      let aliases = r["aliases"] as? [Any] else { continue }
+                for raw in aliases {
+                    guard let alias = raw as? String,
+                          alias != localHost,
+                          !knownNames.contains(alias),
+                          ExternalRoute.isValidSessionHost(alias) else { continue }
+                    if aliasMap[alias] != nil || ambiguousAliases.contains(alias) {
+                        aliasMap.removeValue(forKey: alias)
+                        ambiguousAliases.insert(alias)
+                    } else {
+                        aliasMap[alias] = name
+                    }
+                }
+            }
+            remoteSessionLinkAliases = aliasMap
         }
     }
 

@@ -2,9 +2,14 @@
 //! plugins use (panes, the UI, running programs). Every caller is a [`Client`]: an app or the
 //! CLI on the socket, or a plugin the daemon runs, through a client of its own.
 
+pub mod blocks;
+pub mod lenses;
 pub mod registry;
+pub mod widgets;
 
 use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -32,12 +37,18 @@ const MAX_DEPTH: u32 = 16;
 /// How long a provider has to carry out an action, and the user to answer a picker.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
+/// Maximum byte length of a `ui.open` target URL or path.
+const MAX_OPEN_TARGET_BYTES: usize = 8192;
+
 /// A question to a client: who was asked, how deep an action it is (0 for one to the user),
 /// whether it is a port-forward request, and where the answer goes.
 struct Pending {
     to: u64,
     depth: u32,
     is_forward: bool,
+    /// Client that initiated the root action invocation (so UI prompts and pane placement
+    /// triggered while executing an action route back to the calling remote or local UI).
+    origin_client: Option<u64>,
     tx: Sender<ext::Reply>,
 }
 
@@ -58,6 +69,16 @@ fn pick_forwarding_app(forwards: &HashMap<u64, ForwardHolder>) -> Option<u64> {
 #[derive(Default)]
 pub struct Ext {
     registry: Mutex<Registry>,
+    widgets: Mutex<widgets::WidgetRegistry>,
+    blocks: Mutex<blocks::BlockRegistry>,
+    /// Held across registry mutation and notice enqueueing for block lifecycle changes so close
+    /// and reopen notices for a reused ID stay strictly ordered. Never held during disk I/O.
+    blocks_lifecycle_lock: Mutex<()>,
+    blocks_save_lock: Mutex<()>,
+    lenses: Mutex<lenses::LensRegistry>,
+    /// Serializes lens cache mutations with `LENS_UPDATED` / `LENS_CLEARED` broadcasts so a
+    /// stale update can never follow a pane close or clear. Acquired BEFORE `lenses`.
+    lenses_notice_lock: Mutex<()>,
     /// Questions sent to clients (an action to carry out, a picker to show), by id: the asked
     /// client and where its answer goes.
     pending: Mutex<HashMap<u64, Pending>>,
@@ -80,6 +101,20 @@ pub struct Ext {
     /// whether that look left it out (it had unsubscribed meanwhile): back by the time the
     /// look is done, it is queued again.
     ports_joining: Mutex<HashMap<u64, bool>>,
+}
+
+impl Ext {
+    pub(super) fn new(state_dir: &Path) -> Self {
+        Self {
+            blocks: Mutex::new(blocks::BlockRegistry::load_from_dir(state_dir)),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_lenses_notice_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.lenses_notice_lock.lock()
+    }
 }
 
 /// A remote host's panes' lists: by host and pane, the ports and whether they are complete.
@@ -123,14 +158,41 @@ fn remote_payload(host: &str, pane: u64, list: &RemoteList, initial: bool) -> Va
 pub use thurm_proto::ext::method_blocks as blocks;
 
 /// What a tailnet caller may ask of the extension API: reading action/plugin lists, plus
-/// `ui.reply` when opted into [`thurm_proto::CAP_MOBILE_EXT_UI`] and `forwards.report` /
-/// `ports.report` when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running actions and
-/// programs, providing actions, hearing events and managing plugins remain for this machine's own
-/// clients and its plugins.
+/// `actions.run`, `ui.reply`, interactive block methods (`blocks.open`, `blocks.close`,
+/// `blocks.event`, `blocks.key`), and ACP controls when opted into
+/// [`thurm_proto::CAP_REMOTE_EXT_UI`] or [`thurm_proto::CAP_MOBILE_EXT_UI`], and
+/// `forwards.report` / `ports.report` when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`].
+/// Running arbitrary programs (`exec`, `script.run`), registering actions/keys, defining/rendering
+/// blocks, hearing events and managing plugins remain for this machine's own clients and its
+/// plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
-        method::ACTIONS_LIST | method::PLUGINS_LIST => true,
-        method::UI_REPLY => client.mobile_ext_ui.load(Ordering::Relaxed),
+        method::ACTIONS_LIST
+        | method::PLUGINS_LIST
+        | method::UI_WIDGETS_LIST
+        | method::ACP_AGENTS => true,
+        method::ACP_STATE => client_can_read_acp_state(client),
+        method::BLOCKS_TYPES | method::BLOCKS_LIST | method::LENSES_LIST | method::LENSES_GET => {
+            !client.is_share_or_pending()
+        }
+        method::BLOCKS_OPEN | method::BLOCKS_CLOSE | method::BLOCKS_EVENT | method::BLOCKS_KEY => {
+            !client.is_share_or_pending()
+                && (client.remote_ext_ui.load(Ordering::Relaxed)
+                    || client.mobile_ext_ui.load(Ordering::Relaxed))
+        }
+        method::ACTIONS_RUN
+        | method::UI_REPLY
+        | method::ACP_STEER
+        | method::ACP_PERMISSION
+        | method::ACP_CANCEL => {
+            client.remote_ext_ui.load(Ordering::Relaxed)
+                || client.mobile_ext_ui.load(Ordering::Relaxed)
+        }
+        method::UI_PANEL_ACTION => {
+            client.remote_ext_ui.load(Ordering::Relaxed)
+                || client.mobile_ext_ui.load(Ordering::Relaxed)
+                || client.widget_actions.load(Ordering::Relaxed)
+        }
         method::FORWARDS_REPORT | method::PORTS_REPORT => {
             client.mobile_ext_forwards.load(Ordering::Relaxed)
         }
@@ -138,13 +200,103 @@ fn over_tailnet(client: &Client, method: &str) -> bool {
     }
 }
 
-/// A caller the Tailscale helper admitted, rather than a process of this machine.
-fn client_is_tailnet(client: &Client) -> bool {
-    client
-        .principal
-        .lock()
-        .as_ref()
-        .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
+/// A remote caller (Tailscale gateway or WireGuard listener), rather than a local machine process.
+fn client_is_remote(client: &Client) -> bool {
+    client.principal.lock().as_ref().is_some_and(|p| {
+        matches!(
+            p.kind,
+            thurm_proto::PrincipalKind::Tailscale
+                | thurm_proto::PrincipalKind::WireGuard
+                | thurm_proto::PrincipalKind::Iroh
+        )
+    })
+}
+
+fn client_can_invoke_panel_action(client: &Client) -> bool {
+    client.ext_ui.load(Ordering::Relaxed)
+        || client.remote_ext_ui.load(Ordering::Relaxed)
+        || client.mobile_ext_ui.load(Ordering::Relaxed)
+        || client.widget_actions.load(Ordering::Relaxed)
+        || (!client.mobile.load(Ordering::Relaxed)
+            && !client.passive_ui.load(Ordering::Relaxed)
+            && client.is_verified_local_peer())
+}
+
+fn is_isolated_web_or_mobile(c: &Client) -> bool {
+    !c.ext_ui.load(Ordering::Relaxed)
+        && !c.remote_ext_ui.load(Ordering::Relaxed)
+        && (c.mobile_ext_ui.load(Ordering::Relaxed)
+            || c.mobile.load(Ordering::Relaxed)
+            || c.widget_actions.load(Ordering::Relaxed))
+}
+
+fn client_can_read_acp_state(client: &Client) -> bool {
+    Daemon::client_receives_acp_notices(client)
+        && (client.is_verified_local_peer() || client_is_remote(client))
+}
+
+fn client_can_manage_acp(client: &Client) -> bool {
+    client.is_verified_local_peer()
+        && !client.mobile.load(Ordering::Relaxed)
+        && !client.mobile_ext_ui.load(Ordering::Relaxed)
+        && !client.remote_ext_ui.load(Ordering::Relaxed)
+        && !client.passive_ui.load(Ordering::Relaxed)
+        && !client.widget_actions.load(Ordering::Relaxed)
+}
+
+fn client_can_control_acp(client: &Client) -> bool {
+    if client.is_share_or_pending() {
+        return false;
+    }
+    if client_is_remote(client) {
+        return client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed);
+    }
+    client.is_verified_local_peer()
+        && !client.passive_ui.load(Ordering::Relaxed)
+        && !is_non_promptable_web_or_mobile(client)
+}
+
+fn is_remote_or_mobile_ui_client(client: &Client) -> bool {
+    client_is_remote(client)
+        || client.remote_ext_ui.load(Ordering::Relaxed)
+        || client.mobile_ext_ui.load(Ordering::Relaxed)
+}
+
+fn client_receives_blocks_notice(client: &Client) -> bool {
+    !client.gone.load(Ordering::Relaxed)
+        && !client.is_share_or_pending()
+        && (client.ext.load(Ordering::Relaxed)
+            || client.ext_ui.load(Ordering::Relaxed)
+            || client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed)
+            || client.widget_actions.load(Ordering::Relaxed))
+}
+
+fn client_can_interact_with_blocks(client: &Client) -> bool {
+    if client.is_share_or_pending() {
+        return false;
+    }
+    if client_is_remote(client) {
+        return client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed);
+    }
+    // In-process Lua plugins run with `client.plugin = Some(_)` and no socket principal.
+    if client.plugin.lock().is_some() {
+        return true;
+    }
+    client.is_verified_local_peer()
+        && (client.remote_ext_ui.load(Ordering::Relaxed)
+            || client.mobile_ext_ui.load(Ordering::Relaxed)
+            || (!client.passive_ui.load(Ordering::Relaxed)
+                && !is_non_promptable_web_or_mobile(client)))
+}
+
+fn is_non_promptable_web_or_mobile(c: &Client) -> bool {
+    (c.mobile.load(Ordering::Relaxed) || c.widget_actions.load(Ordering::Relaxed))
+        && !c.ext_ui.load(Ordering::Relaxed)
+        && !c.remote_ext_ui.load(Ordering::Relaxed)
+        && !c.mobile_ext_ui.load(Ordering::Relaxed)
 }
 
 /// `key` of `v` as an unsigned integer (an id): none when absent or null, refused when it is
@@ -215,7 +367,62 @@ fn str_param<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing {key:?}"))
 }
 
+enum OriginUi {
+    Target(Arc<Client>),
+    Unsupported,
+    None,
+}
+
 impl Daemon {
+    /// Non-spoofable, collision-free plugin identifier for declarative widgets:
+    /// named daemon plugins use `plugin:<name>`; non-plugin callers get `#<client.id>` appended.
+    fn widget_plugin_id(&self, client: &Client) -> String {
+        if let Some(p) = client.plugin.lock().as_ref() {
+            return format!("plugin:{p}");
+        }
+        let raw = self.ext_source(client);
+        let sanitized: String = raw
+            .chars()
+            .map(|c| {
+                if ext::is_forbidden_widget_scalar(c, false) {
+                    '?'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let suffix = format!("#{}", client.id);
+        let max_prefix = 128usize.saturating_sub(suffix.len());
+        let mut prefix_end = sanitized.len().min(max_prefix);
+        while prefix_end > 0 && !sanitized.is_char_boundary(prefix_end) {
+            prefix_end -= 1;
+        }
+        format!("{}{}", &sanitized[..prefix_end], suffix)
+    }
+
+    /// Non-spoofable scope for full-pane plugin blocks and whether its state persists to disk.
+    ///
+    /// Named daemon plugins use `("plugin:<name>", true)`. One-shot scripts (`run_script` sets
+    /// `client.plugin = Some("script")` while `Instance.plugin == None`) and non-plugin callers
+    /// get collision-free ephemeral instance scopes that never persist or restore from
+    /// `blocks.json`.
+    fn block_plugin_scope(&self, client: &Client) -> (String, bool) {
+        if client.is_script.load(Ordering::Relaxed) {
+            return (format!("script#{}", client.id), false);
+        }
+        if let Some(p) = client.plugin.lock().as_ref() {
+            return (format!("plugin:{p}"), true);
+        }
+        (self.widget_plugin_id(client), false)
+    }
+
+    fn block_close_caller_plugin(&self, client: &Client) -> Option<String> {
+        if client.is_script.load(Ordering::Relaxed) {
+            return Some(format!("script#{}", client.id));
+        }
+        client.plugin.lock().as_ref().map(|p| format!("plugin:{p}"))
+    }
+
     /// What `client` is called as the source of its actions and in logs: `plugin:<name>` for a
     /// plugin, else the name it gave (`app`, `cli`).
     pub(super) fn ext_source(&self, client: &Client) -> String {
@@ -230,6 +437,35 @@ impl Daemon {
         }
     }
 
+    fn check_ext_access(client: &Client, method: &str) -> Result<(), String> {
+        if client.gone.load(Ordering::SeqCst) {
+            return Err("this client was disconnected".into());
+        }
+        if client_is_remote(client) && !over_tailnet(client, method) {
+            if method == method::ACP_STATE {
+                return Err("acp.state is not permitted for this client".into());
+            }
+            return Err(format!(
+                "{method} is for this machine's own clients, not over the tailnet or WireGuard"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Socket callers may defer only the reply. Keep the permission checks
+    /// and parameter decoding identical to synchronous extension calls.
+    pub(super) fn submit_ext_steer(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        value: Value,
+    ) -> Result<crate::acp::SteerSubmission, String> {
+        Self::check_ext_access(client, method::ACP_STEER)?;
+        if !client_can_control_acp(client) {
+            return Err("acp.steer is not permitted for this client".into());
+        }
+        self.acp.submit_steer(self, params(value)?)
+    }
+
     /// Answers one method of the extension API for `client`.
     pub fn ext_call(
         self: &Arc<Self>,
@@ -238,21 +474,40 @@ impl Daemon {
         params_json: Value,
     ) -> Result<Value, String> {
         let p = params_json;
-        if client.gone.load(Ordering::SeqCst) {
-            return Err("this client was disconnected".into());
+        if method == method::ACP_STEER {
+            let response = self.submit_ext_steer(client, p)?.finish()?;
+            return serde_json::to_value(response).map_err(|e| e.to_string());
         }
-        if client_is_tailnet(client) && !over_tailnet(client, method) {
-            return Err(format!(
-                "{method} is for this machine's own clients, not over the tailnet"
-            ));
-        }
+        Self::check_ext_access(client, method)?;
         match method {
             method::REQUEST => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let req: Request =
                     serde_json::from_value(p.get("request").cloned().ok_or("missing \"request\"")?)
                         .map_err(|e| format!("bad request: {e}"))?;
-                if matches!(req, Request::Hello { .. } | Request::Ext { .. }) {
+                if matches!(
+                    req,
+                    Request::Hello { .. }
+                        | Request::Ext { .. }
+                        | Request::GetPolicyAudit(_)
+                        | Request::ClearPolicyAudit
+                        | Request::AgentHookWithDecision { .. }
+                        | Request::ExportReplay { .. }
+                        | Request::RetiredManagedChat { .. }
+                        | Request::RetiredAgentHistory { .. }
+                        | Request::LaunchAgentPane {
+                            mode: thurm_proto::AgentLaunchMode::FullAccess,
+                            ..
+                        }
+                ) {
                     return Err("not through `request`".into());
+                }
+                if let Request::SetSetting { ref key, .. } = req
+                    && super::dispatch::is_protected_agent_setting_key(key)
+                {
+                    return Err(
+                        "agents.policy and reserved legacy managed chat settings cannot be modified by extensions".into(),
+                    );
                 }
                 // Clipboard requests carry up to 32 MiB, which JSON would make many times that,
                 // past the daemon's bound on clipboard data: sent as themselves.
@@ -262,7 +517,34 @@ impl Daemon {
                             .into(),
                     );
                 }
-                let resp = self.answer(client, req)?;
+                let resp = if let Request::Ui(mut cmd) = req {
+                    super::dispatch::validate_browser_ui_cmd(&mut cmd)?;
+                    let origin = self
+                        .ext_origin_client(client, invocation)
+                        .filter(|c| !c.gone.load(Ordering::Relaxed));
+                    if let Some(remote_app) = origin
+                        .as_ref()
+                        .filter(|c| c.remote_ext_ui.load(Ordering::Relaxed))
+                    {
+                        if matches!(cmd, thurm_proto::UiCommand::OpenLayout { .. }) {
+                            return Err("use ApplyLayout to wait for desktop confirmation".into());
+                        }
+                        if cmd.needs_ui_layout() {
+                            self.send_layout_ui_to(remote_app, cmd)?
+                        } else {
+                            remote_app.send(ServerMessage::Event(Event::Ui(cmd)));
+                            Response::Ok
+                        }
+                    } else if is_isolated_web_or_mobile(origin.as_deref().unwrap_or(client)) {
+                        // Mobile callers manage their own viewport instead of mutating a desktop
+                        // window on this host.
+                        Response::Ok
+                    } else {
+                        self.answer(client, Request::Ui(cmd))?
+                    }
+                } else {
+                    self.answer(client, req)?
+                };
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             method::ACTIONS_LIST => {
@@ -270,6 +552,7 @@ impl Daemon {
                 Ok(json!(ext::Actions {
                     actions: reg.actions(),
                     bindings: reg.bindings(),
+                    modes: reg.modes(),
                 }))
             }
             method::ACTIONS_REGISTER => {
@@ -313,6 +596,33 @@ impl Daemon {
                 }
                 Ok(Value::Null)
             }
+            method::MODES_DEFINE => {
+                let mode: ext::ModeInfo = params(p)?;
+                let source = self.ext_source(client);
+                self.ext_registry(client)?
+                    .define_mode(client.id, &source, mode)?;
+                self.actions_changed();
+                Ok(Value::Null)
+            }
+            method::MODES_REMOVE => {
+                let name = str_param(&p, "name")?;
+                if self.ext.registry.lock().remove_mode(client.id, name) {
+                    self.actions_changed();
+                }
+                Ok(Value::Null)
+            }
+            method::MODES_ENTER => {
+                let name = str_param(&p, "name")?;
+                if !self.ext.registry.lock().has_mode(name) {
+                    return Err(format!("unknown mode {name:?}"));
+                }
+                self.send_mode_change(Some(name));
+                Ok(Value::Null)
+            }
+            method::MODES_EXIT => {
+                self.send_mode_change(None);
+                Ok(Value::Null)
+            }
             method::EVENTS_SUBSCRIBE => self.ext_subscribe(client, names(&p)),
             method::EVENTS_UNSUBSCRIBE => {
                 // A client waiting for its first lists stays marked: it is still queued in the
@@ -344,30 +654,97 @@ impl Daemon {
                 Ok(Value::Null)
             }
             method::PANES_OPEN => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let open: ext::OpenPane = params(p)?;
-                self.open_pane(open)
+                self.open_pane(client, invocation, open)
             }
             method::UI_TOAST => {
                 let text = str_param(&p, "text")?.to_owned();
                 let pane = p.get("pane").and_then(Value::as_u64);
-                self.toast(text, pane);
+                let invocation = opt_u64(&p, "invocation")?;
+                match self.resolve_origin_ui(client, invocation) {
+                    OriginUi::Target(origin) => self.toast_for(text, pane, Some(origin)),
+                    OriginUi::Unsupported => {
+                        log::info!("toast: {text}");
+                    }
+                    OriginUi::None => self.toast_for(text, pane, None),
+                }
                 Ok(Value::Null)
             }
             method::UI_PICK => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let pick: ext::Pick = params(p)?;
-                if pick.items.is_empty() {
+                if pick.items.is_empty() && !pick.allow_other {
                     return Ok(Value::Null);
                 }
-                self.ask_ui(client, |id| ext::UiRequest::Pick { id, pick })
+                self.ask_ui(client, invocation, |id| ext::UiRequest::Pick { id, pick })
             }
             method::UI_INPUT => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let input: ext::Input = params(p)?;
-                self.ask_ui(client, |id| ext::UiRequest::Input { id, input })
+                self.ask_ui(client, invocation, |id| ext::UiRequest::Input { id, input })
             }
             method::UI_CONFIRM => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let confirm: ext::Confirm = params(p)?;
-                let answer = self.ask_ui(client, |id| ext::UiRequest::Confirm { id, confirm })?;
+                let answer =
+                    self.ask_ui(client, invocation, |id| ext::UiRequest::Confirm { id, confirm })?;
                 Ok(Value::Bool(answer.as_bool().unwrap_or(false)))
+            }
+            method::UI_OPEN => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut open: ext::Open = params(p)?;
+                open.app = normalize_open_app(open.app)?;
+                let pane = open.pane.or_else(|| self.focused_pane());
+                open.pane = pane;
+                open.target =
+                    self.normalize_open_target(&open.target, pane, open.app.as_deref())?;
+                let app = if let Some(ref app_name) = open.app {
+                    match self.resolve_origin_ui(client, invocation) {
+                        OriginUi::Target(origin) => {
+                            if !Self::is_open_app_ui_client(&origin) {
+                                return Err(format!(
+                                    "the connected Thurm app does not support opening paths in {app_name} (update Thurm)"
+                                ));
+                            }
+                            origin
+                        }
+                        OriginUi::Unsupported => {
+                            return Err(
+                                "this interactive prompt is not supported from the web client"
+                                    .into(),
+                            );
+                        }
+                        OriginUi::None => self.open_app_ui_client(pane, app_name)?,
+                    }
+                } else {
+                    match self.resolve_origin_ui(client, invocation) {
+                        OriginUi::Target(app) => app,
+                        OriginUi::Unsupported => {
+                            return Err(
+                                "this interactive prompt is not supported from the web client"
+                                    .into(),
+                            );
+                        }
+                        OriginUi::None => self
+                            .open_ui_client(client, invocation, pane)
+                            .ok_or("no Thurm window is open to open it in (or the app is too old)")?,
+                    }
+                };
+                let answer = self.ask(&app, client, false, |id| ext::UiRequest::Open {
+                    id,
+                    open: open.clone(),
+                })?;
+                match answer {
+                    Value::Null => Err(
+                        "the connected Thurm app does not support ui.open (update Thurm)".into(),
+                    ),
+                    Value::Bool(opened) => Ok(json!({ "opened": opened })),
+                    Value::Object(obj) if obj.get("opened").and_then(Value::as_bool).is_some() => {
+                        Ok(Value::Object(obj))
+                    }
+                    _ => Err("unexpected reply to ui.open from the Thurm app".into()),
+                }
             }
             method::EXEC => {
                 let exec: ext::Exec = params(p)?;
@@ -544,6 +921,802 @@ impl Daemon {
                     id,
                     forward,
                 })
+            }
+            method::SETTINGS_GET => {
+                if !client.is_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                let key = str_param(&p, "key")?;
+                let cfg = self.config.read().clone();
+                let value = thurm_config::settings::value_of(&cfg, key)?;
+                Ok(json!({ "value": value }))
+            }
+            method::BROWSER_OPEN => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut open: ext::BrowserOpen = params(p)?;
+                open.url = thurm_proto::validate_browser_url(&open.url)?;
+                if let Some(ref id) = open.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref split) = open.split
+                    && !matches!(split.as_str(), "right" | "down" | "left" | "up")
+                {
+                    return Err(format!("split {split:?}: use right, down, left or up"));
+                }
+                if let Some(f) = open.frame {
+                    let [_, _, w, h] = f;
+                    if f.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                        || w <= 0.0
+                        || h <= 0.0
+                    {
+                        return Err(
+                            "frame: fractions go from 0 to 1, and the width and height can't be 0"
+                                .into(),
+                        );
+                    }
+                }
+                if open.split.is_some()
+                    && (open.float || open.minimized || open.frame.is_some() || open.tab)
+                {
+                    return Err("cannot combine split with float, minimized, frame, or tab".into());
+                }
+                if open.tab && (open.float || open.minimized || open.frame.is_some()) {
+                    return Err("cannot combine tab with float, minimized, or frame".into());
+                }
+                open.pane = open.pane.or_else(|| self.focused_pane());
+                let pane = open.pane;
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserOpen { id, params: open }
+                })
+            }
+            method::BROWSER_NAVIGATE => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut nav: ext::BrowserNavigate = params(p)?;
+                nav.url = thurm_proto::validate_browser_url(&nav.url)?;
+                if let Some(ref id) = nav.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                let pane = nav.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserNavigate { id, params: nav }
+                })
+            }
+            method::BROWSER_RELOAD => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let reload: ext::BrowserReload = params(p)?;
+                if let Some(ref id) = reload.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                let pane = reload.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserReload { id, params: reload }
+                })
+            }
+            method::BROWSER_CLOSE => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let target: ext::BrowserTarget = params(p)?;
+                if let Some(ref id) = target.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                let pane = target.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserClose { id, params: target }
+                })
+            }
+            method::BROWSER_LIST => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let pane = self.focused_pane();
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserList { id }
+                })
+            }
+            method::BROWSER_SCREENSHOT => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let screenshot: ext::BrowserScreenshot = params(p)?;
+                if let Some(ref id) = screenshot.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref selector) = screenshot.selector {
+                    validate_browser_selector(selector)?;
+                }
+                let pane = screenshot.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserScreenshot {
+                        id,
+                        params: screenshot,
+                    }
+                })
+            }
+            method::BROWSER_CONSOLE => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut console: ext::BrowserConsole = params(p)?;
+                if let Some(ref id) = console.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref level) = console.level
+                    && !matches!(
+                        level.as_str(),
+                        "all" | "log" | "info" | "warn" | "error" | "debug"
+                    )
+                {
+                    return Err(
+                        "console level must be one of: all, log, info, warn, error, debug".into(),
+                    );
+                }
+                console.limit = console.limit.map(|l| l.clamp(1, 500));
+                let pane = console.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserConsole {
+                        id,
+                        params: console,
+                    }
+                })
+            }
+            method::BROWSER_NETWORK => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut network: ext::BrowserNetwork = params(p)?;
+                if let Some(ref id) = network.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref status) = network.status
+                    && (status.is_empty()
+                        || status.len() > 32
+                        || status.chars().any(char::is_control))
+                {
+                    return Err("invalid network status filter".into());
+                }
+                network.limit = network.limit.map(|l| l.clamp(1, 500));
+                let pane = network.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserNetwork {
+                        id,
+                        params: network,
+                    }
+                })
+            }
+            method::BROWSER_EVAL => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let eval: ext::BrowserEval = params(p)?;
+                if let Some(ref id) = eval.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if eval.script.is_empty() || eval.script.len() > 65_536 {
+                    return Err("browser eval script must be 1..=65536 bytes".into());
+                }
+                let pane = eval.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserEval { id, params: eval }
+                })
+            }
+            method::BROWSER_CLICK => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut click: ext::BrowserClick = params(p)?;
+                if let Some(ref id) = click.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                validate_browser_selector(&click.selector)?;
+                let timeout_ms = click.timeout_ms.map(|t| t.min(120_000));
+                click.timeout_ms = timeout_ms;
+                let wait_dur =
+                    Duration::from_millis(timeout_ms.unwrap_or(10_000).saturating_add(5_000))
+                        .min(REPLY_TIMEOUT);
+                let pane = click.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, wait_dur, |id| {
+                    ext::UiRequest::BrowserClick { id, params: click }
+                })
+            }
+            method::BROWSER_WAIT => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut wait: ext::BrowserWait = params(p)?;
+                if let Some(ref id) = wait.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if wait.selector.is_none()
+                    && wait.text.is_none()
+                    && !wait.load
+                    && wait.url.is_none()
+                {
+                    return Err(
+                        "browser.wait requires at least one of selector, text, load, or url".into(),
+                    );
+                }
+                if let Some(ref selector) = wait.selector {
+                    validate_browser_selector(selector)?;
+                }
+                if let Some(ref text) = wait.text
+                    && (text.is_empty() || text.len() > 4096)
+                {
+                    return Err("browser wait text must be 1..=4096 bytes".into());
+                }
+                if let Some(ref url) = wait.url
+                    && (url.is_empty() || url.len() > 4096 || url.chars().any(char::is_control))
+                {
+                    return Err("browser wait url must be 1..=4096 bytes without control chars".into());
+                }
+                let timeout_ms = wait.timeout_ms.unwrap_or(30_000).clamp(1, 120_000);
+                wait.timeout_ms = Some(timeout_ms);
+                let wait_dur =
+                    Duration::from_millis(timeout_ms.saturating_add(5_000)).min(REPLY_TIMEOUT);
+                let pane = wait.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, wait_dur, |id| {
+                    ext::UiRequest::BrowserWait { id, params: wait }
+                })
+            }
+            method::UI_BADGE_SET => {
+                if widgets::json_exceeds_bytes(&p, ext::WIDGET_MAX_PANEL_JSON_BYTES) {
+                    return Err(format!(
+                        "badge payload exceeds maximum of {} bytes",
+                        ext::WIDGET_MAX_PANEL_JSON_BYTES
+                    ));
+                }
+                let spec: ext::BadgeSpec = params(p)?;
+                ext::validate_badge_spec(&spec)?;
+                let plugin = self.widget_plugin_id(client);
+                let (seq, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.set_badge(client.id, plugin, spec, std::time::Instant::now())?
+                };
+                self.broadcast_widgets_changed(&notice);
+                Ok(json!({ "seq": seq }))
+            }
+            method::UI_BADGE_CLEAR => {
+                let clear: ext::WidgetClear = params(p)?;
+                let plugin = self.widget_plugin_id(client);
+                let (removed, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.clear_badges(client.id, plugin, clear, std::time::Instant::now())?
+                };
+                if let Some(notice) = notice {
+                    self.broadcast_widgets_changed(&notice);
+                }
+                Ok(json!({ "removed": removed }))
+            }
+            method::UI_PANEL_SET => {
+                if widgets::json_exceeds_bytes(&p, ext::WIDGET_MAX_PANEL_JSON_BYTES) {
+                    return Err(format!(
+                        "panel payload exceeds maximum of {} bytes",
+                        ext::WIDGET_MAX_PANEL_JSON_BYTES
+                    ));
+                }
+                let spec: ext::PanelSpec = params(p)?;
+                ext::validate_panel_spec(&spec)?;
+                let plugin = self.widget_plugin_id(client);
+                let (seq, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.set_panel(client.id, plugin, spec, std::time::Instant::now())?
+                };
+                self.broadcast_widgets_changed(&notice);
+                Ok(json!({ "seq": seq }))
+            }
+            method::UI_PANEL_CLEAR => {
+                let clear: ext::WidgetClear = params(p)?;
+                let plugin = self.widget_plugin_id(client);
+                let (removed, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.clear_panels(client.id, plugin, clear, std::time::Instant::now())?
+                };
+                if let Some(notice) = notice {
+                    self.broadcast_widgets_changed(&notice);
+                }
+                Ok(json!({ "removed": removed }))
+            }
+            method::UI_WIDGETS_LIST => {
+                let list: ext::WidgetsListParams = params(p)?;
+                let snapshot = self.ext.widgets.lock().snapshot(list.pane);
+                serde_json::to_value(snapshot).map_err(|e| e.to_string())
+            }
+            method::UI_PANEL_ACTION => {
+                if !client_can_invoke_panel_action(client) {
+                    return Err("not allowed to invoke panel actions".into());
+                }
+                let invoke: ext::PanelActionInvoke = params(p)?;
+                ext::validate_panel_action_invoke(&invoke)?;
+                let resolved = self.ext.widgets.lock().resolve_action(
+                    &invoke.plugin,
+                    &invoke.panel_id,
+                    &invoke.button_id,
+                    invoke.pane,
+                )?;
+                let target_pane = invoke.pane.or(resolved.panel_pane);
+                if let Some(action_name) = resolved.action {
+                    let origin = self.ext_source(client);
+                    let result = self.run_action(
+                        client,
+                        &origin,
+                        ext::RunAction {
+                            name: action_name,
+                            pane: target_pane,
+                            no_pane: target_pane.is_none(),
+                            args: resolved.args.unwrap_or(Value::Null),
+                            depth: 0,
+                            invocation: None,
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(json!({ "ok": true, "result": result }))
+                } else {
+                    let owner = self
+                        .clients
+                        .lock()
+                        .get(&resolved.owner_client_id)
+                        .cloned()
+                        .filter(|c| !c.gone.load(Ordering::Relaxed))
+                        .ok_or("panel owner disconnected")?;
+                    let notice = ext::PanelActionNotice {
+                        plugin: invoke.plugin,
+                        panel_id: invoke.panel_id,
+                        button_id: invoke.button_id,
+                        pane: target_pane,
+                        source: self.ext_source(client),
+                    };
+                    send_ext(&owner, notice::UI_PANEL_ACTION, &json!(notice));
+                    Ok(json!({ "ok": true, "dispatched": "notice" }))
+                }
+            }
+            method::BLOCKS_DEFINE => {
+                let def: ext::BlockTypeDef = params(p)?;
+                let (plugin, persistable) = self.block_plugin_scope(client);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let (types_notice, restored) = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.define_type(
+                        client.id,
+                        plugin,
+                        def,
+                        persistable,
+                        std::time::Instant::now(),
+                    )?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(types_notice));
+                for opened in restored {
+                    self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(opened.info));
+                    if let Some(owner) = self.live_client(opened.owner_client_id) {
+                        send_ext(&owner, notice::BLOCK_INVOKE_INIT, &json!(opened.init));
+                    }
+                }
+                Ok(json!({ "seq": types_notice.seq }))
+            }
+            method::BLOCKS_UNDEFINE => {
+                let id = str_param(&p, "id")?;
+                let (plugin, _) = self.block_plugin_scope(client);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let removed = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.undefine_type(client.id, plugin, id, std::time::Instant::now())?
+                };
+                if let Some((types_notice, closed)) = removed {
+                    for c in closed {
+                        self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c.notice));
+                        if let Some(owner) = self.live_client(c.owner_client_id) {
+                            send_ext(&owner, notice::BLOCK_INVOKE_CLOSE, &json!(c.invoke));
+                        }
+                    }
+                    self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(types_notice));
+                    Ok(json!({ "removed": true }))
+                } else {
+                    Ok(json!({ "removed": false }))
+                }
+            }
+            method::BLOCKS_TYPES => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let types = self.ext.blocks.lock().list_types();
+                serde_json::to_value(types).map_err(|e| e.to_string())
+            }
+            method::BLOCKS_OPEN => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
+                let open: ext::BlockOpenParams = params(p)?;
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let opened = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.open_block(client.id, open, std::time::Instant::now())?
+                };
+                if opened.newly_opened {
+                    let neutral_payload = json!(opened.info);
+                    let mut placement_payload = neutral_payload.clone();
+                    if let Some(obj) = placement_payload.as_object_mut() {
+                        if let Some(ref split) = opened.split {
+                            obj.insert("split".into(), json!(split));
+                        }
+                        if opened.background {
+                            obj.insert("background".into(), json!(true));
+                        }
+                        obj.insert("open".into(), json!(true));
+                    }
+                    if is_remote_or_mobile_ui_client(client) {
+                        // Remote/mobile/SSH UI opens must not mount tabs or splits in other
+                        // clients' windows: deliver placement only to the initiating client and
+                        // send neutral metadata to everyone else.
+                        self.broadcast_blocks_notice_with_initiator(
+                            notice::BLOCK_UPDATED,
+                            &neutral_payload,
+                            client.id,
+                            &placement_payload,
+                        );
+                    } else {
+                        self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &placement_payload);
+                    }
+                    if let Some(owner) = self.live_client(opened.owner_client_id) {
+                        send_ext(&owner, notice::BLOCK_INVOKE_INIT, &json!(opened.init));
+                    }
+                }
+                serde_json::to_value(opened.info).map_err(|e| e.to_string())
+            }
+            method::BLOCKS_CLOSE => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
+                let close: ext::BlockCloseParams = params(p)?;
+                let caller_plugin = self.block_close_caller_plugin(client);
+                let live_only = is_remote_or_mobile_ui_client(client);
+                let (closed, persist_needed) = {
+                    let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                    let (closed, persist_needed) = {
+                        let mut blocks = self.ext.blocks.lock();
+                        if client.gone.load(Ordering::SeqCst) {
+                            return Err("this client was disconnected".into());
+                        }
+                        blocks.close_block(
+                            client.id,
+                            caller_plugin.as_deref(),
+                            &close.id,
+                            live_only,
+                            std::time::Instant::now(),
+                        )?
+                    };
+                    if let Some(ref c) = closed {
+                        self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c.notice));
+                        if let Some(owner) = self.live_client(c.owner_client_id) {
+                            send_ext(&owner, notice::BLOCK_INVOKE_CLOSE, &json!(c.invoke));
+                        }
+                    }
+                    (closed, persist_needed)
+                };
+                if persist_needed {
+                    self.persist_blocks()?;
+                }
+                Ok(json!({ "closed": closed.is_some() }))
+            }
+            method::BLOCKS_READY => {
+                let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let (info, owner_client_id, drained) = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.mark_ready(client.id, id, generation)?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                if let Some(owner) = self.live_client(owner_client_id) {
+                    for item in drained {
+                        match item {
+                            blocks::PendingBlockDispatch::Event(ev) => {
+                                send_ext(&owner, notice::BLOCK_INVOKE_EVENT, &json!(ev));
+                            }
+                            blocks::PendingBlockDispatch::Key(k) => {
+                                send_ext(&owner, notice::BLOCK_INVOKE_KEY, &json!(k));
+                            }
+                        }
+                    }
+                }
+                Ok(json!({ "ok": true, "seq": info.updated_seq }))
+            }
+            method::BLOCKS_INIT_FAILED => {
+                let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
+                let error = p.get("error").and_then(Value::as_str).map(str::to_owned);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let info = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.mark_init_failed(client.id, id, generation, error)?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                Ok(json!({ "ok": true, "seq": info.updated_seq }))
+            }
+            method::BLOCKS_INPUT_ACK => {
+                let id = str_param(&p, "id")?;
+                let generation = p.get("generation").and_then(Value::as_u64);
+                let count = p
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+                    .unwrap_or(1)
+                    .min(blocks::BLOCK_MAX_IN_FLIGHT_INPUTS);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let mut blocks = self.ext.blocks.lock();
+                if client.gone.load(Ordering::SeqCst) {
+                    return Err("this client was disconnected".into());
+                }
+                blocks.ack_inputs(client.id, id, generation, count)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::BLOCKS_LIST => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let list = self.ext.blocks.lock().list_blocks();
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            method::BLOCKS_RENDER => {
+                if widgets::json_exceeds_bytes(&p, ext::BLOCK_MAX_RENDER_JSON_BYTES) {
+                    return Err(format!(
+                        "block render payload exceeds maximum of {} bytes",
+                        ext::BLOCK_MAX_RENDER_JSON_BYTES
+                    ));
+                }
+                let render: ext::BlockRenderParams = params(p)?;
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let info = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.render_block(client.id, render, std::time::Instant::now())?
+                };
+                self.broadcast_blocks_notice(notice::BLOCK_UPDATED, &json!(info));
+                Ok(json!({ "seq": info.updated_seq }))
+            }
+            method::BLOCKS_EVENT => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
+                let ev: ext::BlockEventParams = params(p)?;
+                let source = self.ext_source(client);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let outcome = self.ext.blocks.lock().dispatch_event(
+                    client.id,
+                    ev,
+                    source,
+                    std::time::Instant::now(),
+                )?;
+                match outcome {
+                    blocks::DispatchOutcome::SendNow(dispatched) => {
+                        let owner = self
+                            .live_client(dispatched.owner_client_id)
+                            .ok_or("block owner disconnected")?;
+                        send_ext(&owner, notice::BLOCK_INVOKE_EVENT, &json!(dispatched.invoke));
+                        Ok(json!({ "ok": true }))
+                    }
+                    blocks::DispatchOutcome::Queued => Ok(json!({ "ok": true, "queued": true })),
+                }
+            }
+            method::BLOCKS_KEY => {
+                if !client_can_interact_with_blocks(client) {
+                    return Err(format!("{method} is not permitted for this client"));
+                }
+                let key: ext::BlockKeyParams = params(p)?;
+                let source = self.ext_source(client);
+                let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+                let outcome = self.ext.blocks.lock().dispatch_key(
+                    client.id,
+                    key,
+                    source,
+                    std::time::Instant::now(),
+                )?;
+                match outcome {
+                    blocks::DispatchOutcome::SendNow(dispatched) => {
+                        let owner = self
+                            .live_client(dispatched.owner_client_id)
+                            .ok_or("block owner disconnected")?;
+                        send_ext(&owner, notice::BLOCK_INVOKE_KEY, &json!(dispatched.invoke));
+                        Ok(json!({ "ok": true }))
+                    }
+                    blocks::DispatchOutcome::Queued => Ok(json!({ "ok": true, "queued": true })),
+                }
+            }
+            method::BLOCKS_STATE_SAVE => {
+                if widgets::json_exceeds_bytes(&p, ext::BLOCK_MAX_SAVED_STATE_BYTES + 256) {
+                    return Err(format!(
+                        "block state payload exceeds maximum of {} bytes",
+                        ext::BLOCK_MAX_SAVED_STATE_BYTES
+                    ));
+                }
+                let save: ext::BlockStateSaveParams = params(p)?;
+                let persist_needed = {
+                    let mut blocks = self.ext.blocks.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    blocks.save_state(client.id, save, std::time::Instant::now())?
+                };
+                if persist_needed {
+                    self.persist_blocks()?;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            method::LENSES_DEFINE => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let def: ext::LensDef = params(p)?;
+                let source = self.ext_source(client);
+                let (global_enabled, disabled) = {
+                    let cfg = self.config.read();
+                    (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                };
+                let info = {
+                    let mut lenses = self.ext.lenses.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    lenses.define(
+                        client.id,
+                        source,
+                        def,
+                        global_enabled,
+                        &disabled,
+                        std::time::Instant::now(),
+                    )?
+                };
+                Ok(json!(info))
+            }
+            method::LENSES_UNDEFINE => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let id = str_param(&p, "id")?;
+                let removed = self.ext.lenses.lock().undefine(client.id, id);
+                Ok(json!({ "removed": removed }))
+            }
+            method::LENSES_LIST => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let (enabled, disabled) = {
+                    let cfg = self.config.read();
+                    (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                };
+                let list = self.ext.lenses.lock().list(enabled, &disabled);
+                Ok(json!(list))
+            }
+            method::LENSES_GET => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                let req: ext::LensGetParams = params(p)?;
+                if self.pane(req.pane).is_none() {
+                    return Ok(json!([]));
+                }
+                let views = self.ext.lenses.lock().get(req.pane, req.block_id);
+                Ok(json!(views))
+            }
+            method::LENSES_RENDER => {
+                if client.is_share_or_pending() {
+                    return Err("not allowed for share clients".into());
+                }
+                if widgets::json_exceeds_bytes(&p, ext::LENS_MAX_RENDER_JSON_BYTES) {
+                    return Err(format!(
+                        "lens render payload exceeds maximum of {} bytes",
+                        ext::LENS_MAX_RENDER_JSON_BYTES
+                    ));
+                }
+                let render: ext::LensRenderParams = params(p)?;
+                let Some(pane) = self.pane(render.pane) else {
+                    return Err(format!("pane {} is not active", render.pane));
+                };
+                let _notice_guard = self.ext.lenses_notice_lock.lock();
+                if !pane.lens_active() {
+                    return Err(format!("pane {} is not active", render.pane));
+                }
+                let (global_enabled, disabled) = {
+                    let cfg = self.config.read();
+                    (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                };
+                if !global_enabled || disabled.iter().any(|d| d == &render.lens_id) {
+                    return Err(format!("lens {:?} is disabled", render.lens_id));
+                }
+                let view = {
+                    let mut lenses = self.ext.lenses.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    lenses.render_from_plugin(
+                        client.id,
+                        render,
+                        pane.lens_active(),
+                        std::time::Instant::now(),
+                    )?
+                };
+                self.broadcast_lenses_notice(notice::LENS_UPDATED, &json!(view));
+                Ok(json!(view))
+            }
+            method::ACP_AGENTS => {
+                let config = self.config.read().clone();
+                let agents = self.acp.list_agents(&config);
+                serde_json::to_value(agents).map_err(|e| e.to_string())
+            }
+            method::ACP_STATE => {
+                if !client_can_read_acp_state(client) {
+                    return Err("acp.state is not permitted for this client".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing pane")?;
+                let session_id = str_param(&p, "session_id")?;
+                if session_id.is_empty() {
+                    return Err("empty session_id".into());
+                }
+                let notice = self
+                    .acp
+                    .notice_for_session(pane, session_id)
+                    .ok_or("no matching active ACP session")?;
+                serde_json::to_value(notice).map_err(|e| e.to_string())
+            }
+            method::ACP_START => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.start is local-only".into());
+                }
+                let req: ext::AcpStartRequest = params(p)?;
+                let resp = self.acp.start(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_PERMISSION => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.permission is not permitted for this client".into());
+                }
+                let req: ext::AcpPermissionRequest = params(p)?;
+                self.acp.answer_permission(self, req)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::ACP_REWIND => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.rewind is local-only".into());
+                }
+                let req: ext::AcpRewindRequest = params(p)?;
+                let notice = self.acp.rewind(self, req)?;
+                serde_json::to_value(notice).map_err(|e| e.to_string())
+            }
+            method::ACP_FORK => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.fork is local-only".into());
+                }
+                let req: ext::AcpForkRequest = params(p)?;
+                let resp = self.acp.fork(self, req)?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            method::ACP_CANCEL => {
+                if !client_can_control_acp(client) {
+                    return Err("acp.cancel is not permitted for this client".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
+                let pause_queue = opt_bool(&p, "pause_queue")?.unwrap_or(false);
+                self.acp.cancel(self, pane, pause_queue)?;
+                Ok(json!({ "ok": true }))
+            }
+            method::ACP_CLOSE => {
+                if !client_can_manage_acp(client) {
+                    return Err("acp.close is local-only".into());
+                }
+                let pane = opt_u64(&p, "pane")?.ok_or("missing \"pane\"")?;
+                self.acp.close_pane_and_notify(self, pane);
+                Ok(json!({ "ok": true }))
             }
             other => self.plugin_method(client, other, p),
         }
@@ -975,8 +2148,37 @@ impl Daemon {
         } else {
             run.pane.or_else(|| self.focused_pane())
         };
+        let origin_client = self
+            .ext_origin_of(caller, run.invocation)
+            .or(Some(caller.id));
+        let origin_is_isolated = origin_client
+            .and_then(|oid| self.clients.lock().get(&oid).cloned())
+            .is_some_and(|orig| {
+                !orig.ext_ui.load(Ordering::Relaxed)
+                    && (orig.remote_ext_ui.load(Ordering::Relaxed)
+                        || orig.mobile_ext_ui.load(Ordering::Relaxed)
+                        || orig.mobile.load(Ordering::Relaxed)
+                        || orig.widget_actions.load(Ordering::Relaxed)
+                        || client_is_remote(&orig))
+            });
         match entry.provider {
-            Provider::Config => self.run_command(&run.name, pane).map(|_| Value::Null),
+            Provider::Config => {
+                if caller.remote_ext_ui.load(Ordering::Relaxed)
+                    || caller.mobile_ext_ui.load(Ordering::Relaxed)
+                    || ((caller.mobile.load(Ordering::Relaxed)
+                        || caller.widget_actions.load(Ordering::Relaxed))
+                        && !caller.ext_ui.load(Ordering::Relaxed))
+                    || client_is_remote(caller)
+                    || !caller.is_local_peer()
+                    || origin_is_isolated
+                {
+                    return Err(format!(
+                        "{:?} is a configured host command and cannot be run remotely",
+                        run.name
+                    ));
+                }
+                self.run_command(&run.name, pane).map(|_| Value::Null)
+            }
             Provider::Client(id) => {
                 let client = self
                     .clients
@@ -984,7 +2186,22 @@ impl Daemon {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| format!("{} is gone", entry.info.source))?;
-                let (qid, rx) = self.ext_question(id, depth + 1, false);
+                // Remote, mobile, and web callers must never invoke this host's local desktop GUI actions.
+                if (caller.remote_ext_ui.load(Ordering::Relaxed)
+                    || caller.mobile_ext_ui.load(Ordering::Relaxed)
+                    || ((caller.mobile.load(Ordering::Relaxed)
+                        || caller.widget_actions.load(Ordering::Relaxed))
+                        && !caller.ext_ui.load(Ordering::Relaxed))
+                    || client_is_remote(caller)
+                    || origin_is_isolated)
+                    && client.ext_ui.load(Ordering::Relaxed)
+                {
+                    return Err(format!(
+                        "{:?} is a desktop app action on this host and cannot be run remotely",
+                        run.name
+                    ));
+                }
+                let (qid, rx) = self.ext_question(id, depth + 1, false, origin_client);
                 // A provider that left before the question was there to be dropped with it.
                 if client.gone.load(Ordering::SeqCst) {
                     self.ext.pending.lock().remove(&qid);
@@ -1015,7 +2232,13 @@ impl Daemon {
     }
 
     /// A new question to client `to`: its id, and where the answer comes.
-    fn ext_question(&self, to: u64, depth: u32, is_forward: bool) -> (u64, Receiver<ext::Reply>) {
+    fn ext_question(
+        &self,
+        to: u64,
+        depth: u32,
+        is_forward: bool,
+        origin_client: Option<u64>,
+    ) -> (u64, Receiver<ext::Reply>) {
         let id = self.ext.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = bounded(1);
         self.ext.pending.lock().insert(
@@ -1024,6 +2247,7 @@ impl Daemon {
                 to,
                 depth,
                 is_forward,
+                origin_client,
                 tx,
             },
         );
@@ -1040,7 +2264,19 @@ impl Daemon {
         who: &str,
         caller: &Client,
     ) -> Result<Value, (String, bool)> {
-        let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+        self.ext_wait_with_timeout(id, rx, who, caller, REPLY_TIMEOUT)
+    }
+
+    /// Waits up to `timeout` for the answer to question `id`; gives up when `caller` leaves.
+    fn ext_wait_with_timeout(
+        &self,
+        id: u64,
+        rx: &Receiver<ext::Reply>,
+        who: &str,
+        caller: &Client,
+        timeout: Duration,
+    ) -> Result<Value, (String, bool)> {
+        let deadline = std::time::Instant::now() + timeout.min(REPLY_TIMEOUT);
         let reply = loop {
             let step = deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -1086,6 +2322,64 @@ impl Daemon {
             .map(|p| p.depth)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Client id that originated the action invocation `client` is currently carrying out.
+    /// Uses `from` when given, else succeeds when every active invocation on `client` shares one
+    /// origin (so process plugins that do not pass `invocation` still route unambiguously).
+    fn ext_origin_of(&self, client: &Client, from: Option<u64>) -> Option<u64> {
+        let pending = self.ext.pending.lock();
+        if let Some(id) = from {
+            return pending
+                .get(&id)
+                .filter(|p| p.to == client.id)
+                .and_then(|p| p.origin_client);
+        }
+        let mut found: Option<u64> = None;
+        for p in pending.values().filter(|p| p.to == client.id) {
+            let origin = p.origin_client?;
+            match found {
+                None => found = Some(origin),
+                Some(prev) if prev == origin => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
+    fn ext_origin_client(&self, client: &Client, from: Option<u64>) -> Option<Arc<Client>> {
+        let id = self.ext_origin_of(client, from)?;
+        self.clients.lock().get(&id).cloned()
+    }
+
+    fn ext_origin_ui_client(&self, client: &Client, from: Option<u64>) -> Option<Arc<Client>> {
+        self.ext_origin_client(client, from).filter(|c| {
+            !c.gone.load(Ordering::Relaxed)
+                && (c.ext_ui.load(Ordering::Relaxed)
+                    || c.remote_ext_ui.load(Ordering::Relaxed)
+                    || c.mobile_ext_ui.load(Ordering::Relaxed))
+        })
+    }
+
+    fn resolve_origin_ui(&self, caller: &Client, from: Option<u64>) -> OriginUi {
+        if let Some(origin) = self
+            .ext_origin_client(caller, from)
+            .filter(|c| !c.gone.load(Ordering::Relaxed))
+        {
+            if origin.ext_ui.load(Ordering::Relaxed)
+                || origin.remote_ext_ui.load(Ordering::Relaxed)
+                || origin.mobile_ext_ui.load(Ordering::Relaxed)
+            {
+                return OriginUi::Target(origin);
+            }
+            if is_non_promptable_web_or_mobile(&origin) {
+                return OriginUi::Unsupported;
+            }
+        }
+        if is_non_promptable_web_or_mobile(caller) {
+            return OriginUi::Unsupported;
+        }
+        OriginUi::None
     }
 
     /// An answer from client `from` to one of its questions; answers to someone else's are
@@ -1191,12 +2485,362 @@ impl Daemon {
         // After the registry's cleanup: a subscription under way holds the registry's lock while
         // it marks the client as joining, so it is done by now, and its mark goes too.
         self.ext.ports_joining.lock().remove(&client);
+        let removed_widgets = self.ext.widgets.lock().client_gone(client);
+        if let Some(notice) = removed_widgets {
+            self.broadcast_widgets_changed(&notice);
+        }
+        let gone_blocks = {
+            let _lifecycle = self.ext.blocks_lifecycle_lock.lock();
+            let gone_blocks = self.ext.blocks.lock().client_gone(client);
+            for d in &gone_blocks.disconnected {
+                let mut payload = json!(d);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("reloading".into(), json!(true));
+                }
+                self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &payload);
+            }
+            for c in &gone_blocks.closed {
+                self.broadcast_blocks_notice(notice::BLOCK_CLOSED, &json!(c));
+            }
+            if let Some(ref tc) = gone_blocks.types_changed {
+                self.broadcast_blocks_notice(notice::BLOCK_TYPES_CHANGED, &json!(tc));
+            }
+            gone_blocks
+        };
+        if gone_blocks.persist_needed
+            && let Err(e) = self.persist_blocks()
+        {
+            log::warn!("{e}");
+        }
+        self.ext.lenses.lock().client_gone(client);
+    }
+
+    fn live_client(&self, id: u64) -> Option<Arc<Client>> {
+        self.clients
+            .lock()
+            .get(&id)
+            .cloned()
+            .filter(|c| !c.gone.load(Ordering::Relaxed))
+    }
+
+    fn persist_blocks(&self) -> Result<(), String> {
+        // Lock order: blocks_save_lock -> blocks (brief snapshot only, released before disk I/O).
+        // Serializing the snapshot after acquiring blocks_save_lock prevents stale-snapshot overwrites
+        // and publishes `pending_on_disk` before releasing the registry lock for I/O.
+        let _guard = self.ext.blocks_save_lock.lock();
+        let (bytes, keys) = self
+            .ext
+            .blocks
+            .lock()
+            .snapshot_persisted_for_write()
+            .map_err(|e| format!("failed to encode plugin blocks: {e}"))?;
+        match blocks::write_blocks_file(&self.state_dir, &bytes) {
+            Ok(()) => {
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::Synced);
+                Ok(())
+            }
+            Err(blocks::WriteBlocksError::PostRenameSync(e)) => {
+                // Rename succeeded, so the new snapshot IS live on disk, but keep dir-sync debt
+                // dirty so a retried close attempts durability again.
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::RenamedNeedsSync);
+                Err(format!(
+                    "failed to sync plugin blocks directory after rename: {e}"
+                ))
+            }
+            Err(blocks::WriteBlocksError::PreRename(e)) => {
+                self.ext
+                    .blocks
+                    .lock()
+                    .finish_persisted_write(keys, blocks::WriteFinish::FailedBeforeRename);
+                Err(format!("failed to persist plugin blocks: {e}"))
+            }
+        }
+    }
+
+    fn broadcast_blocks_notice(&self, name: &str, payload: &Value) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| client_receives_blocks_notice(c))
+                .cloned()
+                .collect()
+        };
+        for c in clients {
+            send_ext(&c, name, payload);
+        }
+    }
+
+    fn broadcast_blocks_notice_with_initiator(
+        &self,
+        name: &str,
+        neutral_payload: &Value,
+        initiator_id: u64,
+        initiator_payload: &Value,
+    ) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| client_receives_blocks_notice(c))
+                .cloned()
+                .collect()
+        };
+        for c in clients {
+            if c.id == initiator_id {
+                send_ext(&c, name, initiator_payload);
+            } else {
+                send_ext(&c, name, neutral_payload);
+            }
+        }
+    }
+
+    fn broadcast_lenses_notice(&self, name: &str, payload: &Value) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| {
+                    !c.gone.load(Ordering::Relaxed)
+                        && !c.is_share_or_pending()
+                        && (c.ext.load(Ordering::Relaxed)
+                            || c.ext_ui.load(Ordering::Relaxed)
+                            || c.remote_ext_ui.load(Ordering::Relaxed)
+                            || c.mobile_ext_ui.load(Ordering::Relaxed)
+                            || c.widget_actions.load(Ordering::Relaxed))
+                })
+                .cloned()
+                .collect()
+        };
+        for c in clients {
+            send_ext(&c, name, payload);
+        }
+    }
+
+    /// Evaluates matching plugin or built-in command lens on already-extracted,
+    /// concealed-blanked command block output captured at the exact `CommandFinished` boundary.
+    ///
+    /// MUST be called with `pane.state` unlocked so parsing and dispatch never block hot locks.
+    pub(super) fn evaluate_command_lens(
+        &self,
+        pane: &super::Pane,
+        snap_epoch: u64,
+        snap: thurm_term::CommandLensSnapshot,
+    ) {
+        if snap.block_id == 0 {
+            return;
+        }
+        let Some(command) = snap.command_line.as_deref() else {
+            return;
+        };
+        let (enabled, disabled) = {
+            let cfg = self.config.read();
+            (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+        };
+        if !enabled {
+            return;
+        }
+        let Some(cmd) = thurm_lens::normalize_command(command) else {
+            return;
+        };
+        let plugin_match = self.ext.lenses.lock().match_plugin(&cmd.line, &disabled);
+        if let Some(matched) = plugin_match {
+            let invoke_lines: Vec<ext::LensInvokeLine> = snap
+                .lines
+                .into_iter()
+                .take(ext::LENS_MAX_INVOKE_LINES)
+                .map(|l| ext::LensInvokeLine {
+                    text: l.text,
+                    links: l
+                        .links
+                        .into_iter()
+                        .filter_map(|lnk| {
+                            let url = thurm_lens::validate_osc8_url(&lnk.url)?;
+                            Some(ext::LensInvokeLink {
+                                url,
+                                start_col: lnk.start_col,
+                                end_col: lnk.end_col,
+                            })
+                        })
+                        .collect(),
+                })
+                .collect();
+            if let Some(owner) = self.live_client(matched.owner_client_id) {
+                let _notice_guard = self.ext.lenses_notice_lock.lock();
+                let recorded = if !pane.lens_active()
+                    || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch
+                {
+                    false
+                } else {
+                    let (cur_enabled, cur_disabled) = {
+                        let cfg = self.config.read();
+                        (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+                    };
+                    if !cur_enabled || cur_disabled.iter().any(|d| d == &matched.lens_id) {
+                        false
+                    } else {
+                        let mut lenses = self.ext.lenses.lock();
+                        if owner.gone.load(Ordering::SeqCst) {
+                            false
+                        } else {
+                            lenses.record_pending(
+                                pane.id,
+                                snap.block_id,
+                                matched.owner_client_id,
+                                matched.lens_id.clone(),
+                                snap.exit_code,
+                                std::time::Instant::now(),
+                            );
+                            true
+                        }
+                    }
+                };
+                if recorded {
+                    // Never expose command arguments to extensions: they may hold secrets.
+                    let payload = ext::LensInvokeParse {
+                        pane: pane.id,
+                        block_id: snap.block_id,
+                        lens_id: matched.lens_id,
+                        command: cmd.program,
+                        exit_code: snap.exit_code,
+                        lines: invoke_lines,
+                    };
+                    send_ext(&owner, notice::LENS_INVOKE_PARSE, &json!(payload));
+                }
+            }
+            return;
+        }
+        let Some(builtin) = thurm_lens::match_builtin(&cmd, &disabled) else {
+            return;
+        };
+        let lens_lines: Vec<thurm_lens::LensLine> = snap
+            .lines
+            .into_iter()
+            .map(|l| thurm_lens::LensLine {
+                text: l.text,
+                links: l
+                    .links
+                    .into_iter()
+                    .filter_map(|lnk| {
+                        let url = thurm_lens::validate_osc8_url(&lnk.url)?;
+                        Some(thurm_lens::LensLink {
+                            url,
+                            start_col: lnk.start_col,
+                            end_col: lnk.end_col,
+                        })
+                    })
+                    .collect(),
+                tab_fields: l.tab_fields,
+            })
+            .collect();
+        let Some(nodes) = thurm_lens::run_builtin(builtin, &cmd, &lens_lines, snap.exit_code) else {
+            return;
+        };
+        let view = ext::LensView {
+            pane: pane.id,
+            block_id: snap.block_id,
+            lens_id: builtin.id.to_owned(),
+            title: builtin.title.to_owned(),
+            exit_code: snap.exit_code,
+            nodes,
+            updated_seq: 0,
+        };
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        if !pane.lens_active() || pane.lens_epoch.load(Ordering::Acquire) != snap_epoch {
+            return;
+        }
+        let (cur_enabled, cur_disabled) = {
+            let cfg = self.config.read();
+            (cfg.terminal.command_lenses, cfg.terminal.disabled_lenses.clone())
+        };
+        if !cur_enabled || cur_disabled.iter().any(|d| d == builtin.id) {
+            return;
+        }
+        let stored = match self.ext.lenses.lock().store_builtin(view) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("builtin lens {} rejected: {e}", builtin.id);
+                return;
+            }
+        };
+        self.broadcast_lenses_notice(notice::LENS_UPDATED, &json!(stored));
+    }
+
+    pub(super) fn clear_pane_lenses(&self, pane: PaneId) {
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        let cleared = self.ext.lenses.lock().clear_pane(pane);
+        if let Some(cleared) = cleared {
+            self.broadcast_lenses_notice(notice::LENS_CLEARED, &json!(cleared));
+        }
+    }
+
+    /// Marks a pane quarantined for lenses and advances its epoch under `lenses_notice_lock` so
+    /// an admitted publication completes before `PaneClosed` and later commits see the new epoch.
+    /// Callers holding `pane.state` preserve the `pane.state -> lenses_notice_lock` lock order.
+    pub(super) fn quarantine_pane_lenses(&self, pane: &super::Pane) {
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        pane.lens_quarantined.store(true, Ordering::Release);
+        pane.lens_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn retain_pane_lenses(&self, pane: PaneId, surviving_ids: &[u64]) {
+        let _notice_guard = self.ext.lenses_notice_lock.lock();
+        let notices = self.ext.lenses.lock().retain_pane(pane, surviving_ids);
+        for notice in notices {
+            self.broadcast_lenses_notice(notice::LENS_CLEARED, &json!(notice));
+        }
+    }
+
+    fn broadcast_widgets_changed(&self, notice: &ext::WidgetsChangedNotice) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| {
+                    !c.gone.load(Ordering::Relaxed)
+                        && (c.ext.load(Ordering::Relaxed)
+                            || c.ext_ui.load(Ordering::Relaxed)
+                            || c.remote_ext_ui.load(Ordering::Relaxed)
+                            || c.mobile_ext_ui.load(Ordering::Relaxed)
+                            || c.widget_actions.load(Ordering::Relaxed))
+                })
+                .cloned()
+                .collect()
+        };
+        if clients.is_empty() {
+            return;
+        }
+        let payload = serde_json::to_value(notice).unwrap_or_default();
+        for c in clients {
+            send_ext(&c, notice::UI_WIDGETS_CHANGED, &payload);
+        }
     }
 
     /// The config's `[[commands]]` as actions; called whenever the config is applied.
     pub(super) fn ext_config_applied(&self) {
-        let commands = self.config.read().commands.clone();
+        let commands = { self.config.read().commands.clone() };
         self.ext.registry.lock().set_config(&commands);
+        // Serialize pending-job pruning with in-flight lens dispatches and LENSES_RENDER checks.
+        {
+            let _notice_guard = self.ext.lenses_notice_lock.lock();
+            let (lenses_enabled, disabled_lenses) = {
+                let cfg = self.config.read();
+                (
+                    cfg.terminal.command_lenses,
+                    cfg.terminal.disabled_lenses.clone(),
+                )
+            };
+            self.ext
+                .lenses
+                .lock()
+                .prune_disabled_pending(lenses_enabled, &disabled_lenses);
+        }
         self.actions_changed();
     }
 
@@ -1204,8 +2848,19 @@ impl Daemon {
     fn actions_changed(&self) {
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         for c in clients {
-            if c.ext.load(Ordering::Relaxed) {
+            if c.ext.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed) {
                 send_ext(&c, notice::ACTIONS_CHANGED, &json!({}));
+            }
+        }
+    }
+
+    /// Tells desktop UI apps to enter `mode` (or leave any active mode when `None`).
+    fn send_mode_change(&self, mode: Option<&str>) {
+        let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+        let payload = json!({ "mode": mode });
+        for c in clients {
+            if c.ext_ui.load(Ordering::Relaxed) {
+                send_ext(&c, notice::MODE_CHANGE, &payload);
             }
         }
     }
@@ -1290,6 +2945,9 @@ impl Daemon {
             }
             | Event::NotifyPrompt {
                 pane, title, body, ..
+            }
+            | Event::NotifyPromptV2 {
+                pane, title, body, ..
             } => self.emit(
                 "notification",
                 None,
@@ -1314,7 +2972,12 @@ impl Daemon {
     }
 
     /// `panes.open`: a new pane, shown as asked.
-    fn open_pane(self: &Arc<Self>, open: ext::OpenPane) -> Result<Value, String> {
+    fn open_pane(
+        self: &Arc<Self>,
+        caller: &Client,
+        invocation: Option<u64>,
+        open: ext::OpenPane,
+    ) -> Result<Value, String> {
         use thurm_proto::{SplitDir, UiCommand};
         let split = match open.split.as_deref() {
             None => None,
@@ -1328,6 +2991,14 @@ impl Daemon {
         };
         let target = open.target.or_else(|| self.focused_pane());
         let place = float_place(&open, target, |p| self.pane(p).is_some())?;
+        let origin = self
+            .ext_origin_client(caller, invocation)
+            .filter(|c| !c.gone.load(Ordering::Relaxed));
+        let origin_remote_ui = origin
+            .as_ref()
+            .filter(|c| c.remote_ext_ui.load(Ordering::Relaxed))
+            .cloned();
+        let origin_isolated_ui = is_isolated_web_or_mobile(origin.as_deref().unwrap_or(caller));
         let pane = self
             .create_pane(
                 CreatePane {
@@ -1342,9 +3013,13 @@ impl Daemon {
                 None,
             )
             .map_err(|e| e.to_string())?;
-        if open.detached {
+        if open.detached || origin_isolated_ui {
             return Ok(json!({ "pane": pane, "shown": false }));
         }
+        let send_ui = |cmd: UiCommand| match &origin_remote_ui {
+            Some(remote_app) => self.send_layout_ui_to(remote_app, cmd),
+            None => self.layout_ui(cmd),
+        };
         let floating = UiCommand::OpenFloating {
             pane,
             target,
@@ -1358,8 +3033,8 @@ impl Daemon {
                 background: open.background,
             };
             // An app from before `OpenFloatingAt` floats it where new floating panes go.
-            let shown = match self.layout_ui(at) {
-                Err(e) if e == thurm_proto::UI_TOO_OLD => self.layout_ui(floating),
+            let shown = match send_ui(at) {
+                Err(e) if e == thurm_proto::UI_TOO_OLD => send_ui(floating),
                 other => other,
             }
             .is_ok();
@@ -1377,11 +3052,15 @@ impl Daemon {
                 background: open.background,
             }
         };
-        let shown = match self.layout_ui(cmd) {
+        let shown = match send_ui(cmd) {
             Ok(_) => true,
             // An app from before `Open` shows a split or a tab with the plain commands; a
             // floating pane it cannot show, and stays unshown rather than misplaced.
-            Err(e) if e == thurm_proto::UI_TOO_OLD && !open.float && self.has_ui_clients() => {
+            Err(e)
+                if e == thurm_proto::UI_TOO_OLD
+                    && !open.float
+                    && (origin_remote_ui.is_some() || self.has_ui_clients()) =>
+            {
                 let plain = match split {
                     Some(dir) => UiCommand::Split { target, pane, dir },
                     None => UiCommand::NewTab {
@@ -1389,12 +3068,26 @@ impl Daemon {
                         new_window: open.window,
                     },
                 };
-                self.broadcast(Event::Ui(plain), true);
+                if let Some(remote_app) = &origin_remote_ui {
+                    remote_app.send(ServerMessage::Event(Event::Ui(plain)));
+                } else {
+                    self.broadcast(Event::Ui(plain), true);
+                }
                 true
             }
             Err(_) => false,
         };
         Ok(json!({ "pane": pane, "shown": shown }))
+    }
+
+    fn ui_client_rank(c: &Client) -> u8 {
+        if c.ext_ui.load(Ordering::Relaxed) {
+            0
+        } else if c.remote_ext_ui.load(Ordering::Relaxed) {
+            1
+        } else {
+            2
+        }
     }
 
     fn ui_clients(&self) -> Vec<Arc<Client>> {
@@ -1403,7 +3096,9 @@ impl Daemon {
             .values()
             .filter(|c| {
                 !c.gone.load(Ordering::Relaxed)
-                    && (c.ext_ui.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed))
+                    && (c.ext_ui.load(Ordering::Relaxed)
+                        || c.remote_ext_ui.load(Ordering::Relaxed)
+                        || c.mobile_ext_ui.load(Ordering::Relaxed))
             })
             .cloned()
             .collect()
@@ -1411,20 +3106,13 @@ impl Daemon {
 
     fn pick_ui_client(clients: Vec<Arc<Client>>, focused: &[u64]) -> Option<Arc<Client>> {
         clients.into_iter().min_by_key(|c| {
-            let is_desktop = c.ext_ui.load(Ordering::Relaxed);
             let is_focused = focused.contains(&c.id);
-            let tier = match (is_desktop, is_focused) {
-                (true, true) => 0u8,
-                (false, true) => 1,
-                (true, false) => 2,
-                (false, false) => 3,
-            };
-            (tier, c.id)
+            (!is_focused, Self::ui_client_rank(c), c.id)
         })
     }
 
-    /// The app that shows plugins' UI: desktop over mobile and focused over unfocused, tie-broken
-    /// deterministically by client id.
+    /// The app that shows plugins' UI: focused over unfocused, then local desktop over remote
+    /// desktop over mobile, tie-broken deterministically by client id.
     pub(super) fn ui_client(&self) -> Option<Arc<Client>> {
         let clients = self.ui_clients();
         let focused = self.focus.lock().focused_clients();
@@ -1432,14 +3120,15 @@ impl Daemon {
     }
 
     /// The app that shows a toast over `pane`, preferring an eligible client whose active pane is
-    /// `pane` (desktop before mobile, lowest client id), else falling back to [`Self::ui_client`].
+    /// `pane` (local desktop before remote desktop before mobile, lowest client id), else falling
+    /// back to [`Self::ui_client`].
     fn toast_client(&self, pane: Option<PaneId>) -> Option<Arc<Client>> {
         let clients = self.ui_clients();
         if let Some(p) = pane
             && let Some(target) = clients
                 .iter()
                 .filter(|c| c.active_panes.lock().focused == Some(p))
-                .min_by_key(|c| (!c.ext_ui.load(Ordering::Relaxed), c.id))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
                 .cloned()
         {
             return Some(target);
@@ -1450,7 +3139,11 @@ impl Daemon {
 
     /// A short message over `pane` (the focused one), or in the log without an app to show it.
     pub(super) fn toast(&self, text: String, pane: Option<PaneId>) {
-        match self.toast_client(pane) {
+        self.toast_for(text, pane, None);
+    }
+
+    fn toast_for(&self, text: String, pane: Option<PaneId>, origin: Option<Arc<Client>>) {
+        match origin.or_else(|| self.toast_client(pane)) {
             Some(c) => {
                 let id = self.ext.next.fetch_add(1, Ordering::Relaxed) + 1;
                 let req = ext::UiRequest::Toast { id, text, pane };
@@ -1464,12 +3157,197 @@ impl Daemon {
     fn ask_ui(
         &self,
         caller: &Client,
+        invocation: Option<u64>,
+        make: impl FnOnce(u64) -> ext::UiRequest,
+    ) -> Result<Value, String> {
+        let app = match self.resolve_origin_ui(caller, invocation) {
+            OriginUi::Target(app) => app,
+            OriginUi::Unsupported => {
+                return Err("this interactive prompt is not supported from the web client".into());
+            }
+            OriginUi::None => self
+                .ui_client()
+                .ok_or("no Thurm window is open to ask in (or the app is too old)")?,
+        };
+        self.ask(&app, caller, false, make)
+    }
+
+    /// The app that opens a URL or file for `caller`: the app that invoked the current action
+    /// first, then the app that last focused `pane` (so a CLI command like `thurm open` in a
+    /// remote pane routes to the remote viewer even when a local app is also connected), then any
+    /// app currently showing `pane`, else [`Self::ui_client`].
+    pub(super) fn open_ui_client(
+        &self,
+        caller: &Client,
+        invocation: Option<u64>,
+        pane: Option<PaneId>,
+    ) -> Option<Arc<Client>> {
+        if let Some(origin) = self.ext_origin_ui_client(caller, invocation) {
+            return Some(origin);
+        }
+        let clients = self.ui_clients();
+        if let Some(p) = pane {
+            let last = self.focus.lock().last_client(p);
+            if let Some(id) = last
+                && let Some(c) = clients.iter().find(|c| c.id == id)
+            {
+                return Some(c.clone());
+            }
+            if let Some(target) = clients
+                .iter()
+                .filter(|c| c.active_panes.lock().focused == Some(p))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                .cloned()
+            {
+                return Some(target);
+            }
+        }
+        let focused = self.focus.lock().focused_clients();
+        Self::pick_ui_client(clients, &focused)
+    }
+
+    fn is_desktop_ui_client(c: &Client) -> bool {
+        !c.gone.load(Ordering::Relaxed)
+            && !c.mobile.load(Ordering::Relaxed)
+            && !c.share_pending.load(Ordering::Relaxed)
+            && !c.share_authenticated.load(Ordering::Relaxed)
+            && (c.ui.load(Ordering::Relaxed)
+                || c.passive_ui.load(Ordering::Relaxed)
+                || c.ext_ui.load(Ordering::Relaxed)
+                || c.remote_ext_ui.load(Ordering::Relaxed))
+    }
+
+    fn is_open_app_ui_client(c: &Client) -> bool {
+        Self::is_desktop_ui_client(c)
+            && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
+            && c.ext_open_app.load(Ordering::Relaxed)
+    }
+
+    /// Selects the pane's intended non-mobile desktop UI client (including older desktops without
+    /// extension UI support), then verifies it supports [`thurm_proto::CAP_EXT_OPEN_APP`]. Never
+    /// routes to mobile clients or redirects an older desktop's pane to a different Mac.
+    pub(super) fn open_app_ui_client(
+        &self,
+        pane: Option<PaneId>,
+        app_name: &str,
+    ) -> Result<Arc<Client>, String> {
+        let desktops: Vec<Arc<Client>> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| Self::is_desktop_ui_client(c))
+            .cloned()
+            .collect();
+        let selected = if let Some(p) = pane {
+            let last = self.focus.lock().last_client(p);
+            last.and_then(|id| desktops.iter().find(|c| c.id == id).cloned())
+                .or_else(|| {
+                    desktops
+                        .iter()
+                        .filter(|c| c.active_panes.lock().focused == Some(p))
+                        .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                        .cloned()
+                })
+                .or_else(|| {
+                    let focused = self.focus.lock().focused_clients();
+                    Self::pick_ui_client(desktops, &focused)
+                })
+        } else {
+            let focused = self.focus.lock().focused_clients();
+            Self::pick_ui_client(desktops, &focused)
+        };
+        match selected {
+            Some(c) if Self::is_open_app_ui_client(&c) => Ok(c),
+            Some(_) => Err(format!(
+                "the connected Thurm app does not support opening paths in {app_name} (update Thurm)"
+            )),
+            None => Err(format!(
+                "no connected Thurm desktop app supports opening paths in {app_name} (update Thurm)"
+            )),
+        }
+    }
+
+    fn is_browser_ui_client(c: &Client) -> bool {
+        !c.gone.load(Ordering::Relaxed)
+            && !c.mobile.load(Ordering::Relaxed)
+            && c.browser.load(Ordering::Relaxed)
+            && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
+    }
+
+    /// The trusted desktop UI app that carries out `browser.*` extension requests.
+    /// Never routes to mobile clients or clients without [`thurm_proto::CAP_BROWSER`].
+    pub(super) fn browser_ui_client(
+        &self,
+        caller: &Client,
+        invocation: Option<u64>,
+        pane: Option<PaneId>,
+    ) -> Option<Arc<Client>> {
+        match self.resolve_origin_ui(caller, invocation) {
+            OriginUi::Target(origin) if Self::is_browser_ui_client(&origin) => return Some(origin),
+            OriginUi::Unsupported => return None,
+            _ => {}
+        }
+        let clients: Vec<Arc<Client>> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| Self::is_browser_ui_client(c))
+            .cloned()
+            .collect();
+        if let Some(p) = pane {
+            let last = self.focus.lock().last_client(p);
+            if let Some(id) = last
+                && let Some(c) = clients.iter().find(|c| c.id == id)
+            {
+                return Some(c.clone());
+            }
+            if let Some(target) = clients
+                .iter()
+                .filter(|c| c.active_panes.lock().focused == Some(p))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                .cloned()
+            {
+                return Some(target);
+            }
+        }
+        let focused = self.focus.lock().focused_clients();
+        Self::pick_ui_client(clients, &focused)
+    }
+
+    fn ask_browser(
+        &self,
+        caller: &Client,
+        invocation: Option<u64>,
+        pane: Option<PaneId>,
+        timeout: Duration,
         make: impl FnOnce(u64) -> ext::UiRequest,
     ) -> Result<Value, String> {
         let app = self
-            .ui_client()
-            .ok_or("no Thurm window is open to ask in (or the app is too old)")?;
-        self.ask(&app, caller, false, make)
+            .browser_ui_client(caller, invocation, pane)
+            .ok_or("no Thurm window with browser support is open (update Thurm)")?;
+        let answer = self.ask_with_timeout(&app, caller, false, timeout, make)?;
+        if answer.is_null() {
+            return Err(
+                "the connected Thurm app does not support browser preview (update Thurm)".into(),
+            );
+        }
+        Ok(answer)
+    }
+
+    /// Validates `raw` and converts a host file path (no URI scheme, or any non-`file://` path
+    /// when `app` is set) into a percent-encoded `file://` URL, resolving relative paths against
+    /// `pane`'s working directory.
+    fn normalize_open_target(
+        &self,
+        raw: &str,
+        pane: Option<PaneId>,
+        app: Option<&str>,
+    ) -> Result<String, String> {
+        let cwd = pane
+            .and_then(|pid| self.pane(pid))
+            .and_then(|p| p.state.lock().info.cwd.clone())
+            .filter(|c| !c.is_empty());
+        normalize_open_target_with(raw, cwd.as_deref(), app)
     }
 
     /// Sends `make(id)` to `app` and waits for its answer.
@@ -1480,17 +3358,29 @@ impl Daemon {
         is_forward: bool,
         make: impl FnOnce(u64) -> ext::UiRequest,
     ) -> Result<Value, String> {
+        self.ask_with_timeout(app, caller, is_forward, REPLY_TIMEOUT, make)
+    }
+
+    /// Sends `make(id)` to `app` and waits up to `timeout` for its answer.
+    fn ask_with_timeout(
+        &self,
+        app: &Arc<Client>,
+        caller: &Client,
+        is_forward: bool,
+        timeout: Duration,
+        make: impl FnOnce(u64) -> ext::UiRequest,
+    ) -> Result<Value, String> {
         // Nothing is asked for a caller that went: the app would act for no one.
         if caller.gone.load(Ordering::SeqCst) {
             return Err("the caller went away".into());
         }
-        let (id, rx) = self.ext_question(app.id, 0, is_forward);
+        let (id, rx) = self.ext_question(app.id, 0, is_forward, None);
         if app.gone.load(Ordering::SeqCst) {
             self.ext.pending.lock().remove(&id);
             return Err("the app went away".into());
         }
         send_ext(app, notice::UI_REQUEST, &json!(make(id)));
-        match self.ext_wait(id, &rx, "the app", caller) {
+        match self.ext_wait_with_timeout(id, &rx, "the app", caller, timeout) {
             Ok(v) => Ok(v),
             Err((e, needs_cancel)) => {
                 if needs_cancel {
@@ -1502,18 +3392,14 @@ impl Daemon {
     }
 }
 
-/// Whether the peer on `stream` is the app this daemon belongs to. A daemon that runs from an
-/// app bundle (`Thurm.app/Contents/Helpers/Thurm Daemon.app/Contents/MacOS/thurmd`) takes only
-/// that bundle's own executable,
-/// by the peer's pid: another program of the same user cannot pose as the app to read what
-/// plugins ask. A daemon outside a bundle (a development build, Linux) cannot tell the app
-/// apart, and takes none (see [`unverified_ui_allowed`]).
-pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
+/// Whether the peer on `stream` is positively verified as this daemon's own app bundle
+/// executable via `LOCAL_PEERPID` + `proc_pidpath`. Never falls back to `THURM_TRUST_UI_CLIENTS=1`.
+pub fn peer_is_verified_bundle_app(stream: &std::os::unix::net::UnixStream) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
         let Some(app) = bundle_app() else {
-            return unverified_ui_allowed();
+            return false;
         };
         let mut pid: libc::pid_t = 0;
         let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
@@ -1540,8 +3426,21 @@ pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = stream;
-        unverified_ui_allowed()
+        false
     }
+}
+
+/// Whether the peer on `stream` is the app this daemon belongs to. A daemon that runs from an
+/// app bundle (`Thurm.app/Contents/Helpers/Thurm Daemon.app/Contents/MacOS/thurmd`) takes only
+/// that bundle's own executable,
+/// by the peer's pid: another program of the same user cannot pose as the app to read what
+/// plugins ask. A daemon outside a bundle (a development build, Linux) cannot tell the app
+/// apart, and takes none (see [`unverified_ui_allowed`]).
+pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
+    if peer_is_verified_bundle_app(stream) {
+        return true;
+    }
+    !verifies_its_app() && unverified_ui_allowed()
 }
 
 /// Whether `peer` and `app` canonicalize to the same existing filesystem entry (never
@@ -1629,6 +3528,234 @@ fn float_place(
             }))
         }
     }
+}
+
+fn validate_browser_selector(selector: &str) -> Result<(), String> {
+    if selector.is_empty() || selector.len() > 4096 {
+        return Err("browser selector must be 1..=4096 bytes".into());
+    }
+    if selector
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("browser selector must not contain control characters".into());
+    }
+    Ok(())
+}
+
+/// Whether `scheme` is a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")`).
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Whether `s` begins with a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`).
+fn has_uri_scheme(s: &str) -> bool {
+    s.split_once(':')
+        .is_some_and(|(scheme, _)| is_valid_uri_scheme(scheme))
+}
+
+/// Validates and normalizes `ext::Open::app`.
+fn normalize_open_app(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        thurm_proto::ZED_TOOL => Ok(Some(normalized)),
+        _ => Err(format!("unsupported open app {raw:?}")),
+    }
+}
+
+/// Normalizes an absolute path, dropping `.` segments and resolving symlinks before
+/// collapsing `..` so symlinked directories follow POSIX parent semantics.
+fn resolve_host_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                }
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            Component::Prefix(p) => out.push(p.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+/// Formats an absolute Unix path as a `file://` URL with RFC 3986 percent-encoding.
+fn percent_encode_file_path(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(7 + bytes.len());
+    out.push_str("file://");
+    for &b in bytes {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn decode_file_url_path(path_rest: &str) -> Result<String, String> {
+    let raw_bytes = path_rest.as_bytes();
+    let mut decoded = Vec::with_capacity(1 + raw_bytes.len());
+    decoded.push(b'/');
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' {
+            if i + 2 >= raw_bytes.len() {
+                return Err("file:// URL has an incomplete percent-escape".into());
+            }
+            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3])
+                .map_err(|_| "file:// URL has an invalid percent-escape".to_owned())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| "file:// URL has an invalid percent-escape".to_owned())?;
+            if val < 0x20 || val == 0x7F {
+                return Err("file:// path must not contain control bytes".into());
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            if raw_bytes[i] < 0x20 || raw_bytes[i] == 0x7F {
+                return Err("file:// path must not contain control bytes".into());
+            }
+            decoded.push(raw_bytes[i]);
+            i += 1;
+        }
+    }
+    let path =
+        String::from_utf8(decoded).map_err(|_| "file:// path is not valid UTF-8".to_owned())?;
+    if path
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("file:// path must not contain control characters".into());
+    }
+    Ok(path)
+}
+
+/// Whether `path` ends with a trailing numeric `:line` or `:line:col` suffix in its final segment,
+/// which Zed's `zed://` URL parser interprets as an editor position rather than a literal filename.
+fn has_trailing_numeric_colon(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((_, tail)) = name.rsplit_once(':') else {
+        return false;
+    };
+    is_digits(tail)
+}
+
+fn normalize_open_target_with(
+    raw: &str,
+    cwd: Option<&str>,
+    app: Option<&str>,
+) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("missing target to open".into());
+    }
+    if raw.len() > MAX_OPEN_TARGET_BYTES {
+        return Err(format!(
+            "target exceeds maximum length of {MAX_OPEN_TARGET_BYTES} bytes"
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("target must not contain control characters".into());
+    }
+    if let Some(app_name) = app {
+        if let Some((scheme, after)) = raw.split_once("://")
+            && is_valid_uri_scheme(scheme)
+        {
+            if !scheme.eq_ignore_ascii_case("file") {
+                return Err(format!(
+                    "app \"{app_name}\" only accepts file or directory paths"
+                ));
+            }
+            let (authority, path_rest) = after
+                .split_once('/')
+                .ok_or_else(|| format!("app \"{app_name}\" requires an absolute file:// path"))?;
+            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                return Err(format!(
+                    "app \"{app_name}\" only accepts local file:// paths"
+                ));
+            }
+            if path_rest.contains('?') || path_rest.contains('#') {
+                return Err(format!(
+                    "app \"{app_name}\" file:// URL must not contain query or fragment components"
+                ));
+            }
+            let decoded = decode_file_url_path(path_rest)?;
+            let clean = resolve_host_path(Path::new(&decoded));
+            if clean.exists() && has_trailing_numeric_colon(&clean) {
+                return Err(format!(
+                    "cannot open literal path {:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs",
+                    clean.display()
+                ));
+            }
+            let url = percent_encode_file_path(&clean);
+            if url.len() > MAX_OPEN_TARGET_BYTES {
+                return Err(format!(
+                    "encoded target exceeds maximum length of {MAX_OPEN_TARGET_BYTES} bytes"
+                ));
+            }
+            return Ok(url);
+        }
+    } else if has_uri_scheme(raw) {
+        return Ok(raw.to_owned());
+    }
+    let expanded = thurm_config::expand_home(raw);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        let base = cwd.ok_or_else(|| {
+            format!("relative path {raw:?} needs a pane with a known working directory")
+        })?;
+        let base_path = Path::new(base);
+        if !base_path.is_absolute() {
+            return Err(format!("pane working directory {base:?} is not absolute"));
+        }
+        base_path.join(expanded)
+    };
+    let clean = resolve_host_path(&abs);
+    if !clean.is_absolute() {
+        return Err(format!("cannot resolve {raw:?} to an absolute path"));
+    }
+    if let Some(app_name) = app
+        && clean.exists()
+        && has_trailing_numeric_colon(&clean)
+    {
+        return Err(format!(
+            "cannot open literal path {:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs",
+            clean.display()
+        ));
+    }
+    let url = percent_encode_file_path(&clean);
+    if url.len() > MAX_OPEN_TARGET_BYTES {
+        return Err(format!(
+            "encoded target exceeds maximum length of {MAX_OPEN_TARGET_BYTES} bytes"
+        ));
+    }
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -1721,6 +3848,841 @@ mod tests {
         let link_a = base.join("app-link");
         std::os::unix::fs::symlink(&real_a, &link_a).unwrap();
         assert!(canonical_paths_match(&link_a, &real_a));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_target_normalization_validates_urls_and_paths() {
+        assert_eq!(
+            normalize_open_target_with("https://example.com/a?b=1#c", None, None).unwrap(),
+            "https://example.com/a?b=1#c"
+        );
+        assert_eq!(
+            normalize_open_target_with("http://localhost:5173/app", None, None).unwrap(),
+            "http://localhost:5173/app"
+        );
+        assert_eq!(
+            normalize_open_target_with("mailto:user@example.com", None, None).unwrap(),
+            "mailto:user@example.com"
+        );
+        assert_eq!(
+            normalize_open_target_with("/tmp/a b#1%2.pdf", None, None).unwrap(),
+            "file:///tmp/a%20b%231%252.pdf"
+        );
+        assert_eq!(
+            normalize_open_target_with("src/../README.md", Some("/work/repo"), None).unwrap(),
+            "file:///work/repo/README.md"
+        );
+        assert_eq!(
+            normalize_open_target_with("src/main.rs:42", Some("/work/repo"), None).unwrap(),
+            "file:///work/repo/src/main.rs%3A42"
+        );
+        assert!(normalize_open_target_with("", None, None).is_err());
+        assert!(normalize_open_target_with("   ", None, None).is_err());
+        assert!(normalize_open_target_with("https://a\nb", None, None).is_err());
+        assert!(normalize_open_target_with("https://a\u{2028}b", None, None).is_err());
+        assert!(
+            normalize_open_target_with(&"a".repeat(MAX_OPEN_TARGET_BYTES + 1), None, None).is_err()
+        );
+        assert!(normalize_open_target_with("notes.md", None, None).is_err());
+    }
+
+    #[test]
+    fn open_target_normalization_for_app_zed_accepts_paths_and_rejects_other_schemes() {
+        assert_eq!(
+            normalize_open_app(Some("  ZED ".into())).unwrap(),
+            Some("zed".into())
+        );
+        assert_eq!(normalize_open_app(None).unwrap(), None);
+        assert!(normalize_open_app(Some("bogus".into())).is_err());
+        assert!(normalize_open_app(Some("".into())).is_err());
+
+        assert_eq!(
+            normalize_open_target_with(".", Some("/work/repo"), Some("zed")).unwrap(),
+            "file:///work/repo"
+        );
+        assert_eq!(
+            normalize_open_target_with("src/../lib.rs", Some("/work/repo"), Some("zed")).unwrap(),
+            "file:///work/repo/lib.rs"
+        );
+        // Bare `main.rs:42:10` looks like an RFC 3986 scheme without `app`, but with `app = Some("zed")`
+        // it must resolve as a relative filesystem path.
+        assert_eq!(
+            normalize_open_target_with("main.rs:42:10", Some("/work/repo"), Some("zed")).unwrap(),
+            "file:///work/repo/main.rs%3A42%3A10"
+        );
+        assert_eq!(
+            normalize_open_target_with("file:///abs/path", None, Some("zed")).unwrap(),
+            "file:///abs/path"
+        );
+        assert_eq!(
+            normalize_open_target_with("FILE://localhost/abs/path", None, Some("zed")).unwrap(),
+            "file:///abs/path"
+        );
+        assert_eq!(
+            normalize_open_target_with("file:///work/sub/../main.rs%3A42%3A10", None, Some("zed"))
+                .unwrap(),
+            "file:///work/main.rs%3A42%3A10"
+        );
+        // Dot and parent traversal segments in `file://` URLs are lexically normalized and
+        // re-encoded so no `.` or `..` segments survive downstream.
+        for traversal in [
+            "file:///../attacker@evil.com/work",
+            "file:///%2e%2e/attacker@evil.com/work",
+            "file:///..%2Fattacker@evil.com/work",
+            "file:///a/../../attacker@evil.com/work",
+        ] {
+            let normalized = normalize_open_target_with(traversal, None, Some("zed")).unwrap();
+            assert_eq!(
+                normalized, "file:///attacker%40evil.com/work",
+                "expected normalized path for {traversal}"
+            );
+        }
+        assert_eq!(
+            normalize_open_target_with("file:///./work", None, Some("zed")).unwrap(),
+            "file:///work"
+        );
+        for bad_file_url in [
+            "file:///tmp/%00evil",
+            "file:///tmp/%FF",
+            "file:///tmp/%2",
+            "file:///tmp/a?q=1",
+            "file:///tmp/a#frag",
+        ] {
+            assert!(
+                normalize_open_target_with(bad_file_url, None, Some("zed")).is_err(),
+                "expected error for {bad_file_url:?}"
+            );
+        }
+        assert_eq!(
+            normalize_open_target_with("/work/a b#1?2.rs:9", None, Some("zed")).unwrap(),
+            "file:///work/a%20b%231%3F2.rs%3A9"
+        );
+        for bad in [
+            "https://example.com/a",
+            "http://localhost:5173",
+            "ssh://devbox/work",
+            "zed://ssh/devbox/work",
+            "smb://server/share",
+        ] {
+            let err = normalize_open_target_with(bad, Some("/work/repo"), Some("zed")).unwrap_err();
+            assert_eq!(
+                err, "app \"zed\" only accepts file or directory paths",
+                "{bad}: {err}"
+            );
+        }
+
+        // Existing literal file named `:42` (empty head before `:`) is still ambiguous in zed://
+        // URLs and must be rejected for both raw paths and file:// URLs.
+        let dir = std::env::temp_dir().join(format!("thurm-open-colon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bare_pos = dir.join(":42");
+        std::fs::write(&bare_pos, b"hi").unwrap();
+        let raw_err =
+            normalize_open_target_with(bare_pos.to_str().unwrap(), None, Some("zed")).unwrap_err();
+        assert!(raw_err.contains("ambiguous in zed:// URLs"), "{raw_err}");
+        let file_url = format!("file://{}/%3A42", dir.to_str().unwrap());
+        let url_err = normalize_open_target_with(&file_url, None, Some("zed")).unwrap_err();
+        assert!(url_err.contains("ambiguous in zed:// URLs"), "{url_err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(normalize_open_target_with("file://otherhost/etc/passwd", None, Some("zed")).is_err());
+        assert!(normalize_open_target_with("file://localhost", None, Some("zed")).is_err());
+        assert!(normalize_open_target_with("main.rs:42", None, Some("zed")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_target_normalization_resolves_symlinks_before_parent_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("thurm-ext-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let projects = base.join("projects");
+        let repo = projects.join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(projects.join("README"), b"hello").unwrap();
+        symlink(&repo, work.join("link")).unwrap();
+
+        let base_str = base.to_str().unwrap();
+        let canon_projects = std::fs::canonicalize(&projects).unwrap();
+        assert_eq!(
+            normalize_open_target_with("work/link/../README", Some(base_str), Some("zed")).unwrap(),
+            percent_encode_file_path(&canon_projects.join("README"))
+        );
+        assert_eq!(
+            normalize_open_target_with("work/link/../newfile.rs", Some(base_str), Some("zed"))
+                .unwrap(),
+            percent_encode_file_path(&canon_projects.join("newfile.rs"))
+        );
+        assert_eq!(
+            normalize_open_target_with("work/link/../README:42", Some(base_str), Some("zed"))
+                .unwrap(),
+            percent_encode_file_path(&canon_projects.join("README:42"))
+        );
+        let file_url = format!("file://{base_str}/work/link/../README");
+        assert_eq!(
+            normalize_open_target_with(&file_url, None, Some("zed")).unwrap(),
+            percent_encode_file_path(&canon_projects.join("README"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn over_tailnet_enforces_acp_authorization_boundary() {
+        let plain = Client::new_with_queue(1, crate::daemon::ClientSendQueue::new());
+        plain.remote_ext_ui.store(false, Ordering::Relaxed);
+        plain.mobile_ext_ui.store(false, Ordering::Relaxed);
+        assert!(over_tailnet(&plain, method::ACP_AGENTS));
+        assert!(!over_tailnet(&plain, method::ACP_STATE));
+        for m in [
+            method::ACP_START,
+            method::ACP_STEER,
+            method::ACP_PERMISSION,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CANCEL,
+            method::ACP_CLOSE,
+        ] {
+            assert!(!over_tailnet(&plain, m), "plain remote client must not call {m}");
+        }
+
+        let authorized = Client::new_with_queue(2, crate::daemon::ClientSendQueue::new());
+        authorized.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(over_tailnet(&authorized, method::ACP_AGENTS));
+        assert!(over_tailnet(&authorized, method::ACP_STEER));
+        assert!(over_tailnet(&authorized, method::ACP_PERMISSION));
+        assert!(over_tailnet(&authorized, method::ACP_CANCEL));
+        for m in [
+            method::ACP_START,
+            method::ACP_REWIND,
+            method::ACP_FORK,
+            method::ACP_CLOSE,
+        ] {
+            assert!(!over_tailnet(&authorized, m), "local-only {m} must never be allowed over tailnet");
+        }
+    }
+
+    #[test]
+    fn ext_call_fails_closed_for_acp_auth_and_broadcast_excludes_share() {
+        let base = std::env::temp_dir().join(format!("thurm-acp-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("daemon.sock");
+        let daemon = crate::daemon::Daemon::new(
+            thurm_config::Config::default(),
+            sock,
+            base.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let uid = unsafe { libc::getuid() };
+
+        let make_local = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(id, crate::daemon::ClientSendQueue::new()));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Peer,
+                uid: Some(uid),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        // None principal fails closed for ALL mutating ACP methods with authorization errors
+        // (payloads are valid so a bypassed auth check cannot pass by failing deserialization).
+        let acp_cases = [
+            (
+                method::ACP_START,
+                json!({ "agent": "claude", "pane": 1 }),
+                "acp.start is local-only",
+            ),
+            (
+                method::ACP_STEER,
+                json!({ "pane": 1, "text": "hello" }),
+                "acp.steer is not permitted for this client",
+            ),
+            (
+                method::ACP_PERMISSION,
+                json!({ "pane": 1, "prompt_id": 1, "cancelled": true }),
+                "acp.permission is not permitted for this client",
+            ),
+            (
+                method::ACP_REWIND,
+                json!({ "pane": 1, "message_id": "m1" }),
+                "acp.rewind is local-only",
+            ),
+            (
+                method::ACP_FORK,
+                json!({ "pane": 1 }),
+                "acp.fork is local-only",
+            ),
+            (
+                method::ACP_CANCEL,
+                json!({ "pane": 1 }),
+                "acp.cancel is not permitted for this client",
+            ),
+            (
+                method::ACP_CLOSE,
+                json!({ "pane": 1 }),
+                "acp.close is local-only",
+            ),
+        ];
+        let none_principal =
+            Arc::new(Client::new_with_queue(10, crate::daemon::ClientSendQueue::new()));
+        for (m, payload, expected_err) in &acp_cases {
+            let err = daemon
+                .ext_call(&none_principal, m, payload.clone())
+                .expect_err(&format!("None principal must be rejected on {m}"));
+            assert_eq!(err, *expected_err, "unexpected error on {m} for None principal");
+        }
+
+        // Share client fails closed on all mutating ACP methods even with local principal.
+        let share = make_local(11);
+        share.share_authenticated.store(true, Ordering::Release);
+        for (m, payload, expected_err) in &acp_cases {
+            let err = daemon
+                .ext_call(&share, m, payload.clone())
+                .expect_err(&format!("Share client must be rejected on {m}"));
+            assert_eq!(err, *expected_err, "unexpected error on {m} for Share client");
+        }
+
+        // passive_ui fails closed on both manage and control methods.
+        let passive = make_local(12);
+        passive.passive_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&passive));
+        assert!(!client_can_control_acp(&passive));
+
+        // mobile_ext_ui and remote_ext_ui cannot manage, only control when remote.
+        let local_mobile_ext = make_local(13);
+        local_mobile_ext.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&local_mobile_ext));
+
+        let local_remote_ext = make_local(14);
+        local_remote_ext.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&local_remote_ext));
+
+        let remote_ui = Arc::new(Client::new_with_queue(15, crate::daemon::ClientSendQueue::new()));
+        *remote_ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            ..thurm_proto::Principal::default()
+        });
+        remote_ui.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&remote_ui));
+        assert!(client_can_control_acp(&remote_ui));
+
+        let remote_mobile_ui =
+            Arc::new(Client::new_with_queue(16, crate::daemon::ClientSendQueue::new()));
+        *remote_mobile_ui.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            ..thurm_proto::Principal::default()
+        });
+        remote_mobile_ui.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_manage_acp(&remote_mobile_ui));
+        assert!(client_can_control_acp(&remote_mobile_ui));
+
+        // Verified plain local peer can manage and control.
+        let local_ok = make_local(17);
+        assert!(client_can_manage_acp(&local_ok));
+        assert!(client_can_control_acp(&local_ok));
+
+        // broadcast_acp_notice delivers to eligible UI/ext clients and excludes Share guests
+        // and unverified remote ext clients without trusted UI capability.
+        let ui_client = make_local(20);
+        ui_client.ext_ui.store(true, Ordering::Relaxed);
+        let unverified_remote =
+            Arc::new(Client::new_with_queue(23, crate::daemon::ClientSendQueue::new()));
+        unverified_remote.ext_ui.store(true, Ordering::Relaxed);
+        let share_client =
+            Arc::new(Client::new_with_queue(21, crate::daemon::ClientSendQueue::new()));
+        share_client.ext_ui.store(true, Ordering::Relaxed);
+        share_client.share_authenticated.store(true, Ordering::Release);
+        let plain_client =
+            Arc::new(Client::new_with_queue(22, crate::daemon::ClientSendQueue::new()));
+        {
+            let mut clients = daemon.clients.lock();
+            clients.insert(ui_client.id, Arc::clone(&ui_client));
+            clients.insert(unverified_remote.id, Arc::clone(&unverified_remote));
+            clients.insert(share_client.id, Arc::clone(&share_client));
+            clients.insert(plain_client.id, Arc::clone(&plain_client));
+        }
+        daemon.broadcast_acp_notice(&ext::AcpStateNotice {
+            pane: 9,
+            agent: "claude".into(),
+            ..Default::default()
+        });
+        let ui_msgs = ui_client.queue.close();
+        assert!(ui_msgs.iter().any(|m| matches!(
+            m.msg,
+            crate::daemon::ServerMessage::Event(Event::Ext { ref name, .. })
+                if name == notice::ACP_STATE_CHANGED
+        )));
+        assert!(
+            unverified_remote.queue.close().is_empty(),
+            "Unverified remote client without remote_ext_ui/mobile_ext_ui must not receive acp.state_changed"
+        );
+        assert!(
+            share_client.queue.close().is_empty(),
+            "Share guest must never receive acp.state_changed"
+        );
+        assert!(
+            plain_client.queue.close().is_empty(),
+            "Plain non-ext client must not receive acp.state_changed"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn over_tailnet_and_ext_call_enforce_blocks_authorization_boundary() {
+        let base =
+            std::env::temp_dir().join(format!("thurm-blocks-auth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sock = base.join("daemon.sock");
+        let daemon = crate::daemon::Daemon::new(
+            thurm_config::Config::default(),
+            sock,
+            base.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let uid = unsafe { libc::getuid() };
+
+        let make_tailnet = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(
+                id,
+                crate::daemon::ClientSendQueue::new(),
+            ));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Tailscale,
+                display: "alice@example.com".into(),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        let plain_tailnet = make_tailnet(1);
+        assert!(over_tailnet(&plain_tailnet, method::BLOCKS_TYPES));
+        assert!(over_tailnet(&plain_tailnet, method::BLOCKS_LIST));
+        for m in [
+            method::BLOCKS_OPEN,
+            method::BLOCKS_CLOSE,
+            method::BLOCKS_EVENT,
+            method::BLOCKS_KEY,
+            method::BLOCKS_DEFINE,
+            method::BLOCKS_UNDEFINE,
+            method::BLOCKS_RENDER,
+            method::BLOCKS_STATE_SAVE,
+            method::BLOCKS_READY,
+            method::BLOCKS_INIT_FAILED,
+            method::BLOCKS_INPUT_ACK,
+        ] {
+            assert!(
+                !over_tailnet(&plain_tailnet, m),
+                "plain tailnet client must not call {m}"
+            );
+        }
+
+        let mobile_tailnet = make_tailnet(2);
+        mobile_tailnet.mobile_ext_ui.store(true, Ordering::Relaxed);
+        let remote_tailnet = make_tailnet(3);
+        remote_tailnet.remote_ext_ui.store(true, Ordering::Relaxed);
+        for authorized in [&mobile_tailnet, &remote_tailnet] {
+            for m in [
+                method::BLOCKS_TYPES,
+                method::BLOCKS_LIST,
+                method::BLOCKS_OPEN,
+                method::BLOCKS_CLOSE,
+                method::BLOCKS_EVENT,
+                method::BLOCKS_KEY,
+            ] {
+                assert!(
+                    over_tailnet(authorized, m),
+                    "authorized tailnet client must be allowed to call {m}"
+                );
+            }
+            for m in [
+                method::BLOCKS_DEFINE,
+                method::BLOCKS_UNDEFINE,
+                method::BLOCKS_RENDER,
+                method::BLOCKS_STATE_SAVE,
+                method::BLOCKS_READY,
+                method::BLOCKS_INIT_FAILED,
+                method::BLOCKS_INPUT_ACK,
+            ] {
+                assert!(
+                    !over_tailnet(authorized, m),
+                    "local/plugin-only {m} must never be allowed over tailnet"
+                );
+            }
+        }
+
+        // Spoofed/misconfigured remote client with ext_ui=true but without remote_ext_ui/mobile_ext_ui
+        // must fail closed on interactive block methods.
+        let remote_ext_ui_only = make_tailnet(4);
+        remote_ext_ui_only.ext_ui.store(true, Ordering::Relaxed);
+        for m in [
+            method::BLOCKS_OPEN,
+            method::BLOCKS_CLOSE,
+            method::BLOCKS_EVENT,
+            method::BLOCKS_KEY,
+        ] {
+            assert!(
+                !over_tailnet(&remote_ext_ui_only, m),
+                "remote client with only ext_ui must not call {m}"
+            );
+            assert!(!client_can_interact_with_blocks(&remote_ext_ui_only));
+        }
+
+        // Share clients (both pending and authenticated) are strictly rejected from all block
+        // read and interactive methods even when carrying mobile_ext_ui / ext_ui / local principal.
+        let share_remote = make_tailnet(5);
+        share_remote.mobile_ext_ui.store(true, Ordering::Relaxed);
+        share_remote.ext_ui.store(true, Ordering::Relaxed);
+        share_remote.share_authenticated.store(true, Ordering::Release);
+        let share_pending = make_tailnet(6);
+        share_pending.remote_ext_ui.store(true, Ordering::Relaxed);
+        share_pending.share_pending.store(true, Ordering::Release);
+        let share_local = Arc::new(Client::new_with_queue(
+            7,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *share_local.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Peer,
+            uid: Some(uid),
+            ..thurm_proto::Principal::default()
+        });
+        share_local.ext_ui.store(true, Ordering::Relaxed);
+        share_local.share_authenticated.store(true, Ordering::Release);
+
+        for share in [&share_remote, &share_pending] {
+            for m in [
+                method::BLOCKS_TYPES,
+                method::BLOCKS_LIST,
+                method::BLOCKS_OPEN,
+                method::BLOCKS_CLOSE,
+                method::BLOCKS_EVENT,
+                method::BLOCKS_KEY,
+            ] {
+                assert!(
+                    !over_tailnet(share, m),
+                    "share client must not pass over_tailnet for {m}"
+                );
+            }
+        }
+
+        let interactive_cases = [
+            (method::BLOCKS_OPEN, json!({ "kind": "overview", "id": "blk-1" })),
+            (
+                method::BLOCKS_EVENT,
+                json!({ "id": "blk-1", "kind": "button", "control_id": "go" }),
+            ),
+            (method::BLOCKS_KEY, json!({ "id": "blk-1", "key": "j" })),
+            (method::BLOCKS_CLOSE, json!({ "id": "blk-1" })),
+        ];
+
+        for share in [&share_remote, &share_pending] {
+            for m in [method::BLOCKS_TYPES, method::BLOCKS_LIST] {
+                let err = daemon
+                    .ext_call(share, m, json!({}))
+                    .expect_err(&format!("remote share client must be rejected on {m}"));
+                assert_eq!(
+                    err,
+                    format!("{m} is for this machine's own clients, not over the tailnet or WireGuard")
+                );
+            }
+            for (m, payload) in &interactive_cases {
+                let err = daemon
+                    .ext_call(share, m, payload.clone())
+                    .expect_err(&format!("remote share client must be rejected on {m}"));
+                assert_eq!(
+                    err,
+                    format!("{m} is for this machine's own clients, not over the tailnet or WireGuard")
+                );
+            }
+        }
+        for m in [method::BLOCKS_TYPES, method::BLOCKS_LIST] {
+            let err = daemon
+                .ext_call(&share_local, m, json!({}))
+                .expect_err(&format!("local share client must be rejected on {m}"));
+            assert_eq!(err, "not allowed for share clients");
+        }
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&share_local, m, payload.clone())
+                .expect_err(&format!("local share client must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        // Verify recipient selection predicate directly excludes pending/authenticated Share
+        // clients even when carrying otherwise eligible UI flags.
+        assert!(!client_receives_blocks_notice(&share_remote));
+        assert!(!client_receives_blocks_notice(&share_pending));
+        assert!(!client_receives_blocks_notice(&share_local));
+        assert!(client_receives_blocks_notice(&mobile_tailnet));
+
+        // Plain tailnet client without mobile_ext_ui/remote_ext_ui is rejected on interactive calls.
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&plain_tailnet, m, payload.clone())
+                .expect_err(&format!("plain tailnet must be rejected on {m}"));
+            assert!(
+                err.contains("tailnet") || err.contains("machine"),
+                "unexpected error on {m}: {err}"
+            );
+        }
+
+        // Unverified local non-plugin client (principal = None) fails closed.
+        let none_principal = Arc::new(Client::new_with_queue(
+            8,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        none_principal.ext_ui.store(true, Ordering::Relaxed);
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&none_principal, m, payload.clone())
+                .expect_err(&format!("None principal must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        let make_local = |id: u64| {
+            let c = Arc::new(Client::new_with_queue(
+                id,
+                crate::daemon::ClientSendQueue::new(),
+            ));
+            *c.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Peer,
+                uid: Some(uid),
+                ..thurm_proto::Principal::default()
+            });
+            c
+        };
+
+        // Local plain passive_ui (without remote_ext_ui/mobile_ext_ui) fails closed.
+        let local_passive = make_local(9);
+        local_passive.passive_ui.store(true, Ordering::Relaxed);
+        assert!(!client_can_interact_with_blocks(&local_passive));
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&local_passive, m, payload.clone())
+                .expect_err(&format!("local passive_ui must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        // Local non-promptable mobile/web client (without mobile_ext_ui/remote_ext_ui) fails closed.
+        let local_mobile_plain = make_local(10);
+        local_mobile_plain.mobile.store(true, Ordering::Relaxed);
+        assert!(!client_can_interact_with_blocks(&local_mobile_plain));
+        for (m, payload) in &interactive_cases {
+            let err = daemon
+                .ext_call(&local_mobile_plain, m, payload.clone())
+                .expect_err(&format!("plain local mobile must be rejected on {m}"));
+            assert_eq!(err, format!("{m} is not permitted for this client"));
+        }
+
+        // Verified local peer (regular Mac/CLI) is allowed.
+        let local_regular = make_local(11);
+        assert!(client_can_interact_with_blocks(&local_regular));
+
+        // SSH-tunneled remote desktop Mac (Peer + passive_ui + remote_ext_ui) is allowed.
+        let ssh_remote_mac = make_local(12);
+        ssh_remote_mac.passive_ui.store(true, Ordering::Relaxed);
+        ssh_remote_mac.remote_ext_ui.store(true, Ordering::Relaxed);
+        assert!(client_can_interact_with_blocks(&ssh_remote_mac));
+
+        // SSH-paired iOS (Peer + mobile + mobile_ext_ui) is allowed.
+        let ssh_ios = make_local(13);
+        ssh_ios.mobile.store(true, Ordering::Relaxed);
+        ssh_ios.mobile_ext_ui.store(true, Ordering::Relaxed);
+        assert!(client_can_interact_with_blocks(&ssh_ios));
+
+        // Full end-to-end interactive flow: in-process plugin defines a block type; authorized
+        // tailnet mobile_ext_ui client opens (with placement hint), sends event, sends key, and
+        // closes it; a second desktop UI receives neutral metadata without open/placement hints;
+        // share client does not receive broadcast block notices; remote close does not purge
+        // saved-only blocks.
+        let plugin = Arc::new(Client::new_with_queue(
+            20,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *plugin.plugin.lock() = Some("demo".into());
+        plugin.ext.store(true, Ordering::Relaxed);
+        let desktop_ui = make_local(21);
+        desktop_ui.ext_ui.store(true, Ordering::Relaxed);
+        {
+            let mut clients = daemon.clients.lock();
+            clients.insert(plugin.id, Arc::clone(&plugin));
+            clients.insert(desktop_ui.id, Arc::clone(&desktop_ui));
+            clients.insert(mobile_tailnet.id, Arc::clone(&mobile_tailnet));
+            clients.insert(share_remote.id, Arc::clone(&share_remote));
+        }
+
+        daemon
+            .ext_call(
+                &plugin,
+                method::BLOCKS_DEFINE,
+                json!({ "id": "overview", "title": "Overview" }),
+            )
+            .unwrap();
+
+        let opened = daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_OPEN,
+                json!({ "kind": "overview", "id": "blk-1", "split": "right", "background": true }),
+            )
+            .unwrap();
+        assert_eq!(opened["id"], "blk-1");
+
+        daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_EVENT,
+                json!({ "id": "blk-1", "kind": "button", "control_id": "go" }),
+            )
+            .unwrap();
+        daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_KEY,
+                json!({ "id": "blk-1", "key": "j" }),
+            )
+            .unwrap();
+        let closed = daemon
+            .ext_call(&mobile_tailnet, method::BLOCKS_CLOSE, json!({ "id": "blk-1" }))
+            .unwrap();
+        assert_eq!(closed["closed"], true);
+
+        let plugin_msgs = plugin.queue.close();
+        for expected in [
+            notice::BLOCK_INVOKE_INIT,
+            notice::BLOCK_INVOKE_EVENT,
+            notice::BLOCK_INVOKE_KEY,
+            notice::BLOCK_INVOKE_CLOSE,
+        ] {
+            assert!(
+                plugin_msgs.iter().any(|m| matches!(
+                    m.msg,
+                    crate::daemon::ServerMessage::Event(Event::Ext { ref name, .. })
+                        if name == expected
+                )),
+                "plugin did not receive {expected}"
+            );
+        }
+        let desktop_msgs = desktop_ui.queue.close();
+        let desktop_upd = desktop_msgs
+            .iter()
+            .find_map(|m| match &m.msg {
+                crate::daemon::ServerMessage::Event(Event::Ext { name, payload })
+                    if name == notice::BLOCK_UPDATED =>
+                {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    (v["id"] == "blk-1").then_some(v)
+                }
+                _ => None,
+            })
+            .expect("desktop UI must receive neutral block_updated");
+        assert!(
+            desktop_upd.get("open").is_none()
+                && desktop_upd.get("split").is_none()
+                && desktop_upd.get("background").is_none(),
+            "desktop UI must not receive placement hints from remote open: {desktop_upd}"
+        );
+        let mobile_msgs = mobile_tailnet.queue.close();
+        let mobile_upd = mobile_msgs
+            .iter()
+            .find_map(|m| match &m.msg {
+                crate::daemon::ServerMessage::Event(Event::Ext { name, payload })
+                    if name == notice::BLOCK_UPDATED =>
+                {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    (v["id"] == "blk-1").then_some(v)
+                }
+                _ => None,
+            })
+            .expect("initiating mobile client must receive block_updated");
+        assert_eq!(mobile_upd["open"], true);
+        assert_eq!(mobile_upd["split"], "right");
+        assert_eq!(mobile_upd["background"], true);
+        assert!(
+            share_remote.queue.close().is_empty(),
+            "share client must never receive block notices"
+        );
+
+        // Saved-only block must survive an ordinary remote close.
+        let plugin2 = Arc::new(Client::new_with_queue(
+            22,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *plugin2.plugin.lock() = Some("demo".into());
+        plugin2.ext.store(true, Ordering::Relaxed);
+        daemon.clients.lock().insert(plugin2.id, Arc::clone(&plugin2));
+        daemon
+            .ext_call(
+                &plugin2,
+                method::BLOCKS_DEFINE,
+                json!({ "id": "saved_view", "title": "Saved View" }),
+            )
+            .unwrap();
+        daemon
+            .ext_call(
+                &plugin2,
+                method::BLOCKS_OPEN,
+                json!({ "kind": "saved_view", "id": "blk-saved" }),
+            )
+            .unwrap();
+        daemon
+            .ext_call(
+                &plugin2,
+                method::BLOCKS_STATE_SAVE,
+                json!({ "id": "blk-saved", "state": { "n": 42 } }),
+            )
+            .unwrap();
+        // Disconnect plugin2 so blk-saved becomes saved-only (not live).
+        let _ = daemon.ext.blocks.lock().client_gone(plugin2.id);
+        daemon.clients.lock().remove(&plugin2.id);
+
+        // Remote close of a saved-only block returns closed: false and preserves snapshot.
+        let remote_close_saved = daemon
+            .ext_call(
+                &mobile_tailnet,
+                method::BLOCKS_CLOSE,
+                json!({ "id": "blk-saved" }),
+            )
+            .unwrap();
+        assert_eq!(remote_close_saved["closed"], false);
+
+        // Re-defining the block type restores blk-saved with its saved state intact.
+        let plugin3 = Arc::new(Client::new_with_queue(
+            23,
+            crate::daemon::ClientSendQueue::new(),
+        ));
+        *plugin3.plugin.lock() = Some("demo".into());
+        plugin3.ext.store(true, Ordering::Relaxed);
+        daemon.clients.lock().insert(plugin3.id, Arc::clone(&plugin3));
+        daemon
+            .ext_call(
+                &plugin3,
+                method::BLOCKS_DEFINE,
+                json!({ "id": "saved_view", "title": "Saved View" }),
+            )
+            .unwrap();
+        let plugin3_msgs = plugin3.queue.close();
+        let restored_init = plugin3_msgs
+            .iter()
+            .find_map(|m| match &m.msg {
+                crate::daemon::ServerMessage::Event(Event::Ext { name, payload })
+                    if name == notice::BLOCK_INVOKE_INIT =>
+                {
+                    let v: Value = serde_json::from_str(payload).unwrap();
+                    (v["id"] == "blk-saved").then_some(v)
+                }
+                _ => None,
+            })
+            .expect("saved-only block must still restore after remote close");
+        assert_eq!(restored_init["saved"], json!({ "n": 42 }));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

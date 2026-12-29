@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -12,6 +11,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use thurm_proto::Principal;
 use thurm_proto::stream::{self, Loopback, MAX_DATA, StreamClose, StreamFrame};
+
+use crate::server::DaemonStream;
 
 /// Tickets one client may hold unused.
 pub const MAX_PENDING_PER_CLIENT: usize = 64;
@@ -112,6 +113,9 @@ fn same_principal(a: &Principal, b: &Principal) -> bool {
                                     .is_some_and(|r| l.eq_ignore_ascii_case(r))
                         }))
             }
+            PrincipalKind::WireGuard | PrincipalKind::Iroh => {
+                a.node.as_deref().is_some_and(|k| !k.is_empty()) && a.node == b.node
+            }
         }
 }
 
@@ -211,7 +215,7 @@ impl Streams {
 
 /// How far each direction got, and whether the stream is over; behind the socket's writer.
 struct Out {
-    socket: UnixStream,
+    socket: DaemonStream,
     /// This side sent `End`.
     sent_end: bool,
     /// The other side sent `End`.
@@ -257,8 +261,13 @@ impl Out {
 
 /// Carries an opened stream: `reader` and `writer` are the connection's two halves (the reader
 /// may hold bytes already read past the `StreamOpen`). Returns once the stream is over.
-pub fn serve<R: Read>(kind: Kind, reader: R, writer: UnixStream, open: OpenStream) {
-    serve_with(kind, reader, writer, open, |name, pump| {
+pub(crate) fn serve<R: Read>(
+    kind: Kind,
+    reader: R,
+    writer: impl Into<DaemonStream>,
+    open: OpenStream,
+) {
+    serve_with(kind, reader, writer.into(), open, |name, pump| {
         std::thread::Builder::new().name(name).spawn(pump)
     });
 }
@@ -269,10 +278,11 @@ type Pump = Box<dyn FnOnce() + Send>;
 fn serve_with<R: Read>(
     kind: Kind,
     mut reader: R,
-    writer: UnixStream,
+    writer: impl Into<DaemonStream>,
     _open: OpenStream,
     spawn: impl FnOnce(String, Pump) -> std::io::Result<std::thread::JoinHandle<()>>,
 ) {
+    let writer: DaemonStream = writer.into();
     let writer_ctl = match writer.try_clone() {
         Ok(w) => w,
         Err(e) => {
@@ -378,7 +388,7 @@ fn serve_with<R: Read>(
 
 /// Closes `out` with `why`, briefly giving an active reader a chance to drain `pump_target`'s
 /// current write before shutting down `writer_ctl` to break a stalled-socket deadlock.
-fn close_out(out: &Mutex<Out>, writer_ctl: &UnixStream, why: StreamClose) {
+fn close_out(out: &Mutex<Out>, writer_ctl: &DaemonStream, why: StreamClose) {
     let deadline = Instant::now() + Duration::from_millis(50);
     loop {
         if let Some(mut o) = out.try_lock() {
@@ -460,6 +470,8 @@ fn dial_loopback(port: u16, at: Loopback) -> Result<TcpStream, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::net::UnixStream;
+
     use super::*;
     use thurm_proto::PrincipalKind;
 
@@ -834,5 +846,71 @@ mod tests {
             let _ = target.join();
             assert_eq!(s.open.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn same_principal_for_wireguard_requires_matching_non_empty_pubkey() {
+        fn wg(node: Option<&str>) -> Principal {
+            Principal {
+                kind: thurm_proto::PrincipalKind::WireGuard,
+                display: "peer".into(),
+                node: node.map(str::to_owned),
+                via: Some("wireguard".into()),
+                ..Default::default()
+            }
+        }
+        assert!(same_principal(&wg(Some("PubKeyA=")), &wg(Some("PubKeyA="))));
+        assert!(!same_principal(&wg(Some("PubKeyA=")), &wg(Some("PubKeyB="))));
+        assert!(!same_principal(&wg(None), &wg(None)));
+        assert!(!same_principal(&wg(Some("")), &wg(Some(""))));
+        assert!(!same_principal(&wg(Some("PubKeyA=")), &peer(501)));
+    }
+
+    #[test]
+    fn same_principal_for_iroh_requires_matching_non_empty_endpoint_id() {
+        fn iroh(node: Option<&str>) -> Principal {
+            Principal {
+                kind: thurm_proto::PrincipalKind::Iroh,
+                display: "iphone".into(),
+                node: node.map(str::to_owned),
+                via: Some("iroh".into()),
+                ..Default::default()
+            }
+        }
+        fn wg(node: Option<&str>) -> Principal {
+            Principal {
+                kind: thurm_proto::PrincipalKind::WireGuard,
+                display: "wg".into(),
+                node: node.map(str::to_owned),
+                via: Some("wireguard".into()),
+                ..Default::default()
+            }
+        }
+        let id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let id_b = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        assert!(same_principal(&iroh(Some(id_a)), &iroh(Some(id_a))));
+        assert!(!same_principal(&iroh(Some(id_a)), &iroh(Some(id_b))));
+        assert!(!same_principal(&iroh(None), &iroh(None)));
+        assert!(!same_principal(&iroh(Some("")), &iroh(Some(""))));
+        assert!(!same_principal(&iroh(Some(id_a)), &iroh(None)));
+        assert!(!same_principal(&iroh(Some(id_a)), &iroh(Some(""))));
+        // Same node string on a different transport must never match.
+        assert!(!same_principal(&iroh(Some(id_a)), &wg(Some(id_a))));
+        assert!(!same_principal(&iroh(Some(id_a)), &peer(501)));
+
+        // Stream ticket reserve/claim enforces PrincipalKind::Iroh identity boundaries.
+        let s = Streams::with_ttl(Duration::from_secs(60));
+        let (t_ok, _) = s.reserve(Kind::Tcp { port: 1 }, 1, iroh(Some(id_a))).unwrap();
+        let (r, _open) = s.claim(&t_ok, &iroh(Some(id_a))).unwrap();
+        assert_eq!(r.kind, Kind::Tcp { port: 1 });
+
+        let (t_mismatch, _) = s.reserve(Kind::Tcp { port: 1 }, 1, iroh(Some(id_a))).unwrap();
+        assert!(s.claim(&t_mismatch, &iroh(Some(id_b))).is_err());
+        // Failed claim consumes the ticket.
+        assert!(s.claim(&t_mismatch, &iroh(Some(id_a))).is_err());
+
+        let (t_none, _) = s.reserve(Kind::Tcp { port: 1 }, 1, iroh(None)).unwrap();
+        assert!(s.claim(&t_none, &iroh(None)).is_err());
     }
 }

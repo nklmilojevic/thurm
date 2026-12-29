@@ -630,4 +630,42 @@ final class RemoteLayoutSyncTests: XCTestCase {
         XCTAssertEqual(live.content.floating.map(\.pane), [remotePane(81)])
         XCTAssertTrue(controllers.contains { $0.content.paneIds == [remotePane(82)] })
     }
+
+    func testRemoteLayoutSyncSkipsDirectHosts() {
+        Core.shared.setDirectHost(remoteHost, isDirect: true)
+        defer { Core.shared.setDirectHost(remoteHost, isDirect: false) }
+
+        registerPane(90, host: remoteHost)
+        let directWS = Workspace(id: 1, name: remoteHost, host: remoteHost)
+        manager.workspaces = [directWS]
+        let live = manager.makeController(
+            root: .leaf(remotePane(90)),
+            focused: remotePane(90),
+            zoomed: nil,
+            title: nil,
+            frame: nil
+        )
+        live.workspaceID = directWS.id
+
+        var savedHosts: [HostId] = []
+        manager.onRemoteLayoutSaveForTesting = { host, _, _ in
+            savedHosts.append(host)
+        }
+
+        let incoming = Layout(
+            windows: [WindowLayout(frame: nil, tabs: [leafTab(90)], selectedTab: 0, fullscreen: false, workspace: 5)],
+            workspaces: [WorkspaceLayout(id: 5, name: "renamed-remotely", lastActive: 100, tabs: [], selectedTab: 0)],
+            quick: nil
+        )
+        manager.reconcileRemoteLayout(incoming, revision: 1, host: remoteHost)
+        XCTAssertNil(manager.remoteLayoutStates[remoteHost], "direct hosts must not initialize remoteLayoutStates")
+        XCTAssertEqual(directWS.name, remoteHost, "reconcileRemoteLayout must skip direct hosts")
+
+        manager.remoteLayoutStates[remoteHost] = RemoteLayoutSyncState(synced: true, revision: 1)
+        manager.saveRemoteLayoutsNow(force: true)
+        manager.saveRemoteLayout(for: remoteHost, force: true)
+        manager.handleExternalRemoteLayoutChanged(host: remoteHost)
+        manager.syncExternalRemoteLayout(host: remoteHost)
+        XCTAssertTrue(savedHosts.isEmpty, "direct hosts must never push SetLayout")
+    }
 }

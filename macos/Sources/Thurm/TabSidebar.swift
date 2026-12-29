@@ -30,6 +30,10 @@ struct SidebarTab {
     var hidden: HiddenTab?
     /// Something is going on in it (see `TabSidebarViewController.isActive`).
     var active = false
+    /// Tab is muted (notifications/sound/badge suppressed).
+    var muted = false
+    /// Tab is marked unread.
+    var unread = false
     /// The agent pane the row stands for, in the activity list; nil for a tab's row.
     var pane: PaneKey?
     /// The underlying `TabItem` when live or cached in a background workspace (keeps row identity
@@ -50,7 +54,7 @@ extension SidebarTab: Equatable {
             && a.branch == b.branch && a.added == b.added && a.removed == b.removed && a.status == b.status
             && a.shortcut == b.shortcut && a.trailingDetail == b.trailingDetail && a.selected == b.selected
             && a.icon == b.icon && a.behind == b.behind && a.progress == b.progress && a.hidden == b.hidden
-            && a.active == b.active && a.pane == b.pane
+            && a.active == b.active && a.muted == b.muted && a.unread == b.unread && a.pane == b.pane
     }
 }
 
@@ -132,9 +136,22 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     private var reloadHeld = false
     /// Counts full `reload()` passes (excluding `holdReloads`/unloaded early returns) for tests.
     private(set) var reloadCount = 0
+    /// Test seam overriding `outline.clickedRow` when AppKit context-click hit testing is not
+    /// running in headless unit tests.
+    var clickedRowOverrideForTesting: Int?
+    /// Test seam intercepting pasteboard writes from sidebar "Copy Session Link".
+    var sessionLinkPasteboardWriterForTesting: ((String) -> Bool)?
     /// The rows as last shown: agents retitle their panes several times a second, which
     /// mostly changes nothing the sidebar shows.
-    private var shown: (names: [[String]], tabs: [[SidebarTab]], theme: Theme, compact: Bool)?
+    private var shown: (
+        names: [[String]],
+        tabs: [[SidebarTab]],
+        theme: Theme,
+        themeIcons: Bool,
+        displayP3: Bool,
+        compact: Bool,
+        displayPrefs: DisplayAccessibilityPreferences
+    )?
 
     let outline = SidebarOutlineView()
     let dropLine: NSView = {
@@ -283,6 +300,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        usage.dismissCard()
         syncAgeTimer()
     }
 
@@ -321,6 +339,9 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     }
 
     func syncAgeTimer() {
+        let hidden = !isViewLoaded || observedWindowIsClosing || view.window?.isVisible != true
+            || view.isHiddenOrHasHiddenAncestor || (parent as? TabSplitViewController)?.sidebarCollapsed == true
+        if hidden { usage.dismissCard() }
         let shouldRun = TabSidebarModel.shouldRunAgeTimer(
             viewLoaded: isViewLoaded,
             windowClosing: observedWindowIsClosing,
@@ -606,6 +627,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         paneIds: [PaneKey],
         shortcut: Int?,
         selected: Bool,
+        muted: Bool = false,
+        unread: Bool = false,
         handoffID: String?,
         hidden: HiddenTab? = nil,
         info panes: [PaneKey: PaneInfo],
@@ -625,6 +648,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
                              icon: PaneIcon(info),
                              behind: behind,
                              hidden: hidden,
+                             muted: muted,
+                             unread: unread,
                              tab: tabItem)
         tab.progress = progress(focused: focused, panes: paneIds, info: panes)
         tab.active = isActive(paneIds, info: panes, progress: tab.progress)
@@ -648,6 +673,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
                    paneIds: t.content.paneIds,
                    shortcut: shortcut,
                    selected: selected,
+                   muted: t.muted,
+                   unread: t.unread,
                    handoffID: t.handoffID,
                    info: panes,
                    config: config)
@@ -672,6 +699,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
                           paneIds: t.panes,
                           shortcut: nil,
                           selected: false,
+                          muted: cachedTab?.muted ?? (t.muted == true),
+                          unread: cachedTab?.unread ?? (t.unread == true),
                           handoffID: t.handoff,
                           hidden: HiddenTab(workspace: ws.id, index: index),
                           info: panes,
@@ -913,12 +942,18 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
              $0.state ?? "", $0.newWorkspace?.host ?? "", $0.headless ? "-" : ""]
         }
         let tabs = leaves.map(\.tabs)
-        let theme = SessionManager.shared.config.theme
+        let theme = config.theme
+        let themeIcons = config.themeIcons
+        let displayP3 = config.displayP3
         let compact = config.sidebarCompact
+        let displayPrefs = DisplayAccessibilityPreferences.current
         let plan = TabSidebarModel.reloadPlan(
             previousNames: shown?.names,
             newNames: names,
-            sameTheme: shown?.theme == theme,
+            sameTheme: shown?.theme == theme
+                && shown?.themeIcons == themeIcons
+                && shown?.displayP3 == displayP3
+                && shown?.displayPrefs == displayPrefs,
             sameCompact: shown?.compact == compact,
             previousIDs: shown?.tabs.map(Self.identities),
             newIDs: tabs.map(Self.identities),
@@ -935,7 +970,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
             // reconfigure those rows. reloadData would rebuild every row view, and a working
             // agent retitles its tab several times a second.
             if plan == .inPlaceUpdate {
-                shown = (names, tabs, theme, compact)
+                shown = (names, tabs, theme, themeIcons, displayP3, compact, displayPrefs)
                 for (g, new) in zip(groups.flatMap(\.flattened).filter { $0.host == nil }, tabs) {
                     g.tabs = new
                     for (box, tab) in zip(g.boxes, new) where box.tab != tab {
@@ -957,7 +992,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
             }
         case .fullReload:
             let savedScroll = scrollOffset
-            shown = (names, tabs, theme, compact)
+            shown = (names, tabs, theme, themeIcons, displayP3, compact, displayPrefs)
             for g in leaves { g.boxes = g.tabs.map { TabBox($0, group: g) } }
             groups = order
             // Every workspace listed: each under its name, also when the others have no tabs to
@@ -1083,7 +1118,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         if !matchedAny && config.sidebarActiveOnly && TerminalView.shownProgress(panes[key]) != nil {
             return false
         }
-        shown = (s.names, updatedTabs, s.theme, s.compact)
+        shown = (s.names, updatedTabs, s.theme, s.themeIcons, s.displayP3, s.compact, s.displayPrefs)
         return true
     }
 

@@ -23,10 +23,14 @@ struct Proc {
 /// The agent's group: that of the agent on its controlling terminal, else this process' own.
 /// Whether it is in the foreground doesn't matter: a backgrounded agent's shell is, and is
 /// farther up.
-pub fn agent_pgrp(agent_kind: &str) -> u32 {
+pub fn agent_pgrp(agent_kind: &str, daemon_pid: Option<u32>) -> u32 {
     let own = unsafe { libc::getpgrp() } as u32;
     let def = agent_def(agent_kind);
-    pick(&ancestry(std::process::id(), agent_kind, def.as_ref()), own)
+    let hook = std::process::id();
+    let chain = ancestry(hook, daemon_pid, |pid| {
+        proc_info(pid, (pid != hook).then_some((agent_kind, def.as_ref())))
+    });
+    pick(&chain, own)
 }
 
 fn agent_def(kind: &str) -> Option<AgentDef> {
@@ -39,12 +43,16 @@ fn agent_def(kind: &str) -> Option<AgentDef> {
     defs.into_iter().find(|d| d.kind == kind)
 }
 
-fn ancestry(mut pid: u32, agent_kind: &str, def: Option<&AgentDef>) -> Vec<Proc> {
-    let self_pid = pid;
+/// A foreground daemon can itself be inside another terminal. Its parent
+/// and any agents above it belong to that outer session.
+fn ancestry(
+    mut pid: u32,
+    daemon_pid: Option<u32>,
+    mut lookup: impl FnMut(u32) -> Option<Proc>,
+) -> Vec<Proc> {
     let mut out = Vec::new();
-    while pid > 1 && out.len() < 64 {
-        let check_agent = pid != self_pid;
-        let Some(p) = proc_info(pid, check_agent.then_some((agent_kind, def))) else {
+    while pid > 1 && Some(pid) != daemon_pid && out.len() < 64 {
+        let Some(p) = lookup(pid) else {
             break;
         };
         out.push(p);
@@ -362,6 +370,24 @@ mod tests {
             agent: true,
             ..p(pgid, tdev, tpgid, false)
         }
+    }
+
+    #[test]
+    fn hook_pgrp_stops_at_its_own_daemon_inside_an_outer_terminal() {
+        let chain = [
+            p(10, Some(PANE_TTY), Some(10), false),
+            agent(10, Some(PANE_TTY), Some(10)),
+            // PID 4 is the daemon itself, in the outer terminal.
+            p(30, Some(200), Some(30), false),
+            agent(30, Some(200), Some(30)),
+        ];
+        let lookup = |pid: u32| {
+            let mut info = *chain.get((pid - 2) as usize)?;
+            info.ppid = pid + 1;
+            Some(info)
+        };
+        assert_eq!(pick(&ancestry(2, Some(4), lookup), 10), 10);
+        assert_eq!(pick(&ancestry(2, None, lookup), 10), 30);
     }
 
     #[test]

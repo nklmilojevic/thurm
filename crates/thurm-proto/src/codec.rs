@@ -1206,4 +1206,207 @@ mod tests {
             other => panic!("unexpected envelope: {other:?}"),
         }
     }
+
+    #[test]
+    fn todo_capability_and_roundtrip() {
+        assert_eq!(CAP_TODO, "todo");
+        assert!(CAPABILITIES.contains(&CAP_TODO));
+
+        let list = TodoList {
+            list: TodoListKey::Named("sprint".into()),
+            groups: vec![
+                TodoGroup {
+                    title: "Ship".into(),
+                    progress: Some(0.5),
+                    items: vec![
+                        TodoItem {
+                            id: 1,
+                            text: "Build daemon".into(),
+                            status: TodoStatus::Done,
+                        },
+                        TodoItem {
+                            id: 2,
+                            text: "Build UI".into(),
+                            status: TodoStatus::Active,
+                        },
+                    ],
+                },
+                TodoGroup {
+                    title: "Auto".into(),
+                    progress: None,
+                    items: vec![TodoItem {
+                        id: 3,
+                        text: "Default auto progress group".into(),
+                        status: TodoStatus::Pending,
+                    }],
+                },
+            ],
+            next_id: 4,
+            rev: 4,
+            updated_at_ms: 1_700_000_000_000,
+        };
+
+        // Postcard roundtrip of TodoSummary with both None and Some active_text.
+        for summary in [
+            list.summary(),
+            TodoSummary {
+                done: 1,
+                active: 0,
+                total: 1,
+                progress: 1.0,
+                active_text: None,
+            },
+        ] {
+            let bin = postcard::to_stdvec(&summary).unwrap();
+            let got: TodoSummary = postcard::from_bytes(&bin).unwrap();
+            assert_eq!(got, summary);
+        }
+
+        for req in [
+            Request::TodoListAll,
+            Request::TodoGet {
+                list: TodoListKey::Pane(9),
+            },
+            Request::TodoSet {
+                list: list.list.clone(),
+                groups: list.groups.clone(),
+                next_id: Some(3),
+            },
+            Request::TodoMutate {
+                list: TodoListKey::Pane(9),
+                op: TodoOp::ToggleItem { id: 2 },
+            },
+            Request::TodoMutate {
+                list: TodoListKey::Pane(9),
+                op: TodoOp::Next,
+            },
+            Request::TodoClear {
+                list: TodoListKey::Pane(9),
+            },
+            Request::Ui(UiCommand::TodoInspector {
+                pane: Some(9),
+                list: Some(TodoListKey::Named("sprint".into())),
+                open: Some(true),
+            }),
+        ] {
+            let bin = postcard::to_stdvec(&req).unwrap();
+            let _: Request = postcard::from_bytes(&bin).unwrap();
+            let json = serde_json::to_string(&req).unwrap();
+            let _: Request = serde_json::from_str(&json).unwrap();
+        }
+
+        for resp in [
+            Response::TodoList(Some(list.clone())),
+            Response::TodoLists(vec![list.clone()]),
+            Response::TodoMutated {
+                list: list.clone(),
+                added_id: Some(3),
+            },
+        ] {
+            let msg = ServerMessage::Response {
+                id: 1,
+                result: Ok(resp),
+            };
+            let frame = encode(&msg).unwrap();
+            let _: ServerMessage = decode(payload(&frame)).unwrap();
+        }
+
+        let ev = Event::TodoChanged {
+            list: list.list.clone(),
+            state: Some(list.clone()),
+        };
+        let frame = encode(&ServerMessage::Event(ev.clone())).unwrap();
+        match decode::<ServerMessage>(payload(&frame)).unwrap() {
+            ServerMessage::Event(Event::TodoChanged { list: k, state }) => {
+                assert_eq!(k, list.list);
+                assert_eq!(state, Some(list));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_media_v2_codec_roundtrips() {
+        for req in [
+            Request::SubscribeAgentV2 {
+                pane: 3,
+                limit: Some(80),
+            },
+            Request::AgentStreamPageV2 {
+                pane: 3,
+                before_seq: Some(15),
+                limit: Some(40),
+            },
+            Request::ReadAgentMedia {
+                pane: 3,
+                id: "b".repeat(64),
+                offset: 0,
+                max_bytes: AGENT_MEDIA_CHUNK_DEFAULT,
+            },
+        ] {
+            let env = Envelope { id: 9, request: req };
+            let frame = encode(&env).unwrap();
+            let back: Envelope = read_message(&mut frame.as_slice()).unwrap().unwrap();
+            assert_eq!(back.id, 9);
+            assert_eq!(to_json(&back.request), to_json(&env.request));
+        }
+
+        let item = AgentItemV2 {
+            seq: 2,
+            timestamp_ms: Some(1_700_000_000_000),
+            kind: AgentItemKind::Assistant {
+                text: "See ![plot](plot.png)".into(),
+            },
+            attachments: vec![AgentMediaRef::Path {
+                id: "c".repeat(64),
+                path: "/repo/plot.png".into(),
+                cwd: Some("/repo".into()),
+                mime: Some("image/png".into()),
+                alt: Some("plot".into()),
+            }],
+        };
+        let snap = AgentStreamV2Snapshot {
+            pane: 3,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            items: vec![item.clone()],
+            has_more: true,
+            total_items: 12,
+        };
+        let chunk = AgentMediaChunk {
+            mime: "image/png".into(),
+            data: [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a].repeat(128),
+            total_bytes: 1024,
+            eof: true,
+        };
+        let delta = AgentStreamV2Delta {
+            pane: 3,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            reset: false,
+            items: vec![item],
+            has_more: false,
+            total_items: 13,
+        };
+
+        for msg in [
+            ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::AgentStreamV2(snap.clone())),
+            },
+            ServerMessage::Response {
+                id: 2,
+                result: Ok(Response::AgentMediaChunk(chunk.clone())),
+            },
+            ServerMessage::Event(Event::AgentStreamV2(delta.clone())),
+        ] {
+            for mode in [DeflateMode::Off, DeflateMode::V1, DeflateMode::V2] {
+                let frame = encode_frame_mode(&msg, mode).unwrap();
+                let back = decode_message(payload(&frame)).unwrap();
+                assert_eq!(to_json(&back), to_json(&msg));
+            }
+        }
+    }
 }

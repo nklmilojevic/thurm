@@ -58,6 +58,9 @@ pub struct Target {
     /// `CAP_DEFLATE`/`CAP_DEFLATE_V2`; `None`/`Some(false)` keeps SSH transport uncompressed).
     #[serde(default)]
     pub ssh_compression: Option<bool>,
+    /// Optional WireGuard tunnel config (`conf` or structured fields) for dialing over `thurm-wg`.
+    #[serde(default)]
+    pub wireguard: Option<thurm_remote::wireguard::WireGuardSpec>,
 }
 
 /// The device's public key in `authorized_keys` form, for pairing.
@@ -221,14 +224,25 @@ fn client_config(ssh_compression: bool) -> client::Config {
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum rounds for `keyboard-interactive` authentication.
 const MAX_KBI_ROUNDS: usize = 8;
+/// Maximum SSH agent identities attempted per connection.
+#[cfg(all(unix, not(target_os = "ios")))]
+const MAX_AGENT_IDENTITIES: usize = 32;
+/// Timeout for connecting to and listing identities from a local SSH agent Unix socket.
+#[cfg(all(unix, not(target_os = "ios")))]
+const AGENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout while waiting for an interactive Tailscale SSH check-URL browser approval.
 const CHECK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Thread-safe, non-blocking cancellation signal for SSH connection and authentication.
 #[derive(Default)]
-pub struct CancelToken {
+struct CancelState {
     cancelled: AtomicBool,
     notify: tokio::sync::Notify,
+}
+
+/// Thread-safe, non-blocking cancellation signal for SSH connection and authentication.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    inner: Arc<CancelState>,
 }
 
 impl CancelToken {
@@ -237,17 +251,17 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.inner.cancelled.load(Ordering::SeqCst)
     }
 
     pub async fn cancelled(&self) {
         loop {
-            let notified = self.notify.notified();
+            let notified = self.inner.notify.notified();
             if self.is_cancelled() {
                 return;
             }
@@ -426,6 +440,7 @@ pub struct DirectAuth {
     pub private_key: Option<Arc<PrivateKey>>,
     pub private_key_pem: Option<SecretBytes>,
     pub key_passphrase: Option<SecretString>,
+    pub agent_socket: Option<std::path::PathBuf>,
 }
 
 impl From<AuthOptions> for DirectAuth {
@@ -457,8 +472,37 @@ impl std::fmt::Debug for DirectAuth {
                 "key_passphrase",
                 &self.key_passphrase.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("agent_socket", &self.agent_socket)
             .finish()
     }
+}
+
+/// Host key summary returned by [`Session::probe_host_key`] during KEX without userauth.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostKeyProbe {
+    pub algorithm: String,
+    pub fingerprint: String,
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+enum AgentOutcome {
+    Authenticated,
+    NotAccepted,
+    Unavailable(String),
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+fn verify_local_agent_socket(path: &std::path::Path) -> Result<std::path::PathBuf, SessionError> {
+    use thurm_config::{SshAgentError, verify_ssh_agent_socket};
+
+    verify_ssh_agent_socket(path).map_err(|e| match e {
+        SshAgentError::Unsafe { .. } | SshAgentError::InvalidPath(_) => {
+            SessionError::UnsafeAgentSocket(e.to_string())
+        }
+        SshAgentError::NotFound { message, .. } | SshAgentError::NotConfigured(message) => {
+            SessionError::AgentUnavailable(message)
+        }
+    })
 }
 
 /// Public metadata extracted from a validated Ed25519 or ECDSA private key.
@@ -842,12 +886,32 @@ async fn await_cancellable<T>(
 enum ConnectTransport {
     Tcp((String, u16)),
     Fd(OwnedFd),
+    Stream(thurm_remote::wireguard::BoxedAsyncStream),
+    Wg {
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        host: String,
+        port: u16,
+    },
+    WgSpec {
+        spec: thurm_remote::wireguard::WireGuardSpec,
+        host: String,
+        port: u16,
+    },
+}
+
+struct HandshakeContext<'a> {
+    timeout: Duration,
+    cancel: Option<&'a CancelToken>,
+    rejection: &'a std::sync::Mutex<Option<HostKeyRejection>>,
+    pinned_any: bool,
+    evict_wg_pool_on_handshake_failure: bool,
 }
 
 /// A connected, authenticated ssh session. Blocking API; the session runs on its own runtime.
 pub struct Session {
     rt: Option<tokio::runtime::Runtime>,
     handle: Handle<Handler>,
+    _wg_tunnel: Option<Arc<thurm_wg::WgTunnel>>,
 }
 
 impl Drop for Session {
@@ -863,6 +927,11 @@ impl Drop for Session {
 impl Session {
     fn runtime(&self) -> &tokio::runtime::Runtime {
         self.rt.as_ref().expect("session runtime active until drop")
+    }
+
+    /// The underlying userspace WireGuard tunnel backing this session, if connected over WireGuard.
+    pub fn wg_tunnel(&self) -> Option<&Arc<thurm_wg::WgTunnel>> {
+        self._wg_tunnel.as_ref()
     }
     /// Connecting and authenticating (a Face ID prompt included) each get `timeout`.
     pub fn connect(
@@ -899,6 +968,17 @@ impl Session {
         Self::connect_checked_with_auth(target, auth, timeout, ssh_compression)
     }
 
+    fn transport_for(target: &Target) -> ConnectTransport {
+        match &target.wireguard {
+            Some(spec) => ConnectTransport::WgSpec {
+                spec: spec.clone(),
+                host: target.host.clone(),
+                port: target.port,
+            },
+            None => ConnectTransport::Tcp((target.host.clone(), target.port)),
+        }
+    }
+
     /// Like [`Session::connect_checked_with`], with explicit authentication options (Tailscale SSH
     /// `none`/check-URL approval and cancellation).
     pub fn connect_checked_with_auth(
@@ -908,7 +988,7 @@ impl Session {
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
         Self::connect_transport(
-            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            Self::transport_for(target),
             target,
             DirectAuth {
                 base: auth,
@@ -928,7 +1008,144 @@ impl Session {
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
         Self::connect_transport(
-            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            Self::transport_for(target),
+            target,
+            auth,
+            true,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Probes the server's SSH host key during KEX without running user authentication.
+    pub fn probe_host_key(
+        target: &Target,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<HostKeyProbe, SessionError> {
+        Self::probe_transport(Self::transport_for(target), target, timeout, cancel)
+    }
+
+    /// Probes the server's SSH host key at an already-resolved socket address without running user
+    /// authentication.
+    pub fn probe_host_key_addr(
+        addr: std::net::SocketAddr,
+        target: &Target,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<HostKeyProbe, SessionError> {
+        Self::probe_transport(
+            ConnectTransport::Tcp((addr.ip().to_string(), addr.port())),
+            target,
+            timeout,
+            cancel,
+        )
+    }
+
+    /// Probes the server's SSH host key over an already-connected async stream without running
+    /// user authentication.
+    pub fn probe_host_key_stream<S>(
+        stream: S,
+        target: &Target,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<HostKeyProbe, SessionError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::probe_transport(
+            ConnectTransport::Stream(Box::new(stream)),
+            target,
+            timeout,
+            cancel,
+        )
+    }
+
+    /// Like [`Session::connect_checked_with_auth`], over an already-connected async stream.
+    pub fn connect_stream_checked_with_auth<S>(
+        stream: S,
+        target: &Target,
+        auth: AuthOptions,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_transport(
+            ConnectTransport::Stream(Box::new(stream)),
+            target,
+            DirectAuth {
+                base: auth,
+                ..Default::default()
+            },
+            false,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Direct-host connect over an already-connected async stream.
+    pub fn connect_direct_stream_with<S>(
+        stream: S,
+        target: &Target,
+        auth: DirectAuth,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_transport(
+            ConnectTransport::Stream(Box::new(stream)),
+            target,
+            auth,
+            true,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Like [`Session::connect_checked_with_auth`], dialing `target.host:target.port` through an
+    /// active [`thurm_wg::WgTunnel`].
+    pub fn connect_wg_checked_with_auth(
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        target: &Target,
+        auth: AuthOptions,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Wg {
+                tunnel,
+                host: target.host.clone(),
+                port: target.port,
+            },
+            target,
+            DirectAuth {
+                base: auth,
+                ..Default::default()
+            },
+            false,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Direct-host connect dialing `target.host:target.port` through an active [`thurm_wg::WgTunnel`].
+    pub fn connect_direct_wg_with(
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        target: &Target,
+        auth: DirectAuth,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Wg {
+                tunnel,
+                host: target.host.clone(),
+                port: target.port,
+            },
             target,
             auth,
             true,
@@ -971,6 +1188,12 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        if target.wireguard.is_some() {
+            return Err(SshError::Attention(
+                "wireguard cannot be combined with an fd connection".into(),
+            )
+            .into());
+        }
         Self::connect_transport(
             ConnectTransport::Fd(fd),
             target,
@@ -992,6 +1215,12 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        if target.wireguard.is_some() {
+            return Err(SshError::Attention(
+                "wireguard cannot be combined with an fd connection".into(),
+            )
+            .into());
+        }
         Self::connect_transport(
             ConnectTransport::Fd(fd),
             target,
@@ -1002,13 +1231,13 @@ impl Session {
         )
     }
 
-    async fn await_handshake(
-        fut: impl Future<Output = Result<Handle<Handler>, russh::Error>>,
+    async fn await_handshake<H: client::Handler<Error = russh::Error>>(
+        fut: impl Future<Output = Result<Handle<H>, russh::Error>>,
         timeout: Duration,
         cancel: Option<&CancelToken>,
         rejection: &std::sync::Mutex<Option<HostKeyRejection>>,
         pinned_any: bool,
-    ) -> Result<Handle<Handler>, SessionError> {
+    ) -> Result<Handle<H>, SessionError> {
         match await_cancellable(tokio::time::timeout(timeout, fut), cancel).await? {
             Err(_) => Err(SshError::Transient("ssh: connection timed out".into()).into()),
             Ok(Err(e)) => {
@@ -1023,10 +1252,282 @@ impl Session {
                         HostKeyRejection::Mismatch(seen) => SessionError::UnknownHostKey(seen),
                     });
                 }
+                if let russh::Error::NoCommonAlgo {
+                    kind: russh::AlgorithmKind::Key,
+                    theirs,
+                    ..
+                } = &e
+                {
+                    return Err(SessionError::UnsupportedHostKey(format!(
+                        "host offered unsupported key algorithms ({}); Ed25519 or ECDSA is required",
+                        theirs.join(", ")
+                    )));
+                }
                 Err(SshError::Transient(format!("ssh: {e}")).into())
             }
             Ok(Ok(h)) => Ok(h),
         }
+    }
+
+    async fn connect_transport_handle<H: client::Handler<Error = russh::Error> + Send + 'static>(
+        transport: ConnectTransport,
+        config: Arc<client::Config>,
+        handler: H,
+        ctx: HandshakeContext<'_>,
+    ) -> Result<
+        (
+            Handle<H>,
+            Option<Arc<thurm_wg::WgTunnel>>,
+            Option<String>,
+        ),
+        SessionError,
+    > {
+        let HandshakeContext {
+            timeout,
+            cancel: cancel_ref,
+            rejection,
+            pinned_any,
+            evict_wg_pool_on_handshake_failure,
+        } = ctx;
+        match transport {
+            ConnectTransport::Tcp(addr) => {
+                let h = Self::await_handshake(
+                    client::connect(config, addr, handler),
+                    timeout,
+                    cancel_ref,
+                    rejection,
+                    pinned_any,
+                )
+                .await?;
+                Ok((h, None, None))
+            }
+            ConnectTransport::Fd(fd) => {
+                let socket = UnixStream::from(fd);
+                socket
+                    .set_nonblocking(true)
+                    .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
+                let stream = tokio::net::UnixStream::from_std(socket)
+                    .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
+                let h = Self::await_handshake(
+                    client::connect_stream(config, stream, handler),
+                    timeout,
+                    cancel_ref,
+                    rejection,
+                    pinned_any,
+                )
+                .await?;
+                Ok((h, None, None))
+            }
+            ConnectTransport::Stream(stream) => {
+                let h = Self::await_handshake(
+                    client::connect_stream(config, stream, handler),
+                    timeout,
+                    cancel_ref,
+                    rejection,
+                    pinned_any,
+                )
+                .await?;
+                Ok((h, None, None))
+            }
+            ConnectTransport::Wg { tunnel, host, port } => {
+                let keepalive = Arc::clone(&tunnel);
+                let dialer = thurm_remote::wireguard::TcpDialer::WireGuard(tunnel);
+                let stream = await_cancellable(dialer.connect(&host, port, timeout), cancel_ref)
+                    .await?
+                    .map_err(|e| match e {
+                        thurm_wg::WgError::Config(_) | thurm_wg::WgError::AddressNotAllowed(_) => {
+                            SshError::Attention(e.to_string())
+                        }
+                        other => SshError::Transient(other.to_string()),
+                    })?;
+                let h = Self::await_handshake(
+                    client::connect_stream(config, stream, handler),
+                    timeout,
+                    cancel_ref,
+                    rejection,
+                    pinned_any,
+                )
+                .await?;
+                Ok((h, Some(keepalive), None))
+            }
+            ConnectTransport::WgSpec { spec, host, port } => {
+                let now = tokio::time::Instant::now();
+                let deadline = now
+                    .checked_add(timeout)
+                    .unwrap_or_else(|| now + Duration::from_secs(86_400));
+                let joined = await_cancellable(
+                    tokio::time::timeout_at(
+                        deadline,
+                        tokio::task::spawn_blocking(move || resolve_pooled_wg(&spec)),
+                    ),
+                    cancel_ref,
+                )
+                .await?;
+                let (tunnel, pool_key) = match joined {
+                    Err(_) => {
+                        return Err(SshError::Transient(
+                            "wireguard handshake timed out".into(),
+                        )
+                        .into());
+                    }
+                    Ok(Err(e)) => {
+                        return Err(SshError::Transient(format!(
+                            "wireguard worker failed: {e}"
+                        ))
+                        .into());
+                    }
+                    Ok(Ok(res)) => res?,
+                };
+                let keepalive = Arc::clone(&tunnel);
+                let dialer = thurm_remote::wireguard::TcpDialer::WireGuard(tunnel);
+                let Some(rem) = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(SshError::Transient("wireguard connect timed out".into()).into());
+                };
+                let dialed = await_cancellable(dialer.connect(&host, port, rem), cancel_ref).await;
+                let stream = match dialed {
+                    Err(e) => return Err(e),
+                    Ok(Err(e)) => {
+                        let mapped = match e {
+                            thurm_wg::WgError::Config(_)
+                            | thurm_wg::WgError::AddressNotAllowed(_) => {
+                                SshError::Attention(e.to_string())
+                            }
+                            other => {
+                                thurm_remote::wireguard::WgPool::shared()
+                                    .invalidate_if_same(&pool_key, &keepalive);
+                                SshError::Transient(other.to_string())
+                            }
+                        };
+                        return Err(mapped.into());
+                    }
+                    Ok(Ok(s)) => s,
+                };
+                let hs_rem = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .unwrap_or(Duration::from_millis(1));
+                let h = match Self::await_handshake(
+                    client::connect_stream(config, stream, handler),
+                    hs_rem,
+                    cancel_ref,
+                    rejection,
+                    pinned_any,
+                )
+                .await
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if evict_wg_pool_on_handshake_failure
+                            && matches!(e, SessionError::Ssh(SshError::Transient(_)))
+                        {
+                            thurm_remote::wireguard::WgPool::shared()
+                                .invalidate_if_same(&pool_key, &keepalive);
+                        }
+                        return Err(e);
+                    }
+                };
+                Ok((h, Some(keepalive), Some(pool_key)))
+            }
+        }
+    }
+
+    fn probe_transport(
+        transport: ConnectTransport,
+        target: &Target,
+        timeout: Duration,
+        cancel: Option<&CancelToken>,
+    ) -> Result<HostKeyProbe, SessionError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(SessionError::AuthCancelled);
+        }
+        struct ProbeHandler {
+            seen: Arc<std::sync::Mutex<Option<Result<HostKeyProbe, SessionError>>>>,
+        }
+        impl client::Handler for ProbeHandler {
+            type Error = russh::Error;
+
+            async fn check_server_key(
+                &mut self,
+                key: &PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                let outcome = match key {
+                    PublicKeyOrCertificate::Certificate(_) => {
+                        Err(SessionError::UnsupportedHostCertificate)
+                    }
+                    PublicKeyOrCertificate::PublicKey { key, .. } => {
+                        if !matches!(key.algorithm(), Algorithm::Ed25519 | Algorithm::Ecdsa { .. })
+                        {
+                            Err(SessionError::UnsupportedHostKey(format!(
+                                "unsupported SSH host key algorithm '{}'",
+                                key.algorithm()
+                            )))
+                        } else {
+                            Ok(HostKeyProbe {
+                                algorithm: key.algorithm().as_str().to_owned(),
+                                fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                            })
+                        }
+                    }
+                };
+                *self.seen.lock().unwrap() = Some(outcome);
+                Ok(false)
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("thurm-ssh-probe")
+            .enable_all()
+            .build()
+            .map_err(|e| SshError::Attention(format!("ssh runtime: {e}")))?;
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let rejection = Arc::new(std::sync::Mutex::new(None));
+        let handler = ProbeHandler { seen: seen.clone() };
+        let ssh_compression = target.ssh_compression.unwrap_or(false);
+        let config = Arc::new(client_config(ssh_compression));
+        let res = rt.block_on(async {
+            match Self::connect_transport_handle(
+                transport,
+                config,
+                handler,
+                HandshakeContext {
+                    timeout,
+                    cancel,
+                    rejection: &rejection,
+                    pinned_any: false,
+                    evict_wg_pool_on_handshake_failure: false,
+                },
+            )
+            .await
+            {
+                Ok((handle, _, _)) => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        handle.disconnect(Disconnect::ByApplication, "", "en"),
+                    )
+                    .await;
+                    if let Some(outcome) = seen.lock().unwrap().take() {
+                        outcome
+                    } else {
+                        Err(SshError::Transient(
+                            "ssh: server did not present a host key".into(),
+                        )
+                        .into())
+                    }
+                }
+                Err(e) => {
+                    if let Some(outcome) = seen.lock().unwrap().take() {
+                        outcome
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        });
+        rt.shutdown_background();
+        res
     }
 
     fn connect_transport(
@@ -1046,10 +1547,11 @@ impl Session {
             && (auth.password.is_some()
                 || auth.private_key.is_some()
                 || auth.private_key_pem.is_some()
-                || auth.key_passphrase.is_some())
+                || auth.key_passphrase.is_some()
+                || auth.agent_socket.is_some())
         {
             return Err(SessionError::AuthFailed(
-                "password and imported key authentication are only supported for direct hosts"
+                "password, agent, and imported key authentication are only supported for direct hosts"
                     .into(),
             ));
         }
@@ -1077,6 +1579,15 @@ impl Session {
         } else {
             None
         };
+        let agent_socket = if direct_enabled {
+            auth.agent_socket
+        } else {
+            None
+        };
+        #[cfg(all(unix, not(target_os = "ios")))]
+        let has_agent_socket = agent_socket.is_some();
+        #[cfg(not(all(unix, not(target_os = "ios"))))]
+        let has_agent_socket = false;
         let password = auth.password;
         let callback = base.callback;
         let can_prompt =
@@ -1085,6 +1596,7 @@ impl Session {
             && device_key.is_none()
             && imported_key.is_none()
             && private_key_pem.is_none()
+            && !has_agent_socket
             && password.is_none()
             && !can_prompt
         {
@@ -1124,40 +1636,26 @@ impl Session {
                     .await?,
                 );
             }
-            let mut handle = match transport {
-                ConnectTransport::Tcp(addr) => {
-                    Self::await_handshake(
-                        client::connect(config, addr, handler),
-                        timeout,
-                        cancel_ref,
-                        &rejection,
-                        pinned_any,
-                    )
-                    .await?
-                }
-                ConnectTransport::Fd(fd) => {
-                    let socket = UnixStream::from(fd);
-                    socket
-                        .set_nonblocking(true)
-                        .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
-                    let stream = tokio::net::UnixStream::from_std(socket)
-                        .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
-                    Self::await_handshake(
-                        client::connect_stream(config, stream, handler),
-                        timeout,
-                        cancel_ref,
-                        &rejection,
-                        pinned_any,
-                    )
-                    .await?
-                }
-            };
-            Self::authenticate_session(
+            let (mut handle, wg_tunnel, pooled_wg_key) = Self::connect_transport_handle(
+                transport,
+                config,
+                handler,
+                HandshakeContext {
+                    timeout,
+                    cancel: cancel_ref,
+                    rejection: &rejection,
+                    pinned_any,
+                    evict_wg_pool_on_handshake_failure: true,
+                },
+            )
+            .await?;
+            if let Err(e) = Self::authenticate_session(
                 &mut handle,
                 &user,
                 device_key,
                 public,
                 imported_key,
+                agent_socket,
                 password,
                 direct_enabled,
                 allow_tailscale_ssh,
@@ -1167,13 +1665,22 @@ impl Session {
                 timeout,
                 check_timeout,
             )
-            .await?;
-            Ok(handle)
+            .await
+            {
+                if matches!(e, SessionError::Ssh(SshError::Transient(_)))
+                    && let (Some(key), Some(tunnel)) = (pooled_wg_key.as_deref(), wg_tunnel.as_ref())
+                {
+                    thurm_remote::wireguard::WgPool::shared().invalidate_if_same(key, tunnel);
+                }
+                return Err(e);
+            }
+            Ok((handle, wg_tunnel))
         });
         match result {
-            Ok(handle) => Ok(Session {
+            Ok((handle, wg_tunnel)) => Ok(Session {
                 rt: Some(rt),
                 handle,
+                _wg_tunnel: wg_tunnel,
             }),
             Err(e) => {
                 // Dropping the runtime would wait for a signing call that never returns.
@@ -1190,6 +1697,7 @@ impl Session {
         device_key: Option<Arc<dyn DeviceKey>>,
         public: Option<PublicKey>,
         imported_key: Option<Arc<PrivateKey>>,
+        agent_socket: Option<std::path::PathBuf>,
         password: Option<SecretString>,
         direct_enabled: bool,
         allow_tailscale_ssh: bool,
@@ -1199,6 +1707,8 @@ impl Session {
         timeout: Duration,
         check_timeout: Duration,
     ) -> Result<(), SessionError> {
+        #[cfg(not(all(unix, not(target_os = "ios"))))]
+        let _ = agent_socket;
         let handles_check_url = callback.as_ref().is_some_and(|cb| cb.supports_check_url());
         let mut seen_check_url: Option<String> = None;
         let scan_banners = |seen: &mut Option<String>| -> Result<(), SessionError> {
@@ -1223,6 +1733,11 @@ impl Session {
 
         let mut remaining_methods: Option<MethodSet> = None;
         let mut imported_key_rejected = false;
+        #[cfg(all(unix, not(target_os = "ios")))]
+        let (mut agent_key_rejected, mut agent_unavailable): (bool, Option<String>) =
+            (false, None);
+        #[cfg(not(all(unix, not(target_os = "ios"))))]
+        let (agent_key_rejected, agent_unavailable): (bool, Option<String>) = (false, None);
         let mut device_key_rejected = false;
         let mut password_rejected = false;
 
@@ -1313,6 +1828,35 @@ impl Session {
                         remaining_methods = Some(rem);
                     }
                 }
+            }
+        }
+
+        // Try local SSH agent (Direct hosts on desktop Unix) after imported_key and before DeviceKey.
+        #[cfg(all(unix, not(target_os = "ios")))]
+        if direct_enabled
+            && seen_check_url.is_none()
+            && !handle.is_closed()
+            && remaining_methods
+                .as_ref()
+                .is_none_or(|rem| rem.contains(&MethodKind::PublicKey))
+            && let Some(ref sock_path) = agent_socket
+        {
+            match Self::authenticate_with_agent(
+                handle,
+                user,
+                sock_path,
+                &mut remaining_methods,
+                &mut agent_key_rejected,
+                &mut seen_check_url,
+                &scan_banners,
+                cancel,
+                timeout,
+            )
+            .await?
+            {
+                AgentOutcome::Authenticated => return Ok(()),
+                AgentOutcome::Unavailable(msg) => agent_unavailable = Some(msg),
+                AgentOutcome::NotAccepted => {}
             }
         }
 
@@ -1429,7 +1973,9 @@ impl Session {
                     return Err(final_auth_error(
                         password_rejected,
                         imported_key_rejected,
+                        agent_key_rejected,
                         device_key_rejected,
+                        agent_unavailable.as_deref(),
                     ));
                 }
                 Ok(Err(e)) => {
@@ -1495,7 +2041,9 @@ impl Session {
                                 final_auth_error(
                                     password_rejected,
                                     imported_key_rejected,
+                                    agent_key_rejected,
                                     device_key_rejected,
+                                    agent_unavailable.as_deref(),
                                 )
                             });
                         } else if let Some(cb) =
@@ -1542,7 +2090,9 @@ impl Session {
                                         return Err(final_auth_error(
                                             password_rejected,
                                             imported_key_rejected,
+                                            agent_key_rejected,
                                             device_key_rejected,
+                                            agent_unavailable.as_deref(),
                                         ));
                                     }
                                 }
@@ -1558,7 +2108,9 @@ impl Session {
                             return Err(final_auth_error(
                                 password_rejected,
                                 imported_key_rejected,
+                                agent_key_rejected,
                                 device_key_rejected,
+                                agent_unavailable.as_deref(),
                             ));
                         };
 
@@ -1596,7 +2148,9 @@ impl Session {
                                 return Err(final_auth_error(
                                     password_rejected,
                                     imported_key_rejected,
+                                    agent_key_rejected,
                                     device_key_rejected,
+                                    agent_unavailable.as_deref(),
                                 ));
                             }
                             Ok(Err(e)) => {
@@ -1678,8 +2232,149 @@ impl Session {
         Err(final_auth_error(
             password_rejected,
             imported_key_rejected,
+            agent_key_rejected,
             device_key_rejected,
+            agent_unavailable.as_deref(),
         ))
+    }
+
+    #[cfg(all(unix, not(target_os = "ios")))]
+    #[allow(clippy::too_many_arguments)]
+    async fn authenticate_with_agent(
+        handle: &mut Handle<Handler>,
+        user: &str,
+        sock_path: &std::path::Path,
+        remaining_methods: &mut Option<MethodSet>,
+        agent_key_rejected: &mut bool,
+        seen_check_url: &mut Option<String>,
+        scan_banners: &impl Fn(&mut Option<String>) -> Result<(), SessionError>,
+        cancel: Option<&CancelToken>,
+        timeout: Duration,
+    ) -> Result<AgentOutcome, SessionError> {
+        let verified_path = match verify_local_agent_socket(sock_path) {
+            Ok(p) => p,
+            Err(SessionError::AgentUnavailable(msg)) => return Ok(AgentOutcome::Unavailable(msg)),
+            Err(e) => return Err(e),
+        };
+        let agent_timeout = timeout.min(AGENT_IO_TIMEOUT);
+        let connected = await_cancellable(
+            tokio::time::timeout(
+                agent_timeout,
+                russh::keys::agent::client::AgentClient::connect_uds(&verified_path),
+            ),
+            cancel,
+        )
+        .await?;
+        let mut client = match connected {
+            Err(_) => {
+                return Ok(AgentOutcome::Unavailable(format!(
+                    "SSH agent at {} timed out",
+                    verified_path.display()
+                )));
+            }
+            Ok(Err(e)) => {
+                return Ok(AgentOutcome::Unavailable(format!(
+                    "SSH agent connect failed at {}: {e}",
+                    verified_path.display()
+                )));
+            }
+            Ok(Ok(c)) => c,
+        };
+        let ids_res = await_cancellable(
+            tokio::time::timeout(agent_timeout, client.request_identities()),
+            cancel,
+        )
+        .await?;
+        let identities = match ids_res {
+            Err(_) => {
+                return Ok(AgentOutcome::Unavailable(
+                    "SSH agent request_identities timed out".into(),
+                ));
+            }
+            Ok(Err(e)) => {
+                return Ok(AgentOutcome::Unavailable(format!(
+                    "SSH agent request_identities failed: {e}"
+                )));
+            }
+            Ok(Ok(ids)) => ids,
+        };
+        let mut tried = 0usize;
+        for identity in identities {
+            if tried >= MAX_AGENT_IDENTITIES || handle.is_closed() {
+                break;
+            }
+            if !matches!(
+                identity.public_key().algorithm(),
+                Algorithm::Ed25519 | Algorithm::Ecdsa { .. }
+            ) {
+                continue;
+            }
+            tried += 1;
+            let auth = match identity {
+                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => {
+                    await_cancellable(
+                        tokio::time::timeout(
+                            timeout,
+                            handle.authenticate_publickey_with(user, key, None, &mut client),
+                        ),
+                        cancel,
+                    )
+                    .await?
+                }
+                russh::keys::agent::AgentIdentity::Certificate { certificate, .. } => {
+                    await_cancellable(
+                        tokio::time::timeout(
+                            timeout,
+                            handle.authenticate_certificate_with(
+                                user,
+                                certificate,
+                                None,
+                                &mut client,
+                            ),
+                        ),
+                        cancel,
+                    )
+                    .await?
+                }
+            };
+            scan_banners(seen_check_url)?;
+            if seen_check_url.is_some() {
+                return Ok(AgentOutcome::NotAccepted);
+            }
+            match auth {
+                Err(_) => {
+                    return Err(SshError::Transient(
+                        "ssh: agent key authentication timed out".into(),
+                    )
+                    .into());
+                }
+                Ok(Err(russh::AgentAuthError::Send(_))) => {
+                    *agent_key_rejected = true;
+                    break;
+                }
+                Ok(Err(russh::AgentAuthError::Key(_))) => {
+                    *agent_key_rejected = true;
+                    continue;
+                }
+                Ok(Ok(AuthResult::Success)) => return Ok(AgentOutcome::Authenticated),
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods: rem,
+                    ..
+                })) => {
+                    *agent_key_rejected = true;
+                    if !rem.is_empty() && !handle.is_closed() {
+                        let keep_trying = rem.contains(&MethodKind::PublicKey);
+                        *remaining_methods = Some(rem);
+                        if !keep_trying {
+                            break;
+                        }
+                    } else if handle.is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(AgentOutcome::NotAccepted)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1709,8 +2404,8 @@ impl Session {
                      AllowStreamLocalForwarding; Tailscale SSH needs 1.98 or later)"
                 ))
             })?;
-        let (ours, theirs) =
-            UnixStream::pair().map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
+        let (ours, theirs) = thurm_config::unix_socket_pair()
+            .map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
         theirs
             .set_nonblocking(true)
             .map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
@@ -1838,9 +2533,16 @@ impl Session {
     }
 
     pub fn disconnect(&self) {
+        self.disconnect_timeout(Duration::from_millis(250));
+    }
+
+    pub fn disconnect_timeout(&self, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
         let _ = self.runtime().block_on(async {
             tokio::time::timeout(
-                Duration::from_millis(250),
+                timeout,
                 self.handle.disconnect(Disconnect::ByApplication, "", "en"),
             )
             .await
@@ -1947,14 +2649,20 @@ const KEY_REJECTED: &str = "the host did not accept this device's key; add it fr
 fn final_auth_error(
     password_rejected: bool,
     imported_key_rejected: bool,
+    agent_key_rejected: bool,
     device_key_rejected: bool,
+    agent_unavailable: Option<&str>,
 ) -> SessionError {
     if password_rejected {
         SessionError::PasswordRejected
-    } else if imported_key_rejected && !device_key_rejected {
+    } else if imported_key_rejected && !device_key_rejected && !agent_key_rejected {
         SessionError::ImportedKeyRejected
     } else if device_key_rejected {
         SessionError::KeyRejected
+    } else if agent_key_rejected {
+        SessionError::AuthFailed("the host rejected the SSH agent's public key(s)".into())
+    } else if let Some(msg) = agent_unavailable {
+        SessionError::AgentUnavailable(msg.to_owned())
     } else {
         SessionError::AuthFailed("authentication failed".into())
     }
@@ -1968,6 +2676,8 @@ pub enum SessionError {
     UnknownHostKey(String),
     /// The host showed this key, not one of those trusted for it.
     HostKeyChanged(String),
+    /// The host only presented unsupported host key algorithms (e.g. RSA).
+    UnsupportedHostKey(String),
     /// The host presented an OpenSSH host certificate, which is not supported.
     UnsupportedHostCertificate,
     /// The host did not accept the device's key.
@@ -1984,6 +2694,10 @@ pub enum SessionError {
     UnsupportedKey(String),
     /// The imported private key is malformed.
     InvalidKey(String),
+    /// The configured/discovered local SSH agent socket failed safety checks.
+    UnsafeAgentSocket(String),
+    /// The local SSH agent socket could not be reached or read.
+    AgentUnavailable(String),
     /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
     TailscaleCheckRequired(String),
     /// Authentication was cancelled via [`CancelToken`].
@@ -2002,6 +2716,7 @@ impl SessionError {
                      pair the host again if it was reinstalled"
                 ))
             }
+            SessionError::UnsupportedHostKey(msg) => SshError::Attention(msg),
             SessionError::UnsupportedHostCertificate => SshError::Attention(
                 "the host presented an OpenSSH host certificate, which is not supported".into(),
             ),
@@ -2018,9 +2733,10 @@ impl SessionError {
             SessionError::BadPassphrase => {
                 SshError::Attention("incorrect private key passphrase".into())
             }
-            SessionError::UnsupportedKey(m) | SessionError::InvalidKey(m) => {
-                SshError::Attention(m)
-            }
+            SessionError::UnsupportedKey(m)
+            | SessionError::InvalidKey(m)
+            | SessionError::UnsafeAgentSocket(m)
+            | SessionError::AgentUnavailable(m) => SshError::Attention(m),
             SessionError::TailscaleCheckRequired(url) => {
                 SshError::Attention(format!("tailscale ssh approval required at {url}"))
             }
@@ -2047,6 +2763,7 @@ impl std::fmt::Display for SessionError {
                     "the host's key changed to {k}; it may have been reinstalled"
                 )
             }
+            SessionError::UnsupportedHostKey(m) => f.write_str(m),
             SessionError::UnsupportedHostCertificate => f.write_str(
                 "the host presented an OpenSSH host certificate, which is not supported",
             ),
@@ -2061,7 +2778,10 @@ impl std::fmt::Display for SessionError {
                 f.write_str("private key is encrypted and requires a passphrase")
             }
             SessionError::BadPassphrase => f.write_str("incorrect private key passphrase"),
-            SessionError::UnsupportedKey(m) | SessionError::InvalidKey(m) => f.write_str(m),
+            SessionError::UnsupportedKey(m)
+            | SessionError::InvalidKey(m)
+            | SessionError::UnsafeAgentSocket(m)
+            | SessionError::AgentUnavailable(m) => f.write_str(m),
             SessionError::TailscaleCheckRequired(url) => {
                 write!(f, "tailscale ssh approval required: {url}")
             }
@@ -2191,18 +2911,24 @@ impl thurm_client::stream::StreamOpener for SshStreamOpener {
 }
 
 /// What the app says in `Hello` over ssh besides the build's capabilities: a phone that pages
-/// between panes, takes the time of each agent's last report (`PaneActivity`) like its tailnet
-/// connection, and takes deflated events.
+/// between panes, takes the time of each agent's last report (`PaneActivity`) and status
+/// transition (`PanesWithStatus` / `PaneStatus` with `status_since_ms`) like its tailnet
+/// connection, opts into `plugin_block` layout nodes (`CAP_PLUGIN_BLOCK_LAYOUT`), and takes
+/// deflated events.
 pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_AGENT_STATUS_SINCE,
     thurm_proto::CAP_PANE_TITLES,
+    thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+    thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     thurm_proto::CAP_PORT_EVENTS,
+    thurm_proto::CAP_PORT_EVENTS_V2,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
@@ -2213,12 +2939,16 @@ pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_AGENT_STATUS_SINCE,
     thurm_proto::CAP_PANE_TITLES,
+    thurm_proto::CAP_PANE_UID,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+    thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
     thurm_proto::CAP_PORT_EVENTS,
+    thurm_proto::CAP_PORT_EVENTS_V2,
 ];
 
 /// Connects to `target`, starts its daemon when none runs, and says Hello as a mobile client.
@@ -2283,6 +3013,60 @@ pub fn connect_fd_with_auth(
         Session::connect_fd_checked_with_auth(fd, target, auth, CONNECT_TIMEOUT, ssh_compression)
             .map_err(map_session_error)?;
     connect_remote(session, target, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect`], dialing through an active [`thurm_wg::WgTunnel`].
+pub fn connect_wg(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: &Target,
+    key: Arc<dyn DeviceKey>,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    connect_wg_with_auth(tunnel, target, auth, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect_wg`], with explicit [`AuthOptions`].
+pub fn connect_wg_with_auth(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: &Target,
+    auth: AuthOptions,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
+    let ssh_compression = target.ssh_compression.unwrap_or(false);
+    let session = Session::connect_wg_checked_with_auth(
+        tunnel,
+        target,
+        auth,
+        CONNECT_TIMEOUT,
+        ssh_compression,
+    )
+    .map_err(map_session_error)?;
+    connect_remote(session, target, client_name, on_event, on_disconnect)
+}
+
+fn resolve_pooled_wg(
+    spec: &thurm_remote::wireguard::WireGuardSpec,
+) -> Result<(Arc<thurm_wg::WgTunnel>, String), SessionError> {
+    let cfg = spec.resolve().map_err(SshError::Attention)?;
+    let key = spec.pool_key(&cfg);
+    let tunnel = thurm_remote::wireguard::WgPool::shared()
+        .get_or_connect(&key, cfg)
+        .map_err(|e| match e {
+            thurm_wg::WgError::Config(_) | thurm_wg::WgError::AddressNotAllowed(_) => {
+                SshError::Attention(e.to_string())
+            }
+            other => SshError::Transient(other.to_string()),
+        })?;
+    Ok((tunnel, key))
 }
 
 fn map_session_error(e: SessionError) -> ConnectError {
@@ -2407,6 +3191,89 @@ mod unit_tests {
             .filter(|c| *c != thurm_proto::CAP_DEFLATE && *c != thurm_proto::CAP_DEFLATE_V2)
             .collect();
         assert_eq!(MOBILE_CAPABILITIES_NO_DEFLATE, expected.as_slice());
+    }
+
+    #[test]
+    fn mobile_ssh_hello_advertises_agent_policy_and_pending_prompt_exactly_once() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+        assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_POLICY));
+        for extra in [MOBILE_CAPABILITIES, MOBILE_CAPABILITIES_NO_DEFLATE] {
+            assert!(!extra.contains(&thurm_proto::CAP_AGENT_POLICY));
+            assert!(extra.contains(&thurm_proto::CAP_PENDING_PROMPT));
+
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+                if let thurm_proto::Request::Hello { capabilities, .. } = hello.request {
+                    let _ = caps_tx.send(capabilities);
+                }
+                codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .copied()
+                                .map(str::to_owned)
+                                .collect(),
+                        }),
+                    },
+                )
+                .unwrap();
+                let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+            });
+
+            let client = ::thurm_client::Client::from_stream(
+                c_stream,
+                "ssh-cap-test",
+                false,
+                extra,
+                |_| {},
+                || {},
+            )
+            .unwrap();
+            let sent = caps_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_POLICY)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_PENDING_PROMPT)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_PANE_UID)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_STATUS_SINCE)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT)
+                    .count(),
+                1
+            );
+            drop(client);
+            server.join().unwrap();
+        }
     }
 
     #[test]

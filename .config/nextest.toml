@@ -1,0 +1,27 @@
+# cargo-nextest configuration. CI runs `cargo nextest run --profile ci`; plain `cargo test` still
+# works locally and ignores this file.
+
+[test-groups]
+# Each of these integration tests starts real thurmd, sshd, shells, PTYs, or network namespaces.
+# Running one per core starves them on small runners and timing assertions fail, so they share a
+# lower concurrency cap.
+daemon-e2e = { max-threads = 4 }
+
+[profile.default]
+# A hung test is killed after 3 minutes instead of holding a run until its job timeout.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = "(package(thurm-daemon) | package(thurm-cli) | package(thurm-remote)) & kind(test)"
+test-group = "daemon-e2e"
+
+[profile.ci]
+# A test that passes on a retry is reported as FLAKY in the summary instead of failing the run;
+# a test that fails every attempt is a real failure.
+retries = 2
+# Report every failure of a run, not just the first.
+fail-fast = false
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+path = "junit.xml"

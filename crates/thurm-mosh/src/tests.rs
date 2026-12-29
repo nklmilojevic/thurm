@@ -709,3 +709,360 @@ fn closing_ends_a_real_mosh_server() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+fn make_wg_server_and_client(
+) -> (
+    std::sync::Arc<thurm_wg::WgServer>,
+    std::sync::Arc<thurm_wg::WgTunnel>,
+    thurm_wg::SecretKey,
+) {
+    use thurm_wg::{
+        IpCidr, SecretKey, WgConfig, WgEndpoint, WgListenConfig, WgListenPeerConfig, WgPeerConfig,
+        WgServer, WgTunnel,
+    };
+
+    let srv_key = SecretKey::generate();
+    let srv_pub = srv_key.public_key();
+    let c1_key = SecretKey::generate();
+    let c1_pub = c1_key.public_key();
+    let c2_key = SecretKey::generate();
+    let c2_pub = c2_key.public_key();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("probe udp port");
+    let listen_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let server = std::sync::Arc::new(
+        WgServer::listen(WgListenConfig {
+            private_key: srv_key,
+            addresses: vec!["10.66.66.1/24".parse::<IpCidr>().unwrap()],
+            listen_addr,
+            mtu: 1280,
+            peers: vec![
+                WgListenPeerConfig {
+                    name: Some("peer-1".into()),
+                    public_key: c1_pub,
+                    preshared_key: None,
+                    allowed_ips: vec!["10.66.66.2/32".parse::<IpCidr>().unwrap()],
+                },
+                WgListenPeerConfig {
+                    name: Some("peer-2".into()),
+                    public_key: c2_pub,
+                    preshared_key: None,
+                    allowed_ips: vec!["10.66.66.3/32".parse::<IpCidr>().unwrap()],
+                },
+            ],
+        })
+        .expect("start WgServer"),
+    );
+
+    let client_1 = std::sync::Arc::new(
+        WgTunnel::connect(WgConfig {
+            private_key: c1_key,
+            addresses: vec!["10.66.66.2/24".parse::<IpCidr>().unwrap()],
+            mtu: 1280,
+            dns: vec![],
+            peer: WgPeerConfig {
+                public_key: srv_pub,
+                preshared_key: None,
+                endpoint: WgEndpoint::Ip(server.local_udp_addr()),
+                allowed_ips: vec!["10.66.66.1/32".parse::<IpCidr>().unwrap()],
+                persistent_keepalive: None,
+            },
+        })
+        .expect("connect WgTunnel 1"),
+    );
+
+    (server, client_1, c2_key)
+}
+
+fn wg_host_inst(old_num: u64, new_num: u64, ack_num: u64, diff: &[u8]) -> Instruction {
+    let mut host_bytes = Vec::new();
+    if !diff.is_empty() {
+        assert!(diff.len() < 120);
+        let inner_len = 2 + diff.len() as u8;
+        let outer_len = 2 + inner_len;
+        host_bytes.extend_from_slice(&[
+            0x0a,
+            outer_len,
+            0x12,
+            inner_len,
+            0x22,
+            diff.len() as u8,
+        ]);
+        host_bytes.extend_from_slice(diff);
+    }
+    Instruction {
+        protocol_version: wire::PROTOCOL_VERSION,
+        old_num,
+        new_num,
+        ack_num,
+        throwaway_num: 0,
+        diff: host_bytes,
+    }
+}
+
+#[test]
+fn start_wg_rejects_disallowed_ip_and_closed_tunnel() {
+    let (_server, client_1, _c2_key) = make_wg_server_and_client();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // Outside AllowedIPs fails closed immediately.
+    let err = MoshSession::start_wg(
+        rt.handle(),
+        std::sync::Arc::clone(&client_1),
+        "8.8.8.8:60001".parse().unwrap(),
+        [1u8; 16],
+        (80, 24),
+        |_| {},
+    )
+    .err()
+    .expect("disallowed IP must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    // Closed tunnel fails closed.
+    client_1.shutdown();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while client_1.is_alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!client_1.is_alive());
+    assert!(
+        MoshSession::start_wg(
+            rt.handle(),
+            client_1,
+            "10.66.66.1:60001".parse().unwrap(),
+            [1u8; 16],
+            (80, 24),
+            |_| {},
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn start_wg_wake_and_wake_wg_preserve_replay_window_and_ssp_state() {
+    use thurm_wg::{IpCidr, WgConfig, WgEndpoint, WgPeerConfig, WgTunnel};
+
+    let (server, client_1, c2_key) = make_wg_server_and_client();
+    let srv_pub = server.config().private_key.public_key();
+    let server_udp = server.bind_udp().expect("bind server udp");
+    let server_addr = std::net::SocketAddr::new(
+        "10.66.66.1".parse().unwrap(),
+        server_udp.local_addr().unwrap().port(),
+    );
+
+    let key = [17u8; 16];
+    let crypto = Crypto::new(&key);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let session = MoshSession::start_wg(
+        rt.handle(),
+        std::sync::Arc::clone(&client_1),
+        server_addr,
+        key,
+        (80, 24),
+        move |ev| {
+            let _ = ev_tx.send(ev);
+        },
+    )
+    .expect("start_wg");
+
+    let recv_timeout = |sock: &thurm_wg::WgUdpSocket| -> (Vec<u8>, std::net::SocketAddr) {
+        rt.block_on(async {
+            let mut buf = [0u8; 4096];
+            let (n, src) = tokio::time::timeout(Duration::from_secs(5), sock.recv_from(&mut buf))
+                .await
+                .expect("timed out waiting for WG UDP datagram")
+                .expect("recv_from");
+            (buf[..n].to_vec(), src)
+        })
+    };
+    let send_to = |sock: &thurm_wg::WgUdpSocket, data: &[u8], dst: std::net::SocketAddr| {
+        rt.block_on(async {
+            sock.send_to(data, dst).await.expect("send_to");
+        });
+    };
+
+    let (hello_bytes, client_addr_1) = recv_timeout(&server_udp);
+    assert_eq!(client_addr_1.ip(), "10.66.66.2".parse::<std::net::IpAddr>().unwrap());
+    let hello = client_instruction(&crypto, &hello_bytes);
+
+    let mk_dgram = |seq: u64, ts: u16, inst: &Instruction| -> Vec<u8> {
+        let frag = split(seq, &wire::compress(&inst.encode())).remove(0);
+        crypto.seal(
+            TO_CLIENT,
+            &Packet {
+                seq,
+                timestamp: ts,
+                timestamp_reply: NO_TIMESTAMP,
+                payload: frag,
+            },
+        )
+    };
+
+    // seq=1, ts=4242 -> Screen(0 -> 1, "wg-one")
+    let d1 = mk_dgram(1, 4242, &wg_host_inst(0, 1, hello.new_num, b"wg-one"));
+    send_to(&server_udp, &d1, client_addr_1);
+    loop {
+        if let MoshEvent::Screen { new_num: 1, bytes, .. } =
+            ev_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        {
+            assert_eq!(bytes, b"wg-one");
+            break;
+        }
+    }
+
+    // seq=2, ts=5555 -> Screen(1 -> 2, "wg-two")
+    let d2 = mk_dgram(2, 5555, &wg_host_inst(1, 2, hello.new_num, b"wg-two"));
+    send_to(&server_udp, &d2, client_addr_1);
+    loop {
+        if let MoshEvent::Screen { new_num: 2, bytes, .. } =
+            ev_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        {
+            assert_eq!(bytes, b"wg-two");
+            break;
+        }
+    }
+
+    // 1. session.wake() opens a fresh WgUdpSocket (new ephemeral port inside smoltcp) on client_1.
+    session.wake();
+    let client_addr_2 = loop {
+        let (pkt_bytes, src) = recv_timeout(&server_udp);
+        let pkt = crypto.open(0, &pkt_bytes).unwrap();
+        if src != client_addr_1 {
+            assert_eq!(src.ip(), client_addr_1.ip());
+            assert_ne!(pkt.timestamp_reply, NO_TIMESTAMP);
+            assert!(
+                pkt.timestamp_reply.wrapping_sub(5555) < 2000,
+                "unexpected ts reply after wake(): {}",
+                pkt.timestamp_reply
+            );
+            break src;
+        }
+    };
+
+    // Replay d1 and d2 to the new WgUdpSocket: both must be dropped without touching ts or emitting Screen!
+    send_to(&server_udp, &d1, client_addr_2);
+    send_to(&server_udp, &d2, client_addr_2);
+    std::thread::sleep(Duration::from_millis(50));
+
+    // wake_at with a disallowed IP must fail closed and keep peer_ip() == 10.66.66.1.
+    session.wake_at("8.8.8.8".parse().unwrap());
+    session.send_keys(b"a");
+    loop {
+        let (pkt_bytes, src) = recv_timeout(&server_udp);
+        if src == client_addr_2 || src.ip() == client_addr_2.ip() {
+            let pkt = crypto.open(0, &pkt_bytes).unwrap();
+            assert_ne!(pkt.timestamp_reply, NO_TIMESTAMP);
+            assert!(
+                pkt.timestamp_reply.wrapping_sub(5555) < 2000,
+                "replayed packet overwrote server_timestamp: {}",
+                pkt.timestamp_reply
+            );
+            break;
+        }
+    }
+    assert_eq!(session.peer_ip(), "10.66.66.1".parse::<std::net::IpAddr>().unwrap());
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(
+            !matches!(ev, MoshEvent::Screen { .. }),
+            "replayed datagram emitted screen event: {ev:?}"
+        );
+    }
+
+    // 2. session.wake_wg(client_2) switches to a brand-new WgTunnel (10.66.66.3) while preserving
+    //    ReplayWindow, seq, server_timestamp, and SSP state.
+    let client_2 = std::sync::Arc::new(
+        WgTunnel::connect(WgConfig {
+            private_key: c2_key,
+            addresses: vec!["10.66.66.3/24".parse::<IpCidr>().unwrap()],
+            mtu: 1280,
+            dns: vec![],
+            peer: WgPeerConfig {
+                public_key: srv_pub,
+                preshared_key: None,
+                endpoint: WgEndpoint::Ip(server.local_udp_addr()),
+                allowed_ips: vec!["10.66.66.1/32".parse::<IpCidr>().unwrap()],
+                persistent_keepalive: None,
+            },
+        })
+        .expect("connect WgTunnel 2"),
+    );
+
+    session.wake_wg(std::sync::Arc::clone(&client_2));
+    let client_addr_3 = loop {
+        let (pkt_bytes, src) = recv_timeout(&server_udp);
+        let pkt = crypto.open(0, &pkt_bytes).unwrap();
+        if src.ip() == "10.66.66.3".parse::<std::net::IpAddr>().unwrap() {
+            assert_ne!(pkt.timestamp_reply, NO_TIMESTAMP);
+            assert!(
+                pkt.timestamp_reply.wrapping_sub(5555) < 2000,
+                "unexpected ts reply after wake_wg(): {}",
+                pkt.timestamp_reply
+            );
+            break src;
+        }
+    };
+
+    // Replay d1 and d2 to client_2's WgUdpSocket: strictly dropped!
+    send_to(&server_udp, &d1, client_addr_3);
+    send_to(&server_udp, &d2, client_addr_3);
+    std::thread::sleep(Duration::from_millis(50));
+    session.send_keys(b"b");
+    loop {
+        let (pkt_bytes, src) = recv_timeout(&server_udp);
+        if src == client_addr_3 {
+            let pkt = crypto.open(0, &pkt_bytes).unwrap();
+            assert_ne!(pkt.timestamp_reply, NO_TIMESTAMP);
+            assert!(
+                pkt.timestamp_reply.wrapping_sub(5555) < 2000,
+                "replayed packet overwrote server_timestamp after wake_wg: {}",
+                pkt.timestamp_reply
+            );
+            break;
+        }
+    }
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(
+            !matches!(ev, MoshEvent::Screen { .. }),
+            "replayed datagram emitted screen event after wake_wg: {ev:?}"
+        );
+    }
+
+    // Genuine new seq=3 over client_2 succeeds cleanly.
+    let d3 = mk_dgram(3, 7777, &wg_host_inst(2, 3, hello.new_num, b"wg-three"));
+    send_to(&server_udp, &d3, client_addr_3);
+    loop {
+        if let MoshEvent::Screen {
+            old_num: 2,
+            new_num: 3,
+            bytes,
+            ..
+        } = ev_rx.recv_timeout(Duration::from_secs(3)).unwrap()
+        {
+            assert_eq!(bytes, b"wg-three");
+            break;
+        }
+    }
+
+    // Clean shutdown over WG UDP.
+    session.close();
+    let bye = loop {
+        let (pkt_bytes, src) = recv_timeout(&server_udp);
+        if src == client_addr_3 {
+            let inst = client_instruction(&crypto, &pkt_bytes);
+            if inst.new_num == SHUTDOWN {
+                break inst;
+            }
+        }
+    };
+    assert_eq!(bye.ack_num, 3);
+    let ack_bye = mk_dgram(4, 8888, &wg_host_inst(3, 3, SHUTDOWN, b""));
+    send_to(&server_udp, &ack_bye, client_addr_3);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rt.metrics().num_alive_tasks() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(rt.metrics().num_alive_tasks(), 0);
+}

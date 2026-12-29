@@ -31,6 +31,11 @@ final class ProcessPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         }
     }
 
+    func ensurePanelForTesting() -> NSPanel {
+        if panel == nil { build() }
+        return panel!
+    }
+
     private func build() {
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 380),
                         styleMask: [.titled, .closable, .resizable, .utilityWindow], backing: .buffered, defer: false)
@@ -38,7 +43,9 @@ final class ProcessPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false
         p.delegate = self
+        p.contentMinSize = NSSize(width: 480, height: 220)
         p.center()
+        p.setFrameAutosaveName("ProcessPanel")
 
         for (id, title, width) in [("pane", "Pane", 60.0), ("pid", "PID", 70.0), ("ports", "Ports", 110.0),
                                    ("command", "Command", 460.0)] {

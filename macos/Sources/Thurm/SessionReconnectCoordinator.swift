@@ -1,6 +1,67 @@
 import AppKit
 import CThurm
 
+/// Injectable singleton/Core boundary for `SessionManager.prepareForTermination()` so tests
+/// can verify termination behavior without mutating shared global singletons.
+struct TerminationTransport: Sendable {
+    var clearAgentStreamHost: @MainActor @Sendable (HostId) -> Void
+    var requestShutdownKillPanes: @MainActor @Sendable () -> Void
+    var stopRemotes: @MainActor @Sendable () -> Void
+    var clearRetained: @MainActor @Sendable () -> Void
+    var disconnectAllAndWait: @MainActor @Sendable (UInt64) -> Void
+    var releaseSecureInput: @MainActor @Sendable () -> Void
+
+    static let live = TerminationTransport(
+        clearAgentStreamHost: { AgentStreamStore.shared.clearHost($0) },
+        requestShutdownKillPanes: {
+            Core.shared.request(object: ["Shutdown": ["kill_panes": true]], timeout: 3)
+        },
+        stopRemotes: { Remotes.shared.stop() },
+        clearRetained: { Core.shared.clearRetained() },
+        disconnectAllAndWait: { Core.shared.disconnectAllAndWait(timeoutMs: $0) },
+        releaseSecureInput: { SecureInput.shared.releaseAll() }
+    )
+}
+
+/// Owns the appearance KVO and Secure Input notification registrations for `SessionManager`
+/// so startup and termination teardown stay paired and testable in isolation.
+@MainActor
+final class SessionSystemObservers {
+    private var appearanceObservation: NSKeyValueObservation?
+    private weak var secureInputTarget: AnyObject?
+    private var secureInputCenter: NotificationCenter?
+
+    var hasAppearanceObservationForTesting: Bool { appearanceObservation != nil }
+
+    func registerSecureInputObserver(
+        target: AnyObject,
+        selector: Selector,
+        center: NotificationCenter = .default
+    ) {
+        if let prevTarget = secureInputTarget, let prevCenter = secureInputCenter {
+            prevCenter.removeObserver(prevTarget, name: SecureInput.didChangeNotification, object: nil)
+        }
+        secureInputTarget = target
+        secureInputCenter = center
+        center.addObserver(target, selector: selector, name: SecureInput.didChangeNotification, object: nil)
+    }
+
+    func setAppearanceObservation(_ observation: NSKeyValueObservation?) {
+        appearanceObservation?.invalidate()
+        appearanceObservation = observation
+    }
+
+    func invalidateAll() {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        if let target = secureInputTarget, let center = secureInputCenter {
+            center.removeObserver(target, name: SecureInput.didChangeNotification, object: nil)
+        }
+        secureInputTarget = nil
+        secureInputCenter = nil
+    }
+}
+
 extension SessionManager {
     // MARK: - Startup
 
@@ -9,14 +70,22 @@ extension SessionManager {
         config.loadWarnings += applyKeys()
         if let err = config.loadError { tlog("config: \(err)") }
         Core.shared.delegate = self
-        NotificationCenter.default.addObserver(self, selector: #selector(secureInputChanged(_:)),
-                                               name: SecureInput.didChangeNotification, object: nil)
-        guard connectOrAsk() else { return }
-        appearanceObservation = NSApp.observe(\.effectiveAppearance) { _, _ in
+        systemObservers.registerSecureInputObserver(target: self, selector: #selector(secureInputChanged(_:)))
+        // Record enabled configured remote hosts as awaiting initial startup pane reconciliation
+        // before connectOrAsk()/restoreSession() can signal onSessionReady so cold-launch remote
+        // deep links wait for finishRemoteConnected instead of failing while saved tabs lack UIDs,
+        // without stalling on initially disabled Direct hosts that will not auto-connect.
+        seedStartupPendingRemoteHosts(from: config)
+        guard connectOrAsk() else {
+            startupPendingRemoteHosts.removeAll()
+            return
+        }
+        systemObservers.setAppearanceObservation(NSApp.observe(\.effectiveAppearance) { _, _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { SessionManager.shared.appearanceChanged() }
             }
-        }
+        })
+        installWorkspaceDisplayObservers()
         // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
         // the session already (restoring twice opens every window twice).
         if !sessionReady { restoreSession() }
@@ -72,6 +141,31 @@ extension SessionManager {
         }
     }
 
+    private func installWorkspaceDisplayObservers() {
+        removeWorkspaceDisplayObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification,
+        ]
+        workspaceDisplayObservers = names.map { name in
+            nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    SessionManager.shared.invalidateVisiblePresentedFrames()
+                }
+            }
+        }
+    }
+
+    private func removeWorkspaceDisplayObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceDisplayObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceDisplayObservers = []
+    }
+
     private func connectAndHello() -> Bool {
         Self.performConnectAndHello(
             connect: { Core.shared.connect() },
@@ -87,7 +181,9 @@ extension SessionManager {
                 self.syncUiWindowState(force: true)
                 self.sendAppearance()
                 Extensions.shared.connected()
-                PhonePairing.flushPendingPushRevokes(for: localHost)
+                PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
+                    IrohService.shared.refreshStatus()
+                })
             }
         )
     }
@@ -183,12 +279,21 @@ extension SessionManager {
 
     func handleDisconnect(host: HostId) {
         guard !isTerminating else { return }
+        undoCloseHostEpochs[host, default: 0] += 1
+        inFlightUndoableCloses.removeValue(forKey: host)
+        undoCloseManager.removeAll(host: host)
+        suppressedCloseUntilSeq = suppressedCloseUntilSeq.filter { $0.key.host != host }
         clipboardSpool.cancel(host: host)
+        PendingPermissionStore.shared.evictHost(host)
+        AgentStreamStore.shared.clearHost(host)
+        TodoStore.shared.clearHost(host)
         if host != localHost {
             Remotes.shared.connectionLost(host)
+            drainQueuedUndoCloseIfReady()
             return
         }
         Extensions.shared.disconnected()
+        IrohService.shared.handleLocalDisconnect()
         lastReportedUiWindow = nil
         lastLayoutJSON = nil
         layoutRevision = 0
@@ -197,6 +302,9 @@ extension SessionManager {
         layoutFetchInFlight = false
         pendingExternalLayoutSync = false
         Core.shared.disconnect()
+        BringToMiddleCoordinator.shared.refresh()
+        drainQueuedUndoCloseIfReady()
+        HandoffCoordinator.shared.refreshFromSession()
         if replacingDaemon {
             tlog("lost connection to thurmd while replacing it")
             return
@@ -226,37 +334,12 @@ extension SessionManager {
             tlog("resync: ListPanes failed")
             return
         }
-        panes = panes.filter { $0.key.isRemote }
-        for info in infos { panes[info.key] = info }
-        TerminalView.withoutDaemonFocusReporting {
-            for t in liveTabs {
-                for id in t.content.paneIds where !id.isRemote && panes[id] == nil {
-                    removePaneFromUI(id)
-                }
-            }
-        }
-        for ws in workspaces where !isShown(ws) {
-            ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
-        }
-        let live = liveControllers
-        if live.isEmpty {
+        guard applyLocalResyncPanes(infos) else {
             sessionReady = false
             restoreSession()
             return
         }
-        for t in liveTabs {
-            for view in t.content.views.values where !view.pane.isRemote {
-                view.resubscribe()
-            }
-        }
-        for ws in workspaces where !isShown(ws) {
-            for tab in ws.cachedTabs ?? [] {
-                for view in tab.content.views.values where !view.pane.isRemote {
-                    view.resubscribe()
-                }
-            }
-        }
-        for c in live { c.updateTitle() }
+        for c in liveControllers { c.updateTitle() }
         currentController?.content.focusedView?.showToast("Reconnected")
         TailscaleService.shared.refresh()
         if let current = fetchLayoutVersioned() {
@@ -267,19 +350,147 @@ extension SessionManager {
         focusChanged()
     }
 
+    /// Production local-resync sequence: updates `panes`, syncs permissions, snapshots active
+    /// local Chat panes before pruning vanished tabs (so sibling tabs promoted during removal are
+    /// not double-subscribed), reconciles fresh metadata, and resubscribes surviving terminals
+    /// and previously active Chat panes. Returns `false` when no live window remains.
+    @discardableResult
+    func applyLocalResyncPanes(_ infos: [PaneInfo], resubscribeTerminalViews: Bool = true) -> Bool {
+        panes = panes.filter { $0.key.isRemote }
+        for info in infos { panes[info.key] = info }
+        PendingPermissionStore.shared.syncFromPanes(Array(panes.values), hostFilter: localHost)
+        let preReconcileChatPanes = localChatPaneIds()
+        TerminalView.withoutDaemonFocusReporting {
+            for t in liveTabs {
+                for id in t.content.paneIds where !id.isRemote && panes[id] == nil {
+                    AgentStreamStore.shared.clearPane(id)
+                    removePaneFromUI(id)
+                }
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            let vanishedLocal = ws.hiddenTabs
+                .flatMap { $0.panes }
+                .filter { !$0.isRemote && panes[$0] == nil }
+            for id in vanishedLocal {
+                AgentStreamStore.shared.clearPane(id)
+            }
+            ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
+        }
+        reconcileLocalPaneInfosAfterResync(infos)
+        AgentStreamStore.shared.noteHostResynced(localHost)
+        BringToMiddleCoordinator.shared.refresh()
+        if liveControllers.isEmpty {
+            return false
+        }
+        if resubscribeTerminalViews {
+            for t in liveTabs {
+                for view in t.content.views.values where !view.pane.isRemote {
+                    view.resubscribe()
+                }
+            }
+            for ws in workspaces where !isShown(ws) {
+                for tab in ws.cachedTabs ?? [] {
+                    for view in tab.content.views.values where !view.pane.isRemote {
+                        view.resubscribe()
+                    }
+                }
+            }
+        }
+        resubscribeLocalChatPanes(previouslyActive: preReconcileChatPanes)
+        return true
+    }
+
+    /// Snapshot of local panes currently in Chat mode across live and cached tabs.
+    func localChatPaneIds() -> Set<PaneKey> {
+        var active = Set<PaneKey>()
+        for t in liveTabs {
+            for pane in t.content.chatPanes where !pane.isRemote {
+                active.insert(pane)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for pane in tab.content.chatPanes where !pane.isRemote {
+                    active.insert(pane)
+                }
+            }
+        }
+        return active
+    }
+
+    /// Reconciles local draft identity and agent chat mode with fresh post-reconnect `ListPanes`
+    /// snapshots before resubscribing chat panes. Hidden cached tabs, unselected/invisible tabs,
+    /// and panes hidden behind a zoomed split or minimized floating card reconcile existing Chat
+    /// views without auto-activating Terminal-mode panes so reconnect does not subscribe to or
+    /// acknowledge unread background agents.
+    func reconcileLocalPaneInfosAfterResync(_ infos: [PaneInfo]) {
+        for info in infos where !info.key.isRemote {
+            AgentStreamStore.shared.notePaneInfoUpdated(info)
+            if let tab = tab(for: info.key) {
+                let isVisible = tab.isSelected
+                    && tab.windowController?.window?.isVisible == true
+                    && tab.content.visiblePaneIds.contains(info.key)
+                tab.content.syncAgentChatMode(for: info.key, info: info, allowAutoActivate: isVisible)
+            } else {
+                for ws in workspaces where !isShown(ws) {
+                    for tab in ws.cachedTabs ?? [] where tab.content.views[info.key] != nil {
+                        tab.content.syncAgentChatMode(for: info.key, info: info, allowAutoActivate: false)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resubscribes only local panes that were already in Chat before reconciliation and remain in
+    /// Chat afterward; newly activated panes were already subscribed by `setChatActive`.
+    func resubscribeLocalChatPanes(previouslyActive: Set<PaneKey>) {
+        for t in liveTabs {
+            for pane in t.content.chatPanes where !pane.isRemote && previouslyActive.contains(pane) {
+                AgentStreamStore.shared.subscribe(pane)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for pane in tab.content.chatPanes where !pane.isRemote && previouslyActive.contains(pane) {
+                    AgentStreamStore.shared.subscribe(pane)
+                }
+            }
+        }
+    }
+
     // MARK: - Termination
 
     func prepareForTermination() {
         guard !isTerminating else { return }
+        undoCloseGlobalEpoch += 1
+        inFlightUndoableCloses.removeAll()
+        isUndoingClose = false
+        let queued = queuedUndoCloses
+        queuedUndoCloses.removeAll()
+        undoCloseManager.removeAll()
+        suppressedCloseUntilSeq.removeAll()
+        for q in queued {
+            q?(false)
+        }
         clipboardSpool.cancel()
+        for host in panes.keys.map(\.host) {
+            terminationTransport.clearAgentStreamHost(host)
+        }
+        terminationTransport.clearAgentStreamHost(localHost)
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)
         isTerminating = true
         cancelAllPrewarmScheduling()
+        removeWorkspaceDisplayObservers()
+        systemObservers.invalidateAll()
         periodicTimer?.invalidate()
         periodicTimer = nil
-        if config.quitTerminates {
-            Core.shared.request(object: ["Shutdown": ["kill_panes": true]], timeout: 3)
+        if SessionReconnectPolicy.shouldKillPanesOnTermination(
+            quitTerminates: config.quitTerminates,
+            isRelaunchingForUpdate: Updater.shared.isRelaunchingForUpdate
+        ) {
+            terminationTransport.requestShutdownKillPanes()
         }
         for t in liveTabs {
             t.content.detachAll()
@@ -287,11 +498,11 @@ extension SessionManager {
         for ws in workspaces {
             ws.invalidateCachedTabs()
         }
-        // Remote daemons keep their panes; only the tunnels close.
-        Remotes.shared.stop()
-        Core.shared.clearRetained()
-        Core.shared.disconnectAll()
-        SecureInput.shared.releaseAll()
+        // Remote daemons keep their panes; direct hosts close cleanly within a bounded timeout.
+        terminationTransport.stopRemotes()
+        terminationTransport.clearRetained()
+        terminationTransport.disconnectAllAndWait(3500)
+        terminationTransport.releaseSecureInput()
     }
 
     // MARK: - Errors

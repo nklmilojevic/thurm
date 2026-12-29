@@ -33,12 +33,13 @@ struct TerminalCellPosition: Equatable {
 enum TerminalInputLogic {
     static func cellPosition(point: CGPoint, scale: CGFloat, padXPixels: Int, padYPixels: Int,
                              smoothScrollY: Float, cellWidth: Int, cellHeight: Int,
-                             gridCols: Int, gridRows: Int) -> TerminalCellPosition {
+                             gridCols: Int, gridRows: Int,
+                             anchorYOffsetPixels: Int = 0) -> TerminalCellPosition {
         guard cellWidth > 0, cellHeight > 0 else {
             return TerminalCellPosition(col: 0, row: 0, rightHalf: false, x: 0, y: 0, inGrid: false)
         }
         let x = point.x * scale - CGFloat(padXPixels)
-        let y = point.y * scale - CGFloat(padYPixels) - CGFloat(smoothScrollY)
+        let y = point.y * scale - CGFloat(padYPixels) - CGFloat(smoothScrollY) - CGFloat(anchorYOffsetPixels)
         let fcol = x / CGFloat(cellWidth)
         let frow = y / CGFloat(cellHeight)
         let col = min(max(0, gridCols - 1), max(0, Int(floor(fcol))))
@@ -52,6 +53,77 @@ enum TerminalInputLogic {
     /// Whether a fractional grid position falls on one of the cols × rows cells.
     static func isInGrid(col: CGFloat, row: CGFloat, cols: Int, rows: Int) -> Bool {
         col >= 0 && row >= 0 && col < CGFloat(cols) && row < CGFloat(rows)
+    }
+}
+
+/// Accumulates trackpad pinch magnification deltas (`NSEvent.magnification`) into discrete
+/// whole-point font size steps without jitter or spamming config reloads.
+struct PinchZoomAccumulator: Equatable {
+    var accumulated: CGFloat = 0
+    let threshold: CGFloat
+
+    init(threshold: CGFloat = 0.12) {
+        self.threshold = threshold
+    }
+
+    mutating func reset() {
+        accumulated = 0
+    }
+
+    mutating func consume(magnification: CGFloat) -> Int {
+        guard threshold > 0, magnification.isFinite else { return 0 }
+        accumulated += magnification
+        let steps = Int((accumulated / threshold).rounded(.towardZero))
+        if steps != 0 {
+            accumulated -= CGFloat(steps) * threshold
+        }
+        return steps
+    }
+
+    mutating func step(magnification: CGFloat, begins: Bool, ends: Bool) -> Int {
+        if begins {
+            reset()
+        }
+        let steps = consume(magnification: magnification)
+        if ends {
+            reset()
+        }
+        return steps
+    }
+}
+
+/// Pure eligibility gate for `window.focus_follows_mouse`.
+struct FocusFollowsMouseInput: Equatable {
+    var enabled: Bool
+    var appIsActive: Bool
+    var windowIsKey: Bool
+    var hasModalWindow: Bool
+    var hasAttachedSheet: Bool
+    var isTextInputFirstResponder: Bool
+    var isMenuTracking: Bool
+    var hasPressedMouseButtons: Bool
+    var isInteractivelyResizing: Bool
+    var isPaletteVisible: Bool
+    var isCompletionVisible: Bool
+    var targetIsHitView: Bool
+    var isAlreadyFocused: Bool
+}
+
+enum FocusFollowsMousePolicy {
+    static func shouldFocus(_ input: FocusFollowsMouseInput) -> Bool {
+        input.enabled
+            && input.appIsActive
+            && input.windowIsKey
+            && !input.hasModalWindow
+            && !input.hasAttachedSheet
+            && !input.isTextInputFirstResponder
+            && !input.isMenuTracking
+            && !input.hasPressedMouseButtons
+            && !input.isInteractivelyResizing
+            && !input.isPaletteVisible
+            && !input.isCompletionVisible
+            && input.targetIsHitView
+            && !input.isAlreadyFocused
     }
 }
 
@@ -216,9 +288,9 @@ enum TerminalRenderPolicy {
 enum TerminalUploadPlan: Equatable {
     /// Nothing: text, a link, or nothing usable.
     case none
-    /// Regular files on this Mac.
+    /// Regular files and folders on this Mac.
     case files([URL])
-    /// A non-regular file (directory, symlink, FIFO, socket, device) is among the files.
+    /// An unsupported item (symlink, FIFO, socket, device) is among the selected items.
     case invalidFile(String)
     /// Image data (a screenshot, an image dragged out of a browser).
     case image
@@ -369,12 +441,12 @@ enum TerminalTextInputLogic {
     }
 
     static func uploadPlan(fileURLs: [URL], hasImage: Bool, stringValue: String?, pasting: Bool,
-                           isRegularFile: (URL) -> Bool) -> TerminalUploadPlan {
+                           isUploadableItem: (URL) -> Bool) -> TerminalUploadPlan {
         if !fileURLs.isEmpty {
             if pasting, let text = stringValue, !isFinderFilenameText(text, fileURLs: fileURLs) {
                 return .none
             }
-            for url in fileURLs where !isRegularFile(url) {
+            for url in fileURLs where !isUploadableItem(url) {
                 let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
                 return .invalidFile(name)
             }
@@ -386,9 +458,19 @@ enum TerminalTextInputLogic {
         return .none
     }
 
-    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil) -> String {
-        let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
-        let base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil,
+                                 hasFolders: Bool = false) -> String {
+        let base: String
+        if hasFolders && totalBytes == 0 {
+            base = fileCount <= 1 ? "Uploading folder" : "Uploading \(fileCount) items"
+        } else {
+            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
+            if hasFolders {
+                base = fileCount <= 1 ? "Uploading folder, \(size)" : "Uploading \(fileCount) items, \(size)"
+            } else {
+                base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+            }
+        }
         if let fraction {
             let pct = Int((min(1, max(0, fraction)) * 100).rounded())
             if pct > 0 {
@@ -396,5 +478,12 @@ enum TerminalTextInputLogic {
             }
         }
         return base
+    }
+
+    static func uploadItemTitle(urls: [URL]) -> String {
+        guard let first = urls.first else { return "Upload" }
+        let name = first.lastPathComponent.isEmpty ? first.path : first.lastPathComponent
+        if urls.count == 1 { return name }
+        return "\(name) and \(urls.count - 1) more"
     }
 }

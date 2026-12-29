@@ -66,9 +66,24 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     export PATH="$PATH:$THURM_BIN_DIR"
   fi
   # Clipboard tools that reach the app's clipboard: first on PATH, after the startup files
-  # above made their changes; off it when those set a display, whose own tools then work.
-  if [[ -n "${THURM_CLIP_SHIMS-}" ]]; then
-    _thurm_p=":$PATH:"
+  # above and prompt hooks (direnv, mise) made their changes; off it when those set a display.
+  _thurm_ensure_clip_shims() {
+    [[ -n "${THURM_CLIP_SHIMS-}" ]] || return 0
+    # Restricted bash forbids changing PATH once startup files finish.
+    [[ $- == *r* ]] && return 0
+    # Guard empty or unset PATH before toggling nocasematch or referencing $PATH under set -u.
+    if [[ -z "${PATH-}" ]]; then
+      [[ -z "${DISPLAY-}${WAYLAND_DISPLAY-}" ]] && export PATH="$THURM_CLIP_SHIMS"
+      return 0
+    fi
+    # Bash < 4.4 checks `==` case-insensitively under `nocasematch` while `//` stays
+    # case-sensitive (hanging the loop below); 4.4+ would strip differently-cased entries.
+    local _thurm_ncm=0
+    if builtin shopt -q nocasematch 2>/dev/null; then
+      _thurm_ncm=1
+      builtin shopt -u nocasematch
+    fi
+    local _thurm_p=":$PATH:"
     # Again until none is left: two entries side by side share the colon between them.
     while [[ "$_thurm_p" == *":$THURM_CLIP_SHIMS:"* ]]; do
       _thurm_p=${_thurm_p//":$THURM_CLIP_SHIMS:"/:}
@@ -83,12 +98,16 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
         _thurm_p=$THURM_CLIP_SHIMS
       fi
     elif [[ -z "$_thurm_p" && ":$PATH:" != *"::"* ]]; then
-      # A display, and nothing but the shims on PATH: PATH stays, an empty one finds nothing.
+      # A display, and nothing but the shims on PATH: keep PATH rather than leaving PATH=""
+      # (which searches only the current working directory).
       _thurm_p=$PATH
     fi
-    export PATH="$_thurm_p"
-    builtin unset _thurm_p
-  fi
+    if [[ "$_thurm_p" != "$PATH" ]]; then
+      export PATH="$_thurm_p"
+    fi
+    if (( _thurm_ncm )); then builtin shopt -s nocasematch; fi
+  }
+  _thurm_ensure_clip_shims
 
   _thurm_urlencode() {
     local LC_ALL=C s="$1" out="" hex="" c i
@@ -129,6 +148,7 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
       builtin printf '\e]133;D;%s\a' "$_thurm_ret"
     fi
     _thurm_executing=""
+    _thurm_ensure_clip_shims
     local _thurm_encoded=""
     _thurm_urlencode "$PWD"
     builtin printf '\e]7;file://%s%s\a' "$HOSTNAME" "$_thurm_encoded"
@@ -163,6 +183,16 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     # The DEBUG trap also fires for PROMPT_COMMAND itself: not a command (an empty Enter
     # would otherwise report one, with the previous exit status).
     [[ "${BASH_COMMAND-}" == _thurm_prompt_start* ]] && return
+    # Bash 5.1+ can append entries to the PROMPT_COMMAND array after _thurm_prompt_end.
+    if [[ -z "${bash_preexec_imported-}${__bp_imported-}" ]] && (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+      local _thurm_pc
+      for _thurm_pc in "${PROMPT_COMMAND[@]}"; do
+        [[ -n "$_thurm_pc" && "${BASH_COMMAND-}" == "$_thurm_pc" ]] && return
+      done
+    fi
+    # Repair even if an earlier hook ran after _thurm_prompt_end (including compound
+    # PROMPT_COMMAND entries or bash-preexec hooks).
+    _thurm_ensure_clip_shims
     if [[ -z "$_thurm_executing" ]]; then
       _thurm_executing=1
       # The command line (bash-preexec's, else the first command), which names the program
@@ -212,5 +242,44 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     else
       builtin trap '_thurm_preexec' DEBUG
     fi
+  fi
+
+  # Opt-in ACP chat interception for interactive agent CLIs (`THURM_ACP_AUTO=1`).
+  # Bypassed whenever `THURM_PLAIN=1`, stdin/stdout is not a TTY, or the CLI is listed
+  # in `THURM_ACP_KEEP_TUI`.
+  _thurm_acp_dispatch() {
+    local cli="$1"
+    shift
+    if [[ "${THURM_ACP_AUTO-}" != 1 || "${THURM_PLAIN-}" == 1 || ! -t 0 || ! -t 1 ]]; then
+      command "$cli" "$@"
+      return $?
+    fi
+    local _thurm_keep="${THURM_ACP_KEEP_TUI-}"
+    if [[ ",${_thurm_keep// /,}," == *",$cli,"* ]]; then
+      command "$cli" "$@"
+      return $?
+    fi
+    if command -v thurm >/dev/null 2>&1; then
+      # `thurm acp --typed` opens the ACP pane itself and execs the native CLI on
+      # unavailable/unsupported daemon states; return its status unchanged.
+      command thurm acp "$cli" --typed="$cli" -- "$@"
+      return $?
+    else
+      command "$cli" "$@"
+    fi
+  }
+
+  if [[ "${THURM_ACP_AUTO-}" == 1 && "${THURM_PLAIN-}" != 1 ]]; then
+    for _thurm_cli in claude codex copilot agy; do
+      if ! declare -F "$_thurm_cli" >/dev/null 2>&1; then
+        case "$_thurm_cli" in
+          claude) function claude { _thurm_acp_dispatch claude "$@"; } ;;
+          codex) function codex { _thurm_acp_dispatch codex "$@"; } ;;
+          copilot) function copilot { _thurm_acp_dispatch copilot "$@"; } ;;
+          agy) function agy { _thurm_acp_dispatch agy "$@"; } ;;
+        esac
+      fi
+    done
+    builtin unset _thurm_cli
   fi
 fi

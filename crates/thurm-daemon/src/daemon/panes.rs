@@ -71,6 +71,19 @@ pub(super) fn same_invocation(cmd: &[String], program: &str, args: &[String]) ->
     }
 }
 
+/// How `create_pane_with_resume_and_uid` initializes `PaneState::uid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PaneUidInit {
+    /// Mint a fresh 128-bit CSPRNG identity (normal pane creation).
+    MintFresh,
+    /// Reuse a validated, already-persisted identity.
+    Preserve(String),
+    /// Hold a freshly migrated identity privately until a subsequent `Store::save` succeeds.
+    Pending(String),
+    /// Restore without advertising a pane identity (e.g. entropy unavailable during migration).
+    Omit,
+}
+
 impl Daemon {
     // -----------------------------------------------------------------------------------------
 
@@ -130,13 +143,28 @@ impl Daemon {
         req: CreatePane,
         restore: Option<PaneId>,
     ) -> anyhow::Result<PaneId> {
-        self.create_pane_with_resume(req, restore, RestoreLaunch::Normal)
+        self.create_pane_with_resume_and_uid(
+            req,
+            restore,
+            PaneUidInit::MintFresh,
+            RestoreLaunch::Normal,
+        )
     }
 
     pub(super) fn create_pane_with_resume(
         self: &Arc<Self>,
         req: CreatePane,
         restore: Option<PaneId>,
+        resume_launch: RestoreLaunch<'_>,
+    ) -> anyhow::Result<PaneId> {
+        self.create_pane_with_resume_and_uid(req, restore, PaneUidInit::MintFresh, resume_launch)
+    }
+
+    pub(super) fn create_pane_with_resume_and_uid(
+        self: &Arc<Self>,
+        req: CreatePane,
+        restore: Option<PaneId>,
+        uid_init: PaneUidInit,
         resume_launch: RestoreLaunch<'_>,
     ) -> anyhow::Result<PaneId> {
         let id = match restore {
@@ -155,7 +183,7 @@ impl Daemon {
                 req.cwd = cwd;
             }
         }
-        let command = self.resolve_command(&req);
+        let mut command = self.resolve_command(&req);
         let cwd = req.cwd.clone().or_else(|| {
             let from = self.pane(req.inherit_cwd_from?)?;
             let st = from.state.lock();
@@ -167,12 +195,28 @@ impl Daemon {
             ensure_hooks(command.as_deref());
         }
         let token = shell_token()?;
+        let (uid, pending_uid) = match uid_init {
+            PaneUidInit::MintFresh => (Some(generate_pane_uid()?), None),
+            PaneUidInit::Preserve(u) if thurm_proto::is_valid_pane_uid(&u) => (Some(u), None),
+            PaneUidInit::Preserve(_) => (Some(generate_pane_uid()?), None),
+            PaneUidInit::Pending(u) if thurm_proto::is_valid_pane_uid(&u) => (None, Some(u)),
+            PaneUidInit::Pending(_) | PaneUidInit::Omit => (None, None),
+        };
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
             .transpose()?;
-        let (spawn_command, resume_hook, title_override) = match resume_launch {
-            RestoreLaunch::Normal => (command.clone(), None, None),
-            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None),
+        let (
+            spawn_command,
+            resume_hook,
+            title_override,
+            launcher,
+            direct_launcher_agent,
+            direct_launcher_full_access,
+        ) = match resume_launch {
+            RestoreLaunch::Normal => (command.clone(), None, None, None, None, false),
+            RestoreLaunch::Hook { exec, ticket } => {
+                (None, Some((exec, ticket)), None, None, None, false)
+            }
             RestoreLaunch::FirstProcess {
                 exec,
                 ticket,
@@ -192,21 +236,74 @@ impl Daemon {
                 ),
                 None,
                 Some(title),
+                None,
+                None,
+                false,
+            ),
+            RestoreLaunch::DirectCommand {
+                client,
+                builtin_codex,
+                title,
+                provider_kind,
+                full_access,
+            } => (
+                command.clone(),
+                None,
+                Some(title),
+                Some((client, builtin_codex)),
+                Some(provider_kind),
+                full_access,
             ),
         };
-        let opts = shell::spawn_options(shell::PaneLaunch {
-            id,
-            command: spawn_command,
-            cwd: cwd.clone(),
-            extra_env: req.env.clone(),
-            size,
-            config: &cfg,
-            socket: &self.socket,
-            integration_dir: self.integration_dir.as_deref(),
-            token: &token,
-            resume_token: resume_token.as_deref(),
-            resume_hook,
-        });
+        let opts = if let Some((_, builtin_codex)) = launcher {
+            let cmd = spawn_command
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
+            let mut parts = cmd.into_iter();
+            let program = parts
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
+            let args: Vec<String> = parts.collect();
+            let pane_launch = shell::PaneLaunch {
+                id,
+                command: None,
+                cwd: cwd.clone(),
+                extra_env: req.env.clone(),
+                size,
+                config: &cfg,
+                socket: &self.socket,
+                integration_dir: self.integration_dir.as_deref(),
+                token: &token,
+                resume_token: resume_token.as_deref(),
+                resume_hook,
+            };
+            let mut opts = shell::direct_spawn_options(pane_launch, program, args)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            if builtin_codex
+                && let Some(path) = opts.native_path.as_deref()
+                && launcher::codex_supports_no_daemon(Path::new(&opts.program), path)
+            {
+                opts.args.insert(0, "--no-daemon".into());
+                if let Some(command) = &mut command {
+                    command.insert(1, "--no-daemon".into());
+                }
+            }
+            opts
+        } else {
+            shell::spawn_options(shell::PaneLaunch {
+                id,
+                command: spawn_command,
+                cwd: cwd.clone(),
+                extra_env: req.env.clone(),
+                size,
+                config: &cfg,
+                socket: &self.socket,
+                integration_dir: self.integration_dir.as_deref(),
+                token: &token,
+                resume_token: resume_token.as_deref(),
+                resume_hook,
+            })
+        };
         let mut term = Terminal::new(size, self.engine.read().clone());
         term.set_shell_token(Some(token));
         let restored = restore.is_some();
@@ -216,7 +313,32 @@ impl Daemon {
                 cwd.as_deref().unwrap_or("~")
             ));
         }
-        let pty = Pty::spawn(opts)?;
+        // Wait for the client before pinning policy. Only the publication guard
+        // survives spawn, so shutdown never waits for a probe or a busy client.
+        let mut publication = None;
+        let pty = if let Some((client, _)) = launcher {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_launch_exit.lock().clone() {
+                hook(id);
+            }
+            let _exit = client.exit.lock();
+            if client.disconnected_for_launch() || client.is_share_or_pending() {
+                anyhow::bail!("agent launch cancelled");
+            }
+            let policy = direct_launcher_full_access.then(|| self.config.read());
+            if let Some(current) = &policy
+                && !self.full_access_allowed_for_client(current, client)
+            {
+                anyhow::bail!("full access is no longer allowed");
+            }
+            publication = self.launch_publication.try_read();
+            if publication.is_none() || self.launches_closed() {
+                anyhow::bail!("agent launch cancelled during shutdown");
+            }
+            Pty::spawn(opts)?
+        } else {
+            Pty::spawn(opts)?
+        };
         let pid = pty.pid();
         let info = PaneInfo {
             id,
@@ -234,12 +356,23 @@ impl Daemon {
             .as_ref()
             .and_then(|c| c.first().cloned())
             .or_else(|| Some(shell::interactive_shell(&cfg).0));
+        #[cfg(test)]
+        if launcher.is_some()
+            && let Some(hook) = self.test_before_launch_publish.lock().clone()
+        {
+            hook(id);
+        }
         self.install_pane(
             InstallPane {
                 term,
                 pty,
                 info,
+                uid,
+                pending_uid,
                 command,
+                direct_launcher: launcher.is_some(),
+                direct_launcher_agent,
+                direct_launcher_full_access,
                 shell: resolved_shell,
                 hold: req.hold,
                 osc_cwd: None,
@@ -247,6 +380,7 @@ impl Daemon {
                 carry: Vec::new(),
                 forwarded_carry: Vec::new(),
                 programs_pgrp: None,
+                program_root_pgrp: None,
                 resume: ProgramResumeState::with_token(resume_token),
                 pending_input: None,
                 pending_waits: 0,
@@ -254,13 +388,17 @@ impl Daemon {
             },
             true,
         )?;
+        drop(publication);
         log::info!("pane {id} created (pid {pid})");
         if restore.is_none()
             && let Some(p) = self.pane(id)
         {
-            let info = p.state.lock().info.clone();
+            let (info, out) = {
+                let mut st = p.state.lock();
+                (st.info.clone(), Outgoing::pane_info(&mut st))
+            };
             self.emit("pane_created", Some(&info), serde_json::json!({}));
-            self.broadcast(Event::PaneInfo(info), true);
+            self.broadcast_outgoing(out, true);
         }
         Ok(id)
     }
@@ -269,25 +407,45 @@ impl Daemon {
     /// when `read` is set: an exited pane has nothing left to read).
     pub(super) fn install_pane(self: &Arc<Self>, p: InstallPane, read: bool) -> anyhow::Result<()> {
         let id = p.info.id;
+        let direct_launcher = p.direct_launcher;
         let reader = p.pty.reader()?;
         let writer = p.pty.writer()?;
         pty::set_nonblocking(&writer)?;
         let pty_writer = writer.try_clone()?;
-        let pty_outbox = Arc::new(PtyOutbox::default());
+        let pty_outbox = Arc::new(PtyOutbox {
+            mu: Mutex::new(PtyOutboxInner {
+                user_typed: p.typed,
+                ..PtyOutboxInner::default()
+            }),
+            cv: Condvar::new(),
+        });
         let attachment_owner = Arc::new(AtomicU64::new(0));
         let size_owner = Arc::new(AtomicU64::new(0));
+        let suspended_flag = Arc::new(AtomicBool::new(false));
         let typed_init = p.typed;
+        let initial_size = p.info.size;
+        let mut agent = AgentTracker::with_titles(self.config.read().agents.session_titles);
+        agent.program_root_pgrp = p.program_root_pgrp;
         let pane = Arc::new(Pane {
             id,
             agent_stream: Mutex::new(None),
+            wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
+            agent_stream_dirty: AtomicBool::new(false),
+            agent_stream_deferred: AtomicBool::new(false),
+            last_agent_stream_wake_ms: AtomicU64::new(0),
+            watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
+            lens_epoch: AtomicU64::new(0),
+            lens_closed: AtomicBool::new(false),
+            lens_quarantined: AtomicBool::new(false),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
             attachment_owner: attachment_owner.clone(),
             size_owner: size_owner.clone(),
             typed_flag: AtomicBool::new(typed_init),
+            suspended_flag: suspended_flag.clone(),
             pending_meta: Mutex::new(None),
             meta_flush_queued: AtomicBool::new(false),
             pipe: Arc::new(ReadAhead::default()),
@@ -298,13 +456,22 @@ impl Daemon {
                 term: p.term,
                 pty: p.pty,
                 info: p.info,
+                uid: p.uid,
+                pending_uid: p.pending_uid,
                 command: p.command,
+                direct_launcher: p.direct_launcher,
+                direct_launcher_agent: p.direct_launcher_agent,
+                direct_launcher_full_access: p.direct_launcher_full_access,
                 shell: p.shell,
                 pending_osc52_read: None,
                 hold: p.hold,
                 closed: false,
+                quarantined: false,
+                restoring: false,
+                quarantine_gen: 0,
                 subscribers: HashMap::new(),
-                agent_subscribers: HashSet::new(),
+                agent_subscribers: HashMap::new(),
+                pending_agent_subscribes: 0,
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),
@@ -313,10 +480,11 @@ impl Daemon {
                 size_held_by: None,
                 size_claimed_by: None,
                 size_requested_by: Vec::new(),
-                agent: AgentTracker::with_titles(self.config.read().agents.session_titles),
+                agent,
                 osc_cwd: p.osc_cwd,
                 command_started: None,
                 command_line: None,
+                last_lens_block_id: None,
                 carry: p.carry,
                 forwarded_carry: p.forwarded_carry,
                 pending_input: p.pending_input,
@@ -337,9 +505,26 @@ impl Daemon {
                 compress_done: false,
                 next_attach_gen: 0,
                 ring: OutputRing::new(),
+                replay: crate::replay::ReplayRing::new(initial_size),
+                last_activity: Instant::now(),
+                suspend_epoch: 0,
+                suspend: suspend::SuspendState::Active,
+                suspended_flag,
+                suspend_failures: 0,
+                suspend_retry_after: None,
+                persisted_scrollback: None,
+                nvim_owner: None,
             }),
         });
-        self.panes.lock().insert(id, pane.clone());
+        {
+            let mut panes = self.panes.lock();
+            // A timed-out publisher either precedes the snapshot's map read or
+            // drops its unpublished PTY here. Never insert after that read.
+            if direct_launcher && self.launch_drain_timed_out.load(Ordering::Acquire) {
+                anyhow::bail!("agent launch exceeded shutdown deadline");
+            }
+            panes.insert(id, pane.clone());
+        }
         self.session_dirty.store(true, Ordering::Relaxed);
         self.ports.poke();
 
@@ -384,10 +569,28 @@ impl Daemon {
         let mut last_read = Instant::now();
         let mut reports = ReportScan::new(ReportScan::STATUS);
         let mut resumes = ReportScan::new(ReportScan::RESUME);
+        let mut notices = [
+            ReportScan::new(b"]9;"),
+            ReportScan::new(b"]99;"),
+            ReportScan::new(b"]777;"),
+        ];
         let mut cached_group: Option<u32> = None;
         let mut last_pgrp_at = Instant::now() - PGRP_THROTTLE;
         let mut resolve_group = |reader: &File, chunk: &[u8], quiet: bool| -> (Option<u32>, bool) {
-            let has_report = reports.read(chunk) | resumes.read(chunk);
+            // A standalone notification needs the same fresh inner group as
+            // a report. Advance all scanners even when one marker matched.
+            let mut has_report = reports.read(chunk) | resumes.read(chunk);
+            // Skip the extra scans for ordinary output unless a marker,
+            // payload or ST terminator spans this read boundary.
+            if memchr::memchr(b']', chunk).is_some()
+                || notices
+                    .iter()
+                    .any(|n| n.open || n.esc_pending || n.tail.contains(&b']'))
+            {
+                for notice in &mut notices {
+                    has_report |= notice.read(chunk);
+                }
+            }
             let group = if has_report || quiet || last_pgrp_at.elapsed() >= PGRP_THROTTLE {
                 let mut g = pty::foreground_of(reader);
                 cached_group = g;
@@ -562,7 +765,7 @@ impl Daemon {
     /// [`Daemon::parse_output`], surviving a panic in the terminal code: the pane goes on with
     /// the next output instead of freezing with a dead parser thread.
     pub(super) fn parse_guarded(
-        &self,
+        self: &Arc<Self>,
         pane: &Arc<Pane>,
         bytes: &[u8],
         groups: &[(usize, Option<u32>)],
@@ -581,35 +784,183 @@ impl Daemon {
         }
     }
 
+    /// Minimum interval between PTY-output-triggered agent stream delta wakes for one pane.
+    pub(super) const AGENT_STREAM_PTY_WAKE_MS: u64 = 40;
+
+    /// Pure 40 ms coalescing decision for a PTY chunk arriving at `now_ms` after `prev_ms`.
+    pub(super) fn pty_wake_decision(prev_ms: u64, now_ms: u64) -> PtyWakeDecision {
+        if prev_ms == 0 {
+            return PtyWakeDecision::Immediate;
+        }
+        let elapsed = now_ms.saturating_sub(prev_ms);
+        if elapsed >= Self::AGENT_STREAM_PTY_WAKE_MS {
+            PtyWakeDecision::Immediate
+        } else {
+            PtyWakeDecision::DeferMs(Self::AGENT_STREAM_PTY_WAKE_MS - elapsed)
+        }
+    }
+
+    /// Coalesced PTY-output wake: fires immediately when at least 40 ms elapsed since the last
+    /// wake, or schedules one trailing wake at the end of the 40 ms window so the tail of a PTY
+    /// burst is never delayed until the 500 ms monitor tick.
+    pub(super) fn maybe_wake_agent_stream_from_pty(self: &Arc<Self>, pane: &Arc<Pane>) -> bool {
+        let now_ms = self.monotonic_ms_nonzero();
+        let mut prev = pane.last_agent_stream_wake_ms.load(Ordering::Relaxed);
+        loop {
+            match Self::pty_wake_decision(prev, now_ms) {
+                PtyWakeDecision::DeferMs(wait_ms) => {
+                    if let Some(fire_at) =
+                        Instant::now().checked_add(Duration::from_millis(wait_ms))
+                    {
+                        self.pty_wake_scheduler.schedule_trailing(pane.id, fire_at);
+                    }
+                    return false;
+                }
+                PtyWakeDecision::Immediate => {
+                    match pane.last_agent_stream_wake_ms.compare_exchange_weak(
+                        prev,
+                        now_ms,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            self.pty_wake_scheduler.cancel(pane.id);
+                            self.schedule_agent_stream_delta(pane);
+                            return true;
+                        }
+                        Err(actual) => prev = actual,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invoked by [`PtyWakeScheduler`] at the end of a coalesced 40 ms window for `pane_id`.
+    pub(super) fn on_trailing_pty_wake(self: &Arc<Self>, pane_id: PaneId) {
+        if self.shutting_down.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(pane) = self.pane(pane_id) else {
+            return;
+        };
+        let has_subs = {
+            let st = pane.state.lock();
+            !st.is_hidden() && st.info.alive && !st.agent_subscribers.is_empty()
+        };
+        if !has_subs {
+            return;
+        }
+        pane.last_agent_stream_wake_ms
+            .store(self.monotonic_ms_nonzero(), Ordering::Release);
+        self.schedule_agent_stream_delta(&pane);
+    }
+
     /// Feeds PTY output to the pane's terminal and forwards it to subscribers, a slice per
     /// lock so that requests for the pane are not held up by a long batch.
     /// `group` is the foreground process group when `bytes` were read.
-    pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
+    pub(super) fn parse_output(self: &Arc<Self>, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
-            let (events, pending_attach) = {
+            if pane.suspended_flag.load(Ordering::Acquire) {
+                let wake_kitty = {
+                    let st = pane.state.lock();
+                    matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                        && st.term.may_receive_kitty_apc(slice)
+                };
+                if wake_kitty {
+                    self.wake_pane(pane);
+                }
+            }
+            let (
+                events,
+                pending_attach,
+                quiet,
+                has_agent_subs,
+                stale_seal,
+                stale_persist,
+                wake_kitty_after,
+                snap_lens_epoch,
+            ) = {
                 let mut st = pane.state.lock();
+                if !slice.is_empty() {
+                    st.note_activity();
+                }
                 st.output_pgrp = group;
+                let quiet = st.is_hidden();
+                let lens_enabled = !quiet && self.config.read().terminal.command_lenses;
+                st.term.set_lens_capture_enabled(lens_enabled);
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
+                let (stale_seal, stale_persist, cleared_surviving_blocks) =
+                    if st.term.take_scrollback_cleared() {
+                        pane.lens_epoch.fetch_add(1, Ordering::Release);
+                        let surviving = st.term.command_block_ids();
+                        // Serialize invalidation and clear notice ordering under pane.state
+                        // (`pane.state -> lenses_notice_lock -> lenses`); file removal stays outside.
+                        self.retain_pane_lenses(pane.id, &surviving);
+                        (
+                            st.take_suspended_file(),
+                            st.take_persisted_scrollback(),
+                            Some(surviving),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                    && st.term.has_kitty_graphics();
                 update_carry(&mut st.forwarded_carry, &data);
-                st.ring.push_output(&data);
-                let pending_attach = if !st.subscribers.is_empty() {
+                if !data.is_empty() {
+                    st.ring.push_output(&data);
+                }
+                let password_mode = st.info.password_input || st.pty.password_mode();
+                st.replay.push_output(&data, password_mode);
+                let pending_attach = if !quiet && !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
                 } else {
                     None
                 };
+                let has_agent_subs = !quiet && !slice.is_empty() && !st.agent_subscribers.is_empty();
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
-                (st.term.drain_events(), pending_attach)
+                let snap_lens_epoch = pane.lens_epoch.load(Ordering::Acquire);
+                let (mut events, writes) = st.term.drain_events_with_root_writes();
+                if let Some(ref surviving) = cleared_surviving_blocks {
+                    events.retain(|ev| match ev {
+                        TermEvent::CommandLensReady(snap) => surviving.contains(&snap.block_id),
+                        _ => true,
+                    });
+                }
+                (
+                    (events, writes),
+                    pending_attach,
+                    quiet,
+                    has_agent_subs,
+                    stale_seal,
+                    stale_persist,
+                    wake_kitty_after,
+                    snap_lens_epoch,
+                )
             };
+            if stale_seal.is_some() {
+                self.remove_sealed_file(stale_seal);
+            }
+            if stale_persist.is_some() {
+                self.remove_persistent_sealed_file(stale_persist);
+                self.session_dirty.store(true, Ordering::Relaxed);
+            }
+            if wake_kitty_after {
+                self.wake_pane(pane);
+            }
             if let Some(pending) = pending_attach {
                 pending.commit();
             }
             pane.pipe.finish_slice(slice.len());
-            if !slice.is_empty() {
+            if has_agent_subs {
+                self.maybe_wake_agent_stream_from_pty(pane);
+            }
+            if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
-            self.handle_term_events(pane, events);
+            self.handle_term_events(pane, events, snap_lens_epoch);
         }
     }
 
@@ -766,18 +1117,41 @@ impl Daemon {
         }
     }
 
-    pub(super) fn handle_term_events(&self, pane: &Arc<Pane>, events: Vec<TermEvent>) {
+    pub(super) fn handle_term_events(
+        &self,
+        pane: &Arc<Pane>,
+        (events, root_writes): (Vec<TermEvent>, Vec<bool>),
+        snap_lens_epoch: u64,
+    ) {
+        let mut root_writes = root_writes.into_iter();
         if events.is_empty() {
             return;
         }
-        let (cfg, configured_shell) = {
+        let (cfg, configured_shell, resume_mode, resume_rules, has_resume) = {
             let c = self.config.read();
-            let shell = events
+            let has_resume = events
                 .iter()
-                .any(|e| matches!(e, TermEvent::ProgramResume { .. }))
+                .any(|e| matches!(e, TermEvent::ProgramResume { .. }));
+            let shell = has_resume
                 .then(|| c.terminal.shell.as_ref().and_then(|s| s.first()).cloned())
                 .flatten();
-            (c.notifications.clone(), shell)
+            let rules = if has_resume {
+                c.resume_rules()
+            } else {
+                Vec::new()
+            };
+            (
+                c.notifications.clone(),
+                shell,
+                c.session.resume_programs,
+                rules,
+                has_resume,
+            )
+        };
+        let trusted_shells = if has_resume {
+            program_resume::PaneContext::resolve_trusted_shells(configured_shell.as_deref())
+        } else {
+            Vec::new()
         };
         enum TermBroadcast {
             Event(Box<Outgoing>),
@@ -788,44 +1162,73 @@ impl Daemon {
         let mut resume_changed = false;
         let mut outgoing: Vec<TermBroadcast> = Vec::new();
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
-        {
-            let mut st = pane.state.lock();
+        let quiet = {
+            let mut guard = Some(pane.state.lock());
             for ev in events {
+                let quiet = guard
+                    .get_or_insert_with(|| pane.state.lock())
+                    .is_hidden();
                 match ev {
-                    TermEvent::PtyWrite(b) => pane.write(b),
+                    TermEvent::PtyWrite(b) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if !st.closed {
+                            pane.write(b);
+                        }
+                    }
                     TermEvent::Title(_) => {
-                        let next_shell = raw_shell_title(&st);
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        let next_shell = raw_shell_title(st);
                         if next_shell != st.shell_title {
                             st.shell_title = next_shell;
                             shell_title_changed = true;
                         }
                         // Through `pane_title`: an agent's session topic stays put while the
                         // agent repaints its own title ("◑ Fix login bug") with every frame.
-                        let title = pane_title(&st, st.info.foreground.as_ref());
+                        let title = pane_title(st, st.info.foreground.as_ref());
                         if title != st.info.title {
                             st.info.title = title;
                             info_changed = true;
                         }
                     }
-                    TermEvent::Bell => outgoing.push(TermBroadcast::Event(Box::new(
-                        Outgoing::from(Event::Bell { pane: pane.id }),
-                    ))),
-                    TermEvent::ClipboardStore(text) => {
-                        outgoing.push(TermBroadcast::ClipboardCopy(text));
-                    }
-                    TermEvent::ClipboardLoad => match self.clipboard_ui(pane.id) {
-                        Ok(ui) => {
-                            st.pending_osc52_read = Some(ui.id);
-                            direct_events.push((ui, Event::ClipboardRequest { pane: pane.id }));
+                    TermEvent::Bell => {
+                        if !quiet {
+                            outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                                Event::Bell { pane: pane.id },
+                            ))));
                         }
-                        Err(_) => {
+                    }
+                    TermEvent::ClipboardStore(text) => {
+                        if !quiet {
+                            outgoing.push(TermBroadcast::ClipboardCopy(text));
+                        }
+                    }
+                    TermEvent::ClipboardLoad => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if quiet {
                             st.pending_osc52_read = None;
                             st.term.clear_clipboard_load();
+                        } else {
+                            match self.clipboard_ui(pane.id) {
+                                Ok(ui) => {
+                                    st.pending_osc52_read = Some(ui.id);
+                                    direct_events
+                                        .push((ui, Event::ClipboardRequest { pane: pane.id }));
+                                }
+                                Err(_) => {
+                                    st.pending_osc52_read = None;
+                                    st.term.clear_clipboard_load();
+                                }
+                            }
                         }
-                    },
+                    }
                     TermEvent::Notify { title, body } => {
-                        st.agent.flag_attention();
-                        if cfg.enabled && cfg.program_notifications {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        let group = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
+                        let st = &mut **st;
+                        st.agent.flag_attention(group, &title, &body);
+                        st.agent
+                            .resolve_codex_preview(st.agent.program_root_pgrp, &st.info.programs);
+                        if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
                                 st.agent
                                     .state()
@@ -846,14 +1249,16 @@ impl Daemon {
                         }
                     }
                     TermEvent::Cwd(d) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.shell_integration_seen = true;
                         if st.osc_cwd.as_deref() != Some(&d) {
                             st.osc_cwd = Some(d.clone());
-                            st.info.cwd = Some(d);
+                            agents::update_pane_cwd(st, d);
                             info_changed = true;
                         }
                     }
                     TermEvent::PromptStart => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.shell_integration_seen = true;
                         if !st.info.at_prompt {
                             st.info.at_prompt = true;
@@ -879,59 +1284,83 @@ impl Daemon {
                         }
                     }
                     TermEvent::CommandStart => {
-                        self.ports.poke();
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if !quiet {
+                            self.ports.poke();
+                        }
                         st.info.at_prompt = false;
                         st.command_started = Some(Instant::now());
                         info_changed = true;
                     }
-                    TermEvent::CommandLine(c) => st.command_line = Some(c),
+                    TermEvent::CommandLine(c) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        st.command_line = Some(c);
+                    }
                     TermEvent::CommandFinished(code) => {
-                        self.ports.poke();
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if !quiet {
+                            self.ports.poke();
+                        }
                         st.info.last_exit_status = code;
                         info_changed = true;
                         let started = st.command_started.take();
-                        if let Some(start) = started {
-                            let secs = cfg.command_finished_secs;
-                            if cfg.enabled
-                                && secs > 0
-                                && start.elapsed() >= Duration::from_secs(secs)
-                            {
-                                // Only the command's name: its arguments can hold secrets.
-                                let what = st
-                                    .command_line
-                                    .as_deref()
-                                    .and_then(command_name)
-                                    .unwrap_or("Command");
-                                let status = match code {
-                                    Some(0) | None => "finished".to_owned(),
-                                    Some(c) => format!("failed (exit {c})"),
-                                };
-                                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                                    Event::Notify {
-                                        pane: pane.id,
-                                        title: format!("{what} {status}"),
-                                        body: format!("after {}s", start.elapsed().as_secs()),
-                                        permission: None,
-                                        sound: None,
-                                    },
-                                ))));
+                        if !quiet {
+                            if let Some(start) = started {
+                                let secs = cfg.command_finished_secs;
+                                if cfg.enabled
+                                    && secs > 0
+                                    && start.elapsed() >= Duration::from_secs(secs)
+                                {
+                                    // Only the command's name: its arguments can hold secrets.
+                                    let what = st
+                                        .command_line
+                                        .as_deref()
+                                        .and_then(command_name)
+                                        .unwrap_or("Command");
+                                    let status = match code {
+                                        Some(0) | None => "finished".to_owned(),
+                                        Some(c) => format!("failed (exit {c})"),
+                                    };
+                                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                                        Event::Notify {
+                                            pane: pane.id,
+                                            title: format!("{what} {status}"),
+                                            body: format!("after {}s", start.elapsed().as_secs()),
+                                            permission: None,
+                                            sound: None,
+                                        },
+                                    ))));
+                                }
                             }
+                            let secs = started.map_or(0, |s| s.elapsed().as_secs());
+                            // The command line goes to the user's own hooks only: it may hold a
+                            // secret typed as an argument.
+                            self.emit_with_private(
+                                HookEvent::CommandFinished.name(),
+                                Some(&st.info),
+                                serde_json::json!({
+                                    "exit_code": code,
+                                    "duration_secs": secs,
+                                }),
+                                serde_json::json!({ "command": st.command_line }),
+                            );
                         }
-                        let secs = started.map_or(0, |s| s.elapsed().as_secs());
-                        // The command line goes to the user's own hooks only: it may hold a
-                        // secret typed as an argument.
-                        self.emit_with_private(
-                            HookEvent::CommandFinished.name(),
-                            Some(&st.info),
-                            serde_json::json!({
-                                "exit_code": code,
-                                "duration_secs": secs,
-                            }),
-                            serde_json::json!({ "command": st.command_line }),
-                        );
                         st.command_line = None;
                     }
+                    TermEvent::CommandLensReady(snap) => {
+                        if quiet || !self.config.read().terminal.command_lenses {
+                            continue;
+                        }
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        if st.last_lens_block_id == Some(snap.block_id) {
+                            continue;
+                        }
+                        st.last_lens_block_id = Some(snap.block_id);
+                        drop(guard.take());
+                        self.evaluate_command_lens(pane, snap_lens_epoch, *snap);
+                    }
                     TermEvent::Progress(p) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.osc_progress = p;
                         st.info.progress =
                             p.or_else(|| crate::agents::program::progress(&st.info.programs));
@@ -940,68 +1369,104 @@ impl Daemon {
                     // Each report in turn: a request answered within the same read still
                     // notifies.
                     TermEvent::ProgramStatus(records) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         // Whose report: the group in the foreground when its bytes were read.
                         st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
-                        outgoing.extend(
-                            self.sync_programs(pane.id, &mut st, records)
-                                .into_iter()
-                                .map(|ev| TermBroadcast::Event(Box::new(ev))),
-                        );
+                        if root_writes.next() == Some(true) {
+                            st.agent.program_root_pgrp = st.programs_pgrp;
+                        }
+                        if quiet {
+                            self.apply_programs(st, records);
+                        } else {
+                            outgoing.extend(
+                                self.sync_programs(pane.id, st, records)
+                                    .into_iter()
+                                    .map(|ev| TermBroadcast::Event(Box::new(ev))),
+                            );
+                        }
                         info_changed = true;
                     }
                     TermEvent::ProgramResume { body, total_len } => {
-                        let ctx = program_resume::PaneContext {
-                            leader: st.pty.live_leader(),
-                            tty_rdev: st.pty.slave_rdev(),
-                            tty_session: st.pty.terminal_session(),
-                            // Who is in front when the report's bytes were read.
-                            foreground_pgrp: st.output_pgrp.or_else(|| st.pty.foreground_pgrp()),
-                            has_explicit_command: st.command.is_some(),
-                            trusted_shells: program_resume::PaneContext::resolve_trusted_shells(
-                                configured_shell.as_deref(),
-                            ),
+                        let snap = {
+                            let st = guard.get_or_insert_with(|| pane.state.lock());
+                            if st.closed {
+                                None
+                            } else {
+                                let ctx = program_resume::PaneContext {
+                                    leader: st.pty.live_leader(),
+                                    tty_rdev: st.pty.slave_rdev(),
+                                    tty_session: st.pty.terminal_session(),
+                                    // Who is in front when the report's bytes were read.
+                                    foreground_pgrp: st
+                                        .output_pgrp
+                                        .or_else(|| st.pty.foreground_pgrp()),
+                                    has_explicit_command: st.command.is_some(),
+                                    trusted_shells: trusted_shells.clone(),
+                                };
+                                st.resume.prepare_report_snapshot(ctx)
+                            }
                         };
-                        if st.resume.handle_report(&body, total_len, &ctx) {
-                            resume_changed = true;
+                        // Drop `pane.state.lock()` before `/proc`/`sysctl`/filesystem inspection.
+                        drop(guard.take());
+                        if let Some(snap) = snap {
+                            let prepared =
+                                program_resume::ProgramResumeState::evaluate_report_unlocked(
+                                    &body,
+                                    total_len,
+                                    &snap,
+                                    resume_mode,
+                                    &resume_rules,
+                                );
+                            let st = guard.get_or_insert_with(|| pane.state.lock());
+                            if !st.closed
+                                && st.resume.apply_prepared_report(prepared)
+                                && !st.is_hidden()
+                            {
+                                resume_changed = true;
+                            }
                         }
                     }
                     // Subscribers run their own copy of the terminal and free images there.
                     TermEvent::ImageFreed(_) => {}
                 }
             }
-            if info_changed {
-                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(&mut st))));
-            } else if shell_title_changed
-                && st.info.agent.is_none()
-                && st.shell_title != st.last_broadcast_shell_title
-            {
-                st.last_broadcast_shell_title = st.shell_title.clone();
-                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                    Event::PaneTitles(thurm_proto::PaneTitles::from_info(
-                        st.info.clone(),
-                        st.shell_title.clone(),
-                    )),
-                ))));
-            }
-            for item in outgoing {
-                match item {
-                    TermBroadcast::Event(ev) => self.broadcast_outgoing(*ev, true),
-                    TermBroadcast::ClipboardCopy(text) => self.broadcast_clipboard_copy(pane, text),
+            let st = guard.get_or_insert_with(|| pane.state.lock());
+            let quiet = st.is_hidden();
+            if !quiet {
+                if info_changed {
+                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(st))));
+                } else if shell_title_changed
+                    && st.info.agent.is_none()
+                    && st.shell_title != st.last_broadcast_shell_title
+                {
+                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_titles(st))));
+                }
+                for item in outgoing {
+                    match item {
+                        TermBroadcast::Event(ev) => self.broadcast_outgoing(*ev, true),
+                        TermBroadcast::ClipboardCopy(text) => {
+                            self.broadcast_clipboard_copy(pane, text)
+                        }
+                    }
                 }
             }
+            quiet
+        };
+        if !quiet {
+            for (ui, ev) in direct_events {
+                ui.send(ServerMessage::Event(ev));
+            }
+            if resume_changed
+                && self.config.read().session.resume_programs
+                    != thurm_config::ResumeProgramsMode::Off
+            {
+                // Spec SHOULD: save each resume record and each removal when it happens. The
+                // monitor does it within a tick, so this thread never waits on the disk.
+                self.session_dirty.store(true, Ordering::Relaxed);
+                self.resume_save_due.store(true, Ordering::Relaxed);
+            }
+            self.state_notify.notify();
         }
-        for (ui, ev) in direct_events {
-            ui.send(ServerMessage::Event(ev));
-        }
-        if resume_changed
-            && self.config.read().session.resume_programs != thurm_config::ResumeProgramsMode::Off
-        {
-            // Spec SHOULD: save each resume record and each removal when it happens. The
-            // monitor does it within a tick, so this thread never waits on the disk.
-            self.session_dirty.store(true, Ordering::Relaxed);
-            self.resume_save_due.store(true, Ordering::Relaxed);
-        }
-        self.state_notify.notify();
     }
 
     pub(super) fn pane_exited(&self, pane: &Arc<Pane>) {
@@ -1019,18 +1484,26 @@ impl Daemon {
             log::info!("pane {} ended with the daemon", pane.id);
             return;
         }
-        let (hold, info, closed) = {
+        let (hold, info, closed, quarantined, restoring, unwatch_token) = {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
-            // Closed explicitly: a PaneInfo or a notification now would bring the pane back to
-            // clients that already dropped it.
-            if st.term.program_exited() && !st.closed {
+            st.nvim_owner = None;
+            self.pty_wake_scheduler.cancel(pane.id);
+            let unwatch_token = pane.watch_lifecycle.retire();
+            let quiet = st.is_hidden();
+            // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
+            // pane back to clients that already dropped it or race with restore finalization.
+            if st.term.program_exited() {
                 let records = st.term.program_status();
-                let events = self.sync_programs(pane.id, &mut st, records);
-                self.broadcast_pane_info(&mut st, false);
-                for ev in events {
-                    self.broadcast_outgoing(ev, true);
+                if quiet {
+                    self.apply_programs(&mut st, records);
+                } else {
+                    let events = self.sync_programs(pane.id, &mut st, records);
+                    self.broadcast_pane_info(&mut st, false);
+                    for ev in events {
+                        self.broadcast_outgoing(ev, true);
+                    }
                 }
             }
             if st.hold {
@@ -1038,6 +1511,8 @@ impl Daemon {
                     Some(c) => format!("\r\n\x1b[2m[process exited with code {c}]\x1b[0m"),
                     None => "\r\n\x1b[2m[process exited]\x1b[0m".to_owned(),
                 };
+                st.note_activity();
+                st.cancel_suspending();
                 st.term.print(&msg);
                 st.invalidate_ring();
             }
@@ -1046,28 +1521,45 @@ impl Daemon {
             // A held pane outlives its process, not its agent: its state would hold the badge
             // and the agent lists with nothing left to answer. The title stays what it was at
             // the exit (the session's topic, say), not what the agent last set on the terminal.
-            if st.hold && !st.closed && st.info.agent.is_some() {
+            if st.hold && st.info.agent.is_some() {
                 st.agent = AgentTracker::default();
                 st.info.agent = None;
-                self.broadcast_pane_info(&mut st, false);
+                if !quiet {
+                    self.broadcast_pane_info(&mut st, false);
+                }
             }
-            (st.hold, info, st.closed)
+            (
+                st.hold,
+                info,
+                st.closed,
+                st.quarantined,
+                st.restoring,
+                unwatch_token,
+            )
         };
-        // A close that took the pane out of the map may not have taken its lock yet.
-        if closed || self.pane(pane.id).is_none() {
-            // Closed explicitly; ClosePane already notified clients.
+        self.transcript_watcher.unwatch(pane.id, &unwatch_token);
+        if quarantined {
+            if !hold && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
+                self.finalize_quarantined_pane(p);
+            }
+            return;
+        }
+        // A close that took the pane out of the map may not have taken its lock yet, or `undo_close`
+        // is mid-restore (Step 3 will detect `!alive && !hold` and finalize cleanly).
+        if closed || restoring || self.pane(pane.id).is_none() {
+            // Closed explicitly or mid-restore; ClosePane/undo_close handles teardown.
             return;
         }
         log::info!("pane {} exited ({code:?})", pane.id);
+        self.acp.close_pane_and_notify(self, pane.id);
         self.emit(
             HookEvent::PaneExited.name(),
             Some(&info),
             serde_json::json!({ "exit_code": code }),
         );
+        self.prune_expired_just_exited();
         {
-            let mut recent = self.just_exited.lock();
-            recent.retain(|(_, at)| at.elapsed() < TEARDOWN_GRACE);
-            recent.push((pane.clone(), Instant::now()));
+            self.just_exited.lock().push((pane.clone(), Instant::now()));
         }
         self.broadcast(
             Event::PaneExited {
@@ -1078,12 +1570,64 @@ impl Daemon {
         );
         if hold {
         } else {
+            // When persistent encrypted scrollback is active, keep both ephemeral `Suspended` and
+            // `persisted_scrollback` intact while inside `just_exited` so a concurrent SIGTERM
+            // within `TEARDOWN_GRACE` can still wake/persist full scrollback. Otherwise unlink now.
+            let defer_seal_cleanup =
+                self.stopping.load(Ordering::Relaxed) || self.persistent_seal.lock().is_some();
+            if !defer_seal_cleanup {
+                let (stale_seal, stale_persist) = {
+                    let mut st = pane.state.lock();
+                    (st.take_suspended_file(), st.take_persisted_scrollback())
+                };
+                self.remove_sealed_file(stale_seal);
+                self.remove_persistent_sealed_file(stale_persist);
+            }
+            pane.lens_closed.store(true, Ordering::Release);
+            pane.lens_quarantined.store(false, Ordering::Release);
+            pane.lens_epoch.fetch_add(1, Ordering::Release);
             self.panes.lock().remove(&pane.id);
+            self.idempotency.invalidate_pane(pane.id);
             pane.clip_spool.lock().clear();
             self.session_dirty.store(true, Ordering::Relaxed);
             self.broadcast(Event::PaneClosed { pane: pane.id }, false);
+            if !self.stopping.load(Ordering::Relaxed) {
+                self.remove_pane_todo(pane.id);
+                self.clear_pane_lenses(pane.id);
+            }
         }
         self.state_notify.notify();
+    }
+
+    pub(super) fn prune_expired_just_exited(&self) {
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let expired: Vec<Arc<Pane>> = {
+            let mut recent = self.just_exited.lock();
+            let mut expired = Vec::new();
+            let mut i = 0;
+            while i < recent.len() {
+                if recent[i].1.elapsed() >= TEARDOWN_GRACE {
+                    expired.push(recent.swap_remove(i).0);
+                } else {
+                    i += 1;
+                }
+            }
+            expired
+        };
+        for p in expired {
+            let (stale_seal, stale_persist) = {
+                let mut st = p.state.lock();
+                if st.info.alive || st.hold {
+                    (None, None)
+                } else {
+                    (st.take_suspended_file(), st.take_persisted_scrollback())
+                }
+            };
+            self.remove_sealed_file(stale_seal);
+            self.remove_persistent_sealed_file(stale_persist);
+        }
     }
 
     /// Panes whose shell died within `TEARDOWN_GRACE` of a SIGTERM/SIGINT: part of the
@@ -1105,27 +1649,67 @@ impl Daemon {
         let Some(pane) = self.panes.lock().remove(&id) else {
             return false;
         };
-        self.just_exited.lock().retain(|(p, _)| p.id != id);
-        self.resume_tickets.lock().retain(|t| t.pane != id);
-        self.session_dirty.store(true, Ordering::Relaxed);
-        // Under the pane's lock, as `pane_exited` broadcasts: its exit's PaneInfo comes before
-        // PaneClosed or not at all.
-        let mut st = pane.state.lock();
-        st.closed = true;
-        st.pty.hangup();
-        drop(st);
-        pane.clip_spool.lock().clear();
-        self.broadcast(Event::PaneClosed { pane: id }, false);
-        self.state_notify.notify();
-        // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save
-        // on the monitor's next tick covers every pane of a closed tab.
-        self.resume_save_due.store(true, Ordering::Relaxed);
+        self.finish_immediate_close(pane);
         true
     }
 
     pub(super) fn hangup_all_panes(&self) {
         for pane in self.all_panes() {
             pane.state.lock().pty.hangup();
+        }
+    }
+
+    /// Serializes final client liveness + pane availability check, upload commit/publication, and
+    /// PTY paste under a single `client.exit` guard so `remove_client` cannot race between
+    /// preflight, commit gate, and paste.
+    pub(crate) fn commit_and_paste_for<T>(
+        &self,
+        client: u64,
+        pane: PaneId,
+        commit: impl FnOnce() -> CommitAction<T>,
+    ) -> CommitAndPasteOutcome<T> {
+        let gone = || "the app sending the files went away".to_owned();
+        let Some(asker) = self.clients.lock().get(&client).cloned() else {
+            return CommitAndPasteOutcome::PreflightFailed(gone());
+        };
+        let _exit = asker.exit.lock();
+        if asker.gone.load(Ordering::SeqCst) {
+            return CommitAndPasteOutcome::PreflightFailed(gone());
+        }
+        let preflight = self.with_input_pane(client, pane, |_, st| {
+            if !st.info.alive {
+                return Err("This terminal has closed.".to_owned());
+            }
+            Ok(())
+        });
+        match preflight {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => return CommitAndPasteOutcome::PreflightFailed(e),
+        }
+        match commit() {
+            CommitAction::Aborted => CommitAndPasteOutcome::AbortedBeforeCommit,
+            CommitAction::Failed { error, published } => {
+                CommitAndPasteOutcome::FailedAfterCommit { error, published }
+            }
+            CommitAction::Paste {
+                value,
+                published,
+                text,
+            } => {
+                let pasted = self.with_awake_input_pane(client, pane, |p, st| {
+                    if !st.info.alive {
+                        return Err("This terminal has closed.".to_owned());
+                    }
+                    self.paste_text(&asker, pane, p, st, &text);
+                    Ok(())
+                });
+                match pasted {
+                    Ok(Ok(())) => CommitAndPasteOutcome::Pasted(value),
+                    Ok(Err(error)) | Err(error) => {
+                        CommitAndPasteOutcome::FailedAfterCommit { error, published }
+                    }
+                }
+            }
         }
     }
 
@@ -1153,7 +1737,7 @@ impl Daemon {
             return Err(gone());
         }
         between();
-        self.with_input_pane(client, pane, |p, st| {
+        self.with_awake_input_pane(client, pane, |p, st| {
             // A program that ended while its files came has nothing to type them to.
             if !st.info.alive {
                 return Err("This terminal has closed.".to_owned());
@@ -1184,9 +1768,42 @@ impl Daemon {
         self.acknowledge_programs(pane, st);
         if !text.is_empty() {
             self.pane_read(pane);
+            p.write_user_input(st.term.paste(text));
         }
-        p.write(st.term.paste(text));
     }
+}
+
+/// Decision returned by the commit callback passed to [`Daemon::commit_and_paste_for`].
+pub(crate) enum CommitAction<T> {
+    /// Batch was aborted before publication (for example, cancelled at the commit gate).
+    Aborted,
+    /// Roots were published and quoted; paste `text` into the pane and return `value`.
+    Paste {
+        value: T,
+        published: Vec<String>,
+        text: String,
+    },
+    /// Publication or quoting failed after entering commit.
+    Failed {
+        error: String,
+        published: Vec<String>,
+    },
+}
+
+/// Outcome of [`Daemon::commit_and_paste_for`].
+pub(crate) enum CommitAndPasteOutcome<T> {
+    /// Preflight failed before the commit callback ran (sender departed, pane closed, or input
+    /// held by another attached client). Nothing was published.
+    PreflightFailed(String),
+    /// The commit callback aborted cleanly before publication.
+    AbortedBeforeCommit,
+    /// The commit callback published roots and the daemon pasted the resulting paths.
+    Pasted(T),
+    /// Publication, quoting, or final paste failed after entering commit.
+    FailedAfterCommit {
+        error: String,
+        published: Vec<String>,
+    },
 }
 
 /// Keeps the unterminated end of the output parsed so far in `carry`, given the next `slice`.
@@ -1216,6 +1833,104 @@ pub(super) fn shell_token() -> anyhow::Result<String> {
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .map_err(|e| anyhow::anyhow!("no random source for the shell token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Generates a non-reused 128-bit per-pane session identifier (32 lowercase hex chars)
+/// using OS cryptographic randomness (`getrandom(2)` on Linux, `getentropy(2)` on other Unix
+/// platforms, falling back to `/dev/urandom` if the kernel call fails, and failing closed if both
+/// OS randomness sources fail — never falling back to guessable time/PID/counter inputs).
+pub(super) fn generate_pane_uid() -> anyhow::Result<String> {
+    generate_pane_uid_with(fill_os_random)
+}
+
+fn fill_os_random(buf: &mut [u8]) -> std::io::Result<()> {
+    fill_os_random_with(buf, fill_kernel_random, fill_urandom)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn fill_getrandom_with(
+    buf: &mut [u8],
+    mut getrandom_fn: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let rest = &mut buf[filled..];
+        match getrandom_fn(rest) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "getrandom returned 0 bytes",
+                ));
+            }
+            Ok(n) if n > rest.len() => {
+                return Err(std::io::Error::other(
+                    "getrandom returned more bytes than requested",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn fill_kernel_random(buf: &mut [u8]) -> std::io::Result<()> {
+    fill_getrandom_with(buf, |rest| {
+        // SAFETY: `rest` is a valid writable slice; `libc::getrandom` writes at most `rest.len()`
+        // bytes into it and returns the byte count written or -1 with `errno` set.
+        let n = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if n < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(usize::try_from(n).expect("non-negative getrandom return fits usize"))
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_kernel_random(buf: &mut [u8]) -> std::io::Result<()> {
+    for chunk in buf.chunks_mut(256) {
+        // SAFETY: `libc::getentropy` fills `chunk` (1..=256 bytes) with kernel CSPRNG output.
+        let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn fill_urandom(buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+pub(super) fn fill_os_random_with(
+    buf: &mut [u8],
+    primary: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+    fallback: impl FnOnce(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match primary(buf) {
+        Ok(()) => Ok(()),
+        Err(primary_err) => fallback(buf).map_err(|fallback_err| {
+            std::io::Error::new(
+                fallback_err.kind(),
+                format!(
+                    "kernel CSPRNG failed ({primary_err}); /dev/urandom failed ({fallback_err})"
+                ),
+            )
+        }),
+    }
+}
+
+pub(super) fn generate_pane_uid_with(
+    mut fill: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("no OS random source for pane identity: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -1432,5 +2147,166 @@ pub(super) fn ensure_hooks(command: Option<&[String]>) {
         Ok(true) => log::info!("installed {} hooks in {}", agent.name, path.display()),
         Ok(false) => {}
         Err(e) => log::warn!("{} hooks: {e}", agent.name),
+    }
+}
+
+/// Pure outcome of the 40 ms PTY-output coalescing window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PtyWakeDecision {
+    Immediate,
+    DeferMs(u64),
+}
+
+struct PtyWakeInner {
+    pending: HashMap<PaneId, Instant>,
+    shutdown: bool,
+}
+
+/// Bounded single-thread trailing timer for PTY bursts suppressed within the 40 ms window.
+/// Spawns lazily on the first suppressed chunk and exits cleanly on daemon shutdown.
+pub(super) struct PtyWakeScheduler {
+    inner: Mutex<PtyWakeInner>,
+    cv: parking_lot::Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    on_wake: Arc<dyn Fn(PaneId) + Send + Sync>,
+}
+
+impl PtyWakeScheduler {
+    const MAX_PENDING_PANES: usize = 512;
+
+    pub(super) fn new(on_wake: Arc<dyn Fn(PaneId) + Send + Sync>) -> Self {
+        Self {
+            inner: Mutex::new(PtyWakeInner {
+                pending: HashMap::new(),
+                shutdown: false,
+            }),
+            cv: parking_lot::Condvar::new(),
+            thread: Mutex::new(None),
+            on_wake,
+        }
+    }
+
+    pub(super) fn schedule_trailing(self: &Arc<Self>, pane: PaneId, fire_at: Instant) {
+        let should_spawn = {
+            let mut inner = self.inner.lock();
+            if inner.shutdown {
+                return;
+            }
+            if let Some(existing) = inner.pending.get_mut(&pane) {
+                if fire_at < *existing {
+                    *existing = fire_at;
+                    self.cv.notify_one();
+                }
+                false
+            } else {
+                if inner.pending.len() >= Self::MAX_PENDING_PANES {
+                    return;
+                }
+                inner.pending.insert(pane, fire_at);
+                self.cv.notify_one();
+                true
+            }
+        };
+        if should_spawn {
+            self.ensure_started();
+        }
+    }
+
+    pub(super) fn cancel(&self, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        if inner.pending.remove(&pane).is_some() {
+            self.cv.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending(&self, pane: PaneId) -> bool {
+        self.inner.lock().pending.contains_key(&pane)
+    }
+
+    pub(super) fn shutdown(&self) {
+        {
+            let mut inner = self.inner.lock();
+            inner.shutdown = true;
+            inner.pending.clear();
+            self.cv.notify_all();
+        }
+        let handle = self.thread.lock().take();
+        if let Some(h) = handle
+            && h.thread().id() != std::thread::current().id()
+        {
+            let _ = h.join();
+        }
+    }
+
+    fn ensure_started(self: &Arc<Self>) {
+        let mut guard = self.thread.lock();
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        if let Some(dead) = guard.take()
+            && dead.thread().id() != std::thread::current().id()
+        {
+            let _ = dead.join();
+        }
+        if self.inner.lock().shutdown {
+            return;
+        }
+        let sched = Arc::clone(self);
+        match std::thread::Builder::new()
+            .name("pty-wake-timer".into())
+            .spawn(move || sched.run())
+        {
+            Ok(handle) => *guard = Some(handle),
+            Err(e) => {
+                log::warn!("pty wake timer: failed to spawn thread: {e}");
+                self.inner.lock().pending.clear();
+            }
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let due: Vec<PaneId> = {
+                let mut inner = self.inner.lock();
+                loop {
+                    if inner.shutdown {
+                        return;
+                    }
+                    let next = inner.pending.values().copied().min();
+                    match next {
+                        None => {
+                            self.cv.wait(&mut inner);
+                        }
+                        Some(at) => {
+                            let now = Instant::now();
+                            if at > now {
+                                self.cv.wait_until(&mut inner, at);
+                                continue;
+                            }
+                            let mut ready = Vec::new();
+                            inner.pending.retain(|&pid, &mut deadline| {
+                                if deadline <= now {
+                                    ready.push(pid);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            break ready;
+                        }
+                    }
+                }
+            };
+            for pid in due {
+                (self.on_wake)(pid);
+            }
+        }
+    }
+}
+
+impl Drop for PtyWakeScheduler {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

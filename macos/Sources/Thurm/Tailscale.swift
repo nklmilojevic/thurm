@@ -281,59 +281,81 @@ struct TailscaleRows: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore
     @ObservedObject private var service = TailscaleService.shared
+    @Environment(\.settingsTheme) private var theme
     @State private var confirmingSignOut = false
 
     var body: some View {
-        SettingRow(item: item, store: store)
-        if let reason = service.unavailable {
-            Text(reason)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        } else if let s = service.status {
-            statusRows(s)
-        }
-        if let failure = service.failure {
-            Label {
-                Text(failure)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+        VStack(alignment: .leading, spacing: 0) {
+            SettingRow(item: item, store: store)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            if let reason = service.unavailable {
+                insetDivider
+                Text(reason)
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.secondaryText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            } else if let s = service.status {
+                statusRows(s)
             }
-            .font(.callout)
+            if let failure = service.failure {
+                insetDivider
+                Label {
+                    Text(failure)
+                        .foregroundStyle(theme.primaryText)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(theme.warningOnSoft)
+                }
+                .font(.system(size: 13))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
         }
     }
 
+    private var insetDivider: some View {
+        ThemedHairline()
+            .padding(.leading, 14)
+    }
+
     @ViewBuilder private func statusRows(_ s: TailscaleStatus) -> some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                if let busy = service.busy {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(busy)
-                        .foregroundStyle(.secondary)
-                } else {
-                    buttons(s)
-                }
-            }
-        } label: {
+        insetDivider
+        HStack(spacing: 12) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(s.color)
+                    .fill(statusDotColor(s))
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(s.label)
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.primaryText)
                     if let detail = s.detail {
                         Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.secondaryText)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
+            Spacer(minLength: 12)
+            HStack(spacing: 8) {
+                if let busy = service.busy {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(busy)
+                        .foregroundStyle(theme.secondaryText)
+                } else {
+                    buttons(s)
+                }
+            }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .alert("Sign out of Tailscale?", isPresented: $confirmingSignOut) {
             Button("Sign Out", role: .destructive) { service.signOut() }
             Button("Cancel", role: .cancel) {}
@@ -341,10 +363,13 @@ struct TailscaleRows: View {
             Text("\(s.hostname) leaves your tailnet and your devices can no longer reach Thurm through it. "
                 + "Turning it back on asks you to sign in again.")
         }
+
         if let address = s.dnsName, s.state == "running" {
-            LabeledContent("Address") {
+            insetDivider
+            keyValueRow("Address") {
                 HStack(spacing: 8) {
                     Text(address)
+                        .foregroundStyle(theme.primaryText)
                         .textSelection(.enabled)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -352,6 +377,7 @@ struct TailscaleRows: View {
                         PasteboardCache.shared.writeString(address)
                     } label: {
                         Image(systemName: "doc.on.doc")
+                            .foregroundStyle(theme.secondaryText)
                     }
                     .buttonStyle(.borderless)
                     .help("Copy Tailscale Address")
@@ -359,38 +385,81 @@ struct TailscaleRows: View {
             }
         }
         if let account = s.account, s.state == "running" {
-            LabeledContent("Account", value: account)
+            insetDivider
+            keyValueRow("Account") {
+                Text(account).foregroundStyle(theme.primaryText)
+            }
         }
         if s.hasCustomControl {
-            LabeledContent("Coordination server", value: s.controlURL)
+            insetDivider
+            keyValueRow("Coordination server") {
+                Text(s.controlURL).foregroundStyle(theme.primaryText)
+            }
         }
         if s.https == "magic_dns_off" || s.https == "certs_off" {
-            LabeledContent {
+            insetDivider
+            HStack(spacing: 12) {
+                Text(s.https == "magic_dns_off"
+                     ? "Turn on MagicDNS on \(s.serverName) so the phone can reach this Mac by name."
+                     : "Turn on HTTPS certificates on \(s.serverName) so the phone can connect securely.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 12)
                 if !s.hasCustomControl {
                     Button("Open DNS Settings") {
                         NSWorkspace.shared.open(URL(string: "https://login.tailscale.com/admin/dns")!)
                     }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 }
-            } label: {
-                Text(s.https == "magic_dns_off"
-                     ? "Turn on MagicDNS on \(s.serverName) so the phone can reach this Mac by name."
-                     : "Turn on HTTPS certificates on \(s.serverName) so the phone can connect securely.")
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         ForEach(s.nodeURLs, id: \.self) { url in
-            LabeledContent("Plain address", value: url)
+            insetDivider
+            keyValueRow("Plain address") {
+                Text(url).foregroundStyle(theme.primaryText).textSelection(.enabled)
+            }
         }
         ForEach(s.hostURLs, id: \.self) { url in
-            LabeledContent("Through this Mac's Tailscale", value: url)
+            insetDivider
+            keyValueRow("Through this Mac's Tailscale") {
+                Text(url).foregroundStyle(theme.primaryText).textSelection(.enabled)
+            }
         }
         if let sock = s.serveSocket {
-            LabeledContent("For tailscale serve") {
+            insetDivider
+            keyValueRow("For tailscale serve") {
                 Text("tailscale serve --bg unix:\(sock)")
                     .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(theme.primaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                     .textSelection(.enabled)
             }
+        }
+    }
+
+    private func keyValueRow<Content: View>(_ label: String, @ViewBuilder value: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.system(size: 13))
+                .foregroundStyle(theme.secondaryText)
+            Spacer(minLength: 12)
+            value()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func statusDotColor(_ s: TailscaleStatus) -> Color {
+        switch s.state {
+        case "running": return s.https == "ready" ? theme.success : theme.warning
+        case "starting", "needs_login", "needs_machine_auth": return theme.warning
+        case "error": return theme.danger
+        default: return theme.tertiaryText
         }
     }
 
@@ -398,17 +467,20 @@ struct TailscaleRows: View {
         switch s.state {
         case "needs_login":
             Button(s.authURL == nil ? "Sign In\u{2026}" : "Open Sign-In Page") { service.signIn() }
+                .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
         case "needs_machine_auth":
             if !s.hasCustomControl {
                 Button("Open Machines") {
                     NSWorkspace.shared.open(URL(string: "https://login.tailscale.com/admin/machines")!)
                 }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
         default:
             EmptyView()
         }
         if s.canSignOut {
             Button("Sign Out\u{2026}") { confirmingSignOut = true }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
         }
     }
 }

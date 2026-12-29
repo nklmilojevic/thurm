@@ -129,7 +129,7 @@ enum AgentWall {
 extension SessionManager {
     /// The wall tab of `c`'s window, if one is up.
     func agentWallTab(near c: TerminalWindowController) -> TabItem? {
-        windowTabs(of: c).first { $0.wall != nil }
+        windowTabs(of: c).first { $0.wall != nil && $0.compareGroup == nil }
     }
 
     /// The wall tab's window controller, if one is up.
@@ -170,11 +170,11 @@ extension SessionManager {
     }
 
     private func gatherAgents(in c: TerminalWindowController) {
-        // Handoff tabs stay: closing one asks about its worktree.
+        // Handoff and Compare Arena tabs stay: closing one asks about its worktree(s).
         var taken: [(tab: TabItem, agents: [PaneKey])] = []
         var origins: [WallOrigin] = []
         let tabs = windowTabs(of: c).filter { !$0.isQuick }
-        for (i, t) in tabs.enumerated() where t.handoffID == nil {
+        for (i, t) in tabs.enumerated() where t.handoffID == nil && t.compareGroup == nil {
             let agents = t.content.paneIds.filter(runsAgent)
             guard !agents.isEmpty else { continue }
             taken.append((t, agents))
@@ -238,7 +238,7 @@ extension SessionManager {
         var tabs = windowTabs(of: host).filter { $0 !== wall && !$0.isQuick }
         let plan = AgentWall.returns(origins: origins, onWall: wall.content.paneIds,
                                      tabs: tabs.map(\.content.paneIds),
-                                     floating: tabs.map { Set($0.content.floating.map(\.pane)) })
+                                     floating: tabs.map { Set($0.content.floating.compactMap(\.pane)) })
         let existing = tabs
         let focused = wall.content.focusedPane
         wall.wall = nil
@@ -271,6 +271,8 @@ extension SessionManager {
                                 floating: r.floating, floatingHidden: tab.floatingHidden ?? false,
                                 title: tab.title)
                 t.pinned = tab.pinned ?? false
+                t.muted = tab.muted ?? false
+                t.unread = tab.unread ?? false
                 let insertIdx: Int
                 if at < tabs.count, let hostIdx = host.tabs.firstIndex(where: { $0 === tabs[at] }) {
                     insertIdx = hostIdx
@@ -286,6 +288,8 @@ extension SessionManager {
                                        floating: r.floating, floatingHidden: tab.floatingHidden)
                 t.workspaceID = host.workspaceID
                 t.pinned = tab.pinned ?? false
+                t.muted = tab.muted ?? false
+                t.unread = tab.unread ?? false
                 let anchor = at < tabs.count ? tabs[at].windowController : tabs.last?.windowController ?? host
                 if let w = t.window, let anchorWindow = anchor?.window {
                     w.setFrame(anchorWindow.frame, display: false)
@@ -314,7 +318,8 @@ extension SessionManager {
     /// back to its tab with the others. Not from a tab that already gave the wall agents: its
     /// layout there is already taken.
     func agentStarted(_ pane: PaneKey) {
-        guard let t = tab(for: pane), let c = t.windowController, !c.isQuick, t.wall == nil, t.handoffID == nil,
+        guard let t = tab(for: pane), let c = t.windowController, !c.isQuick,
+              t.wall == nil, t.handoffID == nil, t.compareGroup == nil,
               let wall = agentWallTab(near: c), var origins = wall.wall, !isWallOrigin(t) else { return }
         let tabs = windowTabs(of: c).filter { $0 !== wall && !$0.isQuick }
         let i = tabs.firstIndex { $0 === t } ?? tabs.count

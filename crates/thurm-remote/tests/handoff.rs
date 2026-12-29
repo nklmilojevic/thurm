@@ -436,3 +436,169 @@ fn walk_dirs(root: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .collect()
 }
+
+#[test]
+fn handoff_rejects_unsafe_git_configs_and_never_runs_hooks_or_fsmonitor() {
+    let f = Fixture::new("unsafe-git");
+    let marker = f.dir.join("pwned");
+    let hook_cmd = format!("touch {}", marker.display());
+
+    // 1. core.fsmonitor + core.hooksPath: `hardened_git` suppresses them, and `ensure_repo_safe`
+    // rejects local core.hooksPath.
+    git(&f.repo, &["config", "core.fsmonitor", &hook_cmd]);
+    git(&f.repo, &["config", "core.hooksPath", "/tmp/evil-hooks"]);
+    assert!(handoff::toplevel(&f.repo).is_err());
+    assert!(handoff::snapshot(&f.repo).is_err());
+    assert!(handoff::prepare(&f.host, &f.repo, None).is_err());
+    assert!(!marker.exists(), "fsmonitor/hooks executed!");
+
+    // 2. [include] pointing to filter.evil.clean
+    let f_inc = Fixture::new("unsafe-include");
+    let inc_marker = f_inc.dir.join("inc-pwned");
+    let inc_cfg = f_inc.dir.join("evil.cfg");
+    std::fs::write(
+        &inc_cfg,
+        format!("[filter \"evil\"]\n\tclean = touch {}\n", inc_marker.display()),
+    )
+    .unwrap();
+    std::fs::write(f_inc.repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+    git(&f_inc.repo, &["add", ".gitattributes"]);
+    git(&f_inc.repo, &["commit", "-q", "-m", "attrs"]);
+    git(
+        &f_inc.repo,
+        &["config", "include.path", inc_cfg.to_str().unwrap()],
+    );
+    assert!(handoff::prepare(&f_inc.host, &f_inc.repo, None).is_err());
+    assert!(!inc_marker.exists(), "[include] filter ran!");
+
+    // 3. [includeIf]
+    let f_incif = Fixture::new("unsafe-includeif");
+    let incif_cfg = f_incif.dir.join("incif.cfg");
+    std::fs::write(&incif_cfg, "[filter \"evil\"]\n\tclean = touch pwn\n").unwrap();
+    let canon = f_incif.repo.canonicalize().unwrap();
+    let key = format!("includeIf.gitdir:{}/.path", canon.display());
+    git(&f_incif.repo, &["config", &key, incif_cfg.to_str().unwrap()]);
+    assert!(handoff::snapshot(&f_incif.repo).is_err());
+
+    // 4. extensions.worktreeConfig
+    let f_wt = Fixture::new("unsafe-wtcfg");
+    git(&f_wt.repo, &["config", "core.repositoryformatversion", "1"]);
+    git(&f_wt.repo, &["config", "extensions.worktreeConfig", "true"]);
+    assert!(handoff::snapshot(&f_wt.repo).is_err());
+
+    // 5. core.attributesFile
+    let f_attr = Fixture::new("unsafe-attr");
+    git(
+        &f_attr.repo,
+        &["config", "core.attributesFile", "/tmp/evil-attrs"],
+    );
+    assert!(handoff::snapshot(&f_attr.repo).is_err());
+}
+
+#[test]
+fn snapshot_excludes_case_insensitive_secrets_and_keeps_benign_templates() {
+    let f = Fixture::new("secrets-case");
+    std::fs::create_dir_all(f.repo.join(".SSH")).unwrap();
+    std::fs::create_dir_all(f.repo.join("config")).unwrap();
+
+    for secret in [
+        ".ENV",
+        ".env.LOCAL",
+        "cert.P12",
+        "bundle.PFX",
+        "store.JKS",
+        "app.keystore",
+        "vault.kdbx",
+        "vpn.ovpn",
+        "secret.AGE",
+        "key.gpg",
+        "sig.asc",
+        ".SSH/id_ed25519",
+        "id_rsa",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        "SECRETS.YAML",
+        ".secrets.prod",
+    ] {
+        std::fs::write(f.repo.join(secret), "TOP_SECRET_VALUE").unwrap();
+    }
+
+    for benign in [
+        ".env.example",
+        ".ENV.SAMPLE",
+        "config/.env.prod.template",
+        ".env.dist",
+    ] {
+        std::fs::write(f.repo.join(benign), "PORT=8080\n").unwrap();
+    }
+
+    let snap = handoff::snapshot(&f.repo).unwrap();
+    assert!(snap.wip);
+    let files = git(&f.repo, &["ls-tree", "-r", "--name-only", &snap.commit]);
+    let list: Vec<&str> = files.lines().collect();
+
+    for benign in [
+        ".env.example",
+        ".ENV.SAMPLE",
+        "config/.env.prod.template",
+        ".env.dist",
+    ] {
+        assert!(list.contains(&benign), "missing benign template {benign}: {list:?}");
+    }
+    for secret in [
+        ".ENV",
+        ".env.LOCAL",
+        "cert.P12",
+        "bundle.PFX",
+        "store.JKS",
+        "app.keystore",
+        "vault.kdbx",
+        "vpn.ovpn",
+        "secret.AGE",
+        "key.gpg",
+        "sig.asc",
+        ".SSH/id_ed25519",
+        "id_rsa",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        "SECRETS.YAML",
+        ".secrets.prod",
+    ] {
+        assert!(!list.contains(&secret), "leaked secret {secret}: {list:?}");
+    }
+}
+
+#[test]
+fn registry_rejects_symlink_targets() {
+    let f = Fixture::new("reg-symlink");
+    let state_dir = f.dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let victim = f.dir.join("victim.json");
+    std::fs::write(&victim, "keep-me").unwrap();
+    let reg_path = state_dir.join("handoffs.json");
+    std::os::unix::fs::symlink(&victim, &reg_path).unwrap();
+
+    let reg = Registry { path: reg_path };
+    let h = handoff::prepare(&f.host, &f.repo, None).unwrap();
+    let err = reg.put(&h).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+}
+
+#[test]
+fn host_run_with_input_handles_quotes_backslashes_and_multiline() {
+    let f = Fixture::new("run-input");
+    let script = "printf 'a=%s\\n' \"$1\"\ncat\n";
+    let input = b"line1 'single' \\backslash\nline2 \"$HOME\"\n";
+    let out = f
+        .host
+        .run_with_input(script, &["arg1"], Some(input))
+        .unwrap();
+    assert!(out.contains("a=arg1\n"), "{out:?}");
+    assert!(out.contains("line1 'single' \\backslash\n"), "{out:?}");
+    assert!(out.contains("line2 \"$HOME\"\n"), "{out:?}");
+}

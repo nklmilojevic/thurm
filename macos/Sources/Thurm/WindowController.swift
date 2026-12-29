@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 
 /// Small colored dot shown in the native tab (window.tab.accessoryView) for agent status:
@@ -101,13 +102,54 @@ final class TabItem {
         didSet { SessionManager.shared.refreshSidebars() }
     }
 
+    /// Multi-agent Compare Arena group id (see CompareArenaView.swift).
+    /// Kept separate from `wall` so AgentWall never gathers or tears down Arena tabs.
+    var compareGroup: String? {
+        didSet {
+            if compareGroup != oldValue {
+                SessionManager.shared.refreshSidebars()
+                windowController?.syncArenaBar()
+            }
+        }
+    }
+
     var pinned = false {
         didSet {
             if pinned != oldValue { SessionManager.shared.refreshSidebars() }
         }
     }
 
+    var muted = false {
+        didSet {
+            if muted != oldValue {
+                SessionManager.shared.updateDockBadge()
+                SessionManager.shared.refreshSidebars()
+            }
+        }
+    }
+
+    var unread = false {
+        didSet {
+            if !unread { keepUnreadUntilFocusLeavesOrInteracted = false }
+            if unread != oldValue {
+                SessionManager.shared.updateDockBadge()
+                SessionManager.shared.refreshSidebars()
+            }
+        }
+    }
+
+    /// True when the user explicitly marked this tab unread while it was already active/focused,
+    /// keeping the unread indicator visible until focus leaves or the user interacts with a pane.
+    var keepUnreadUntilFocusLeavesOrInteracted = false
+
+    var inspector = TabInspectorState()
+
+    func applyTodoInspectorCommand(open: Bool?, list: TodoListKey?, host: HostId?) {
+        inspector.applyTodoCommand(open: open, list: list, host: host)
+    }
+
     var focusedPane: PaneKey { content.focusedPane }
+    var sessionLinkPane: PaneKey? { content.sessionLinkPane }
     var host: HostId { content.host }
     var workspaceID: UInt64 { windowController?.workspaceID ?? 0 }
     var isQuick: Bool { windowController?.isQuick ?? false }
@@ -123,33 +165,69 @@ final class TabItem {
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?,
-                     floating: [FloatingPane] = [], floatingHidden: Bool = false,
+                     floating: [FloatingPane] = [], floatingBrowsers: [FloatingBrowser] = [],
+                     floatingPluginBlocks: [FloatingPluginBlock] = [],
+                     floatingOrder: [FloatingSurfaceRef]? = nil,
+                     floatingHidden: Bool = false, focusedBrowser: String? = nil,
+                     zoomedBrowser: String? = nil, focusedPluginBlock: String? = nil,
+                     focusedPluginBlockHost: String? = nil,
+                     zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil,
                      title: String? = nil) {
         let view = TabContentView(root: root, focused: focused, zoomed: zoomed,
-                                  floating: floating, floatingHidden: floatingHidden)
+                                  floating: floating, floatingBrowsers: floatingBrowsers,
+                                  floatingPluginBlocks: floatingPluginBlocks,
+                                  floatingOrder: floatingOrder,
+                                  floatingHidden: floatingHidden, focusedBrowser: focusedBrowser,
+                                  zoomedBrowser: zoomedBrowser,
+                                  focusedPluginBlock: focusedPluginBlock,
+                                  focusedPluginBlockHost: focusedPluginBlockHost,
+                                  zoomedPluginBlock: zoomedPluginBlock,
+                                  zoomedPluginBlockHost: zoomedPluginBlockHost)
         self.init(content: view, title: title)
     }
 
     convenience init(layout tab: TabLayout) {
         self.init(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
-                  floating: tab.floating ?? [], floatingHidden: tab.floatingHidden ?? false,
+                  floating: tab.floating ?? [], floatingBrowsers: tab.floatingBrowsers ?? [],
+                  floatingPluginBlocks: tab.floatingPluginBlocks ?? [],
+                  floatingOrder: tab.floatingOrder,
+                  floatingHidden: tab.floatingHidden ?? false, focusedBrowser: tab.focusedBrowser,
+                  zoomedBrowser: tab.zoomedBrowser, focusedPluginBlock: tab.focusedPluginBlock,
+                  focusedPluginBlockHost: tab.focusedPluginBlockHost,
+                  zoomedPluginBlock: tab.zoomedPluginBlock,
+                  zoomedPluginBlockHost: tab.zoomedPluginBlockHost,
                   title: tab.title)
         adopt(tab)
     }
 
-    func adopt(_ tab: TabLayout) {
+    func adopt(_ tab: TabLayout, preserveLocalTabFlags: Bool = false) {
         handoffID = tab.handoff
         wall = tab.wall
         pinned = tab.pinned ?? false
+        if !preserveLocalTabFlags || tab.muted != nil {
+            muted = tab.muted ?? false
+        }
+        if !preserveLocalTabFlags || tab.unread != nil {
+            unread = tab.unread ?? false
+        }
+        if let pendingInspector = SessionManager.shared.takePendingHiddenTabInspector(for: tab.panes) {
+            inspector = pendingInspector
+        }
     }
 
     func tabLayout() -> TabLayout {
-        content.tabLayout(title: titleOverride, handoff: handoffID, wall: wall, pinned: pinned)
+        content.tabLayout(title: titleOverride, handoff: handoffID, wall: wall,
+                          pinned: pinned, muted: muted, unread: unread)
     }
 
     func displayTitle(panes: [PaneKey: PaneInfo] = SessionManager.shared.panes) -> String {
-        let info = panes[focusedPane]
-        let base = titleOverride ?? info?.displayTitle ?? "Thurm"
+        let base: String = {
+            if let titleOverride { return titleOverride }
+            if content.focusedSurface.isBrowser || content.focusedSurface.isPluginBlock {
+                return MinimizedCardChip.title(for: content.focusedSurface)
+            }
+            return panes[focusedPane]?.displayTitle ?? "Thurm"
+        }()
         return host == localHost ? base : "\(host) · \(base)"
     }
 
@@ -171,6 +249,11 @@ final class TabItem {
 /// - In native mode (`config.sidebarTabs == false`) and the quick terminal: hosts 1 `TabItem`.
 @MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate {
+    private static var nextAutomationID: UInt64 = 1
+
+    /// Stable process-local identifier for AppleScript / automation (avoids leaking heap pointers).
+    let automationID: UInt64
+
     /// The tabs hosted by this window, in tab order. Never empty while the window is alive.
     private(set) var tabs: [TabItem] {
         didSet { SessionManager.shared.invalidateLiveTabIndex() }
@@ -211,6 +294,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Set when this window's tabs were transferred to another window (e.g. native -> sidebar)
     /// so `windowWillClose` leaves their `TabContentView`s alive and attached elsewhere.
     private var tabsTransferred = false
+    var didTransferTabs: Bool { tabsTransferred }
+    /// Block keys whose UI dismissal was explicitly layout-only (must not trigger `blocks.close`
+    /// when the enclosing window closes).
+    var suppressedCloseBlockKeys: Set<PluginBlockKey> = []
     /// Deferred sidebar match in native-tab mode: applied lazily if this hidden tab is later shown.
     weak var pendingSidebarMatch: TabSplitViewController?
     /// The workspace this window shows (every hosted tab belongs to it).
@@ -225,9 +312,22 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         get { selectedTab.wall }
         set { selectedTab.wall = newValue }
     }
+    /// Multi-agent Compare Arena group id of the selected tab.
+    var compareGroup: String? {
+        get { selectedTab.compareGroup }
+        set { selectedTab.compareGroup = newValue }
+    }
     var pinned: Bool {
         get { selectedTab.pinned }
         set { selectedTab.pinned = newValue }
+    }
+    var muted: Bool {
+        get { selectedTab.muted }
+        set { selectedTab.muted = newValue }
+    }
+    var unread: Bool {
+        get { selectedTab.unread }
+        set { selectedTab.unread = newValue }
     }
     /// The daemon of the selected tab's panes.
     var host: HostId { selectedTab.host }
@@ -249,10 +349,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func adopt(_ tab: TabLayout) {
         selectedTab.adopt(tab)
+        syncInspectorForSelectedTab(animated: false)
     }
 
     init(tabs initialTabs: [TabItem], selectedIndex: Int = 0, contentSize: NSSize, quick: Bool = false) {
         precondition(!initialTabs.isEmpty, "TerminalWindowController requires at least one TabItem")
+        automationID = Self.nextAutomationID
+        Self.nextAutomationID &+= 1
         tabs = initialTabs
         selectedTabIndex = min(max(0, selectedIndex), initialTabs.count - 1)
         isQuick = quick
@@ -284,32 +387,433 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.frame = rect
         if quick { window.contentView = content }
         applyTabStyle()
-        window.initialFirstResponder = content.focusedView
+        window.initialFirstResponder = content.activeResponder(for: content.focusedSurface) ?? content.focusedView
         // The safe area changes when the tab bar appears or on full screen.
         let controller = self
         layoutObservation = window.observe(\.contentLayoutRect) { [weak controller] _, _ in
             let target = controller
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { target?.content.needsLayout = true }
+                MainActor.assumeIsolated {
+                    target?.content.needsLayout = true
+                    target?.layoutArenaBar()
+                }
             }
         }
+        responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak controller] win, _ in
+            MainActor.assumeIsolated {
+                guard let controller,
+                      let responderView = win.firstResponder as? NSView else { return }
+                for (id, browserCtrl) in controller.content.browserControllers {
+                    if responderView.isDescendant(of: browserCtrl.view) {
+                        if controller.content.focusedSurface != .browser(id) {
+                            controller.content.setFocusedSurface(.browser(id))
+                        }
+                        return
+                    }
+                }
+                for (key, blockCtrl) in controller.content.blockControllers {
+                    if responderView.isDescendant(of: blockCtrl.view) {
+                        if controller.content.focusedSurface != .pluginBlock(key) {
+                            controller.content.setFocusedSurface(.pluginBlock(key))
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        cursorEffectRouter.onPipelineAvailabilityChanged = { [weak self] in
+            self?.syncCursorEffectOverlay()
+        }
+        arenaTasksCancellable = TasksStore.shared.$tasks
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isClosed, self.selectedTab.compareGroup != nil else { return }
+                    self.syncArenaBar()
+                }
+            }
         applyConfig()
         syncTabMetadata(selectedTab)
         updateTitle()
+        syncArenaBar()
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
-                     floatingHidden: Bool = false, title: String?, contentSize: NSSize, quick: Bool = false) {
+                     floatingBrowsers: [FloatingBrowser] = [],
+                     floatingPluginBlocks: [FloatingPluginBlock] = [],
+                     floatingOrder: [FloatingSurfaceRef]? = nil,
+                     floatingHidden: Bool = false,
+                     focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
+                     focusedPluginBlock: String? = nil, focusedPluginBlockHost: String? = nil,
+                     zoomedPluginBlock: String? = nil, zoomedPluginBlockHost: String? = nil,
+                     title: String?, contentSize: NSSize, quick: Bool = false) {
         let tab = TabItem(root: root, focused: focused, zoomed: zoomed, floating: floating,
-                          floatingHidden: floatingHidden, title: title)
+                          floatingBrowsers: floatingBrowsers,
+                          floatingPluginBlocks: floatingPluginBlocks,
+                          floatingOrder: floatingOrder,
+                          floatingHidden: floatingHidden,
+                          focusedBrowser: focusedBrowser, zoomedBrowser: zoomedBrowser,
+                          focusedPluginBlock: focusedPluginBlock,
+                          focusedPluginBlockHost: focusedPluginBlockHost,
+                          zoomedPluginBlock: zoomedPluginBlock,
+                          zoomedPluginBlockHost: zoomedPluginBlockHost,
+                          title: title)
         self.init(tabs: [tab], selectedIndex: 0, contentSize: contentSize, quick: quick)
     }
 
     private var layoutObservation: NSKeyValueObservation?
+    private var responderObservation: NSKeyValueObservation?
+    private var arenaTasksCancellable: AnyCancellable?
+    private var isPresentingCloseSheet = false
+    var hasActiveWindowObservationsForTesting: Bool {
+        layoutObservation != nil || responderObservation != nil
+    }
+    var hasBlurViewForTesting: Bool { blurView != nil }
+    var hasChromeBackdropForTesting: Bool { chromeBackdrop != nil }
+    var presentBusyCloseSheetForTesting: ((NSAlert, NSWindow, @escaping @MainActor (NSApplication.ModalResponse) -> Void) -> Void)?
+    static var persistConfirmCloseForTesting: ((Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
+    static var onConfirmClosePersistFailureForTesting: ((TerminalView?) -> Void)?
+    lazy var keySequenceController = KeySequenceController(windowController: self)
+    let cursorEffectRouter = CursorEffectRouter()
+    private var _cursorEffectOverlay: CursorEffectOverlayView?
+    var cursorEffectOverlayIfLoaded: CursorEffectOverlayView? { _cursorEffectOverlay }
+    private var _arenaBannerBar: ArenaBannerBar?
+    var arenaBannerBarIfLoaded: ArenaBannerBar? { _arenaBannerBar }
+    private var _waitingAgentOverlay: WaitingAgentOverlayHostView?
+    var waitingAgentOverlayIfLoaded: WaitingAgentOverlayHostView? { _waitingAgentOverlay }
+
+    func syncCursorEffectOverlay() {
+        guard cursorEffectRouter.hasActivePipeline else {
+            if let existing = _cursorEffectOverlay {
+                existing.stopAndHide()
+                existing.removeFromSuperview()
+                cursorEffectRouter.overlayView = nil
+                _cursorEffectOverlay = nil
+            }
+            return
+        }
+        let overlay: CursorEffectOverlayView
+        if let existing = _cursorEffectOverlay {
+            overlay = existing
+        } else {
+            overlay = CursorEffectOverlayView(router: cursorEffectRouter)
+            _cursorEffectOverlay = overlay
+            cursorEffectRouter.overlayView = overlay
+        }
+        let target = content
+        if overlay.superview !== target {
+            overlay.removeFromSuperview()
+            target.addSubview(overlay, positioned: .above, relativeTo: nil)
+            target.restack()
+        }
+        layoutCursorOverlay()
+    }
+
+    func syncArenaBar() {
+        guard !isQuick,
+              let group = selectedTab.compareGroup,
+              !group.isEmpty else {
+            if let existing = _arenaBannerBar {
+                existing.removeFromSuperview()
+                _arenaBannerBar = nil
+            }
+            return
+        }
+        let bar: ArenaBannerBar
+        if let existing = _arenaBannerBar {
+            bar = existing
+        } else {
+            bar = ArenaBannerBar()
+            _arenaBannerBar = bar
+        }
+        let target = content
+        if bar.superview !== target {
+            bar.removeFromSuperview()
+            target.addSubview(bar, positioned: .above, relativeTo: nil)
+            target.restack()
+        }
+
+        let storeTasks = TasksStore.shared.tasks(inCompareGroup: group)
+        let panes = SessionManager.shared.panes
+        let candidates: [ArenaBannerBar.CandidatePill] = storeTasks.map { task in
+            let info = task.paneKey.flatMap { panes[$0] }
+            return ArenaBannerBar.CandidatePill(
+                taskID: task.id,
+                preset: (task.preset?.isEmpty == false) ? task.preset! : task.slug,
+                paneKey: task.paneKey,
+                agentStatus: info?.agent?.status,
+                taskStatus: task.status
+            )
+        }
+        let tabRef = selectedTab
+        bar.onFocusCandidate = { pane in
+            SessionManager.shared.focusPane(pane, activate: true)
+        }
+        bar.onCompareDiffs = { [weak tabRef] in
+            SessionManager.shared.showCompareArena(for: tabRef, focusWinnerSelection: false)
+        }
+        bar.onSelectWinner = { [weak tabRef] in
+            SessionManager.shared.showCompareArena(for: tabRef, focusWinnerSelection: true)
+        }
+        bar.onExitArena = { [weak tabRef] in
+            guard let tabRef else { return }
+            SessionManager.shared.exitCompareArena(tab: tabRef)
+        }
+        bar.update(group: group, candidates: candidates)
+        bar.applyTheme()
+        layoutArenaBar()
+    }
+
+    func layoutArenaBar() {
+        guard let bar = _arenaBannerBar, bar.superview === content else { return }
+        let area = content.paneArea
+        guard area.width > 0 && area.height > 0 else { return }
+        let fitting = bar.fittingSize
+        let maxWidth = max(240, area.width - 24)
+        let width = min(max(fitting.width, 280), maxWidth)
+        let height = max(24, fitting.height)
+        var topY = area.minY + (content.showsHeaders ? PaneHeader.height + 8 : 8)
+        if let findBar = content.findBar, !findBar.isHidden, findBar.frame.maxY + 6 > topY {
+            topY = findBar.frame.maxY + 6
+        }
+        let x = area.minX + max(12, (area.width - width) / 2)
+        let maxY = max(area.minY + 4, area.maxY - height - 8)
+        let y = min(max(area.minY + 4, topY), maxY)
+        let frame = NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
+        if bar.frame != frame {
+            bar.frame = frame
+        }
+    }
+
+    func syncWaitingAgentOverlay(visible: Bool, coordinator: BringToMiddleCoordinator = .shared) {
+        guard !isQuick else { return }
+        if !visible {
+            if let existing = _waitingAgentOverlay {
+                existing.isHidden = true
+                existing.removeFromSuperview()
+            }
+            return
+        }
+        let overlay: WaitingAgentOverlayHostView
+        if let existing = _waitingAgentOverlay, existing.coordinator === coordinator {
+            overlay = existing
+        } else {
+            _waitingAgentOverlay?.removeFromSuperview()
+            overlay = WaitingAgentOverlayHostView(coordinator: coordinator)
+            _waitingAgentOverlay = overlay
+        }
+        let target = content
+        let wasHidden = overlay.isHidden
+        let reparented = overlay.superview !== target
+        overlay.isHidden = false
+        if reparented {
+            overlay.removeFromSuperview()
+            target.addSubview(overlay, positioned: .above, relativeTo: nil)
+            target.restack()
+        }
+        layoutWaitingAgentOverlay()
+        if wasHidden || reparented {
+            overlay.refreshLayout()
+        }
+    }
+
+    func layoutWaitingAgentOverlay() {
+        guard let overlay = _waitingAgentOverlay, overlay.superview === content, !overlay.isHidden else { return }
+        let area = content.paneArea
+        guard area.width > 0 && area.height > 0 else { return }
+        if overlay.frame != area {
+            overlay.frame = area
+        }
+    }
+
+    func layoutCursorOverlay() {
+        guard let overlay = _cursorEffectOverlay, overlay.superview === content else { return }
+        let area = content.paneArea
+        if overlay.frame != area {
+            overlay.frame = area
+        }
+        overlay.updateScaleAndDrawableSize()
+    }
 
     /// The sidebar split when `tab_style = "sidebar"`, else nil (content is the window's view).
     private(set) var tabSplit: TabSplitViewController?
     var sidebar: TabSidebarViewController? { tabSplit?.sidebar }
+
+    /// Right-side unified inspector drawer (`Tasks | Diff`) for this window.
+    private var _inspectorController: InspectorController?
+    private var inspectorPreferredWidth: CGFloat = InspectorController.defaultWidth
+    private var pendingDiffReviewDraft: DiffReviewDraftSnapshot?
+    private var isSyncingInspector = false
+    private(set) var inspectorController: InspectorController {
+        get {
+            if let existing = _inspectorController { return existing }
+            let vc = InspectorController(focusedPane: focusedPane, mode: selectedTab.inspector.mode)
+            vc.preferredWidth = inspectorPreferredWidth
+            if let draft = pendingDiffReviewDraft, draft.focusedPane == focusedPane {
+                vc.diffState.scope = draft.scope
+                vc.diffState.reviewCoordinator.restoreDraftSnapshot(draft)
+                pendingDiffReviewDraft = nil
+            }
+            vc.onClose = { [weak self] in
+                self?.setInspector(open: false, mode: nil)
+            }
+            vc.onModeChange = { [weak self] mode in
+                guard let self, !self.isSyncingInspector else { return }
+                self.selectedTab.inspector.mode = mode
+            }
+            vc.onPinnedListChange = { [weak self] pinned in
+                guard let self, !self.isSyncingInspector else { return }
+                self.selectedTab.inspector.pinnedList = pinned
+            }
+            _inspectorController = vc
+            return vc
+        }
+        set { _inspectorController = newValue }
+    }
+
+    /// Compatibility accessor for existing `TodoInspector` callers.
+    var todoInspector: InspectorController { inspectorController }
+
+    var inspectorMode: InspectorMode {
+        get { selectedTab.inspector.mode }
+        set {
+            selectedTab.inspector.mode = newValue
+            if let vc = _inspectorController {
+                let wasSyncing = isSyncingInspector
+                isSyncingInspector = true
+                vc.mode = newValue
+                isSyncingInspector = wasSyncing
+            }
+        }
+    }
+
+    /// Native-tab mode container split (left: `content`, right: `inspectorController`).
+    private var nativeInspectorSplit: NSSplitView?
+    private var nativeInspectorSplitDelegate: NativeInspectorSplitDelegate?
+    private var nativeInspectorOpen = false
+
+    var isInspectorOpen: Bool {
+        guard !isQuick else { return false }
+        return selectedTab.inspector.isOpen
+    }
+
+    var isTodoInspectorOpen: Bool {
+        isInspectorOpen && inspectorMode == .tasks
+    }
+
+    @objc func toggleTodoInspector(_ sender: Any?) {
+        if isInspectorOpen && inspectorMode == .tasks {
+            setInspector(open: false, mode: nil)
+        } else {
+            setInspector(open: true, mode: .tasks)
+        }
+    }
+
+    @objc func toggleDiffInspector(_ sender: Any?) {
+        if isInspectorOpen && inspectorMode == .diff {
+            setInspector(open: false, mode: nil)
+        } else {
+            setInspector(open: true, mode: .diff)
+        }
+    }
+
+    func setTodoInspector(open: Bool?, list: TodoListKey?, host: HostId?, for tab: TabItem? = nil) {
+        guard !isQuick else { return }
+        let target = tab ?? selectedTab
+        target.applyTodoInspectorCommand(open: open, list: list, host: host)
+        guard target === selectedTab else { return }
+        syncInspectorForSelectedTab(animated: true)
+    }
+
+    func setInspector(open: Bool, mode: InspectorMode?, for tab: TabItem? = nil, animated: Bool = true) {
+        guard !isQuick else { return }
+        let target = tab ?? selectedTab
+        target.inspector.isOpen = open
+        if let mode {
+            target.inspector.mode = mode
+        }
+        guard target === selectedTab else { return }
+        syncInspectorForSelectedTab(animated: animated)
+    }
+
+    func syncInspectorForSelectedTab(animated: Bool = false) {
+        guard !isQuick else { return }
+        let desired = selectedTab.inspector
+        let wasSyncing = isSyncingInspector
+        isSyncingInspector = true
+        defer { isSyncingInspector = wasSyncing }
+
+        if let vc = desired.isOpen ? inspectorController : _inspectorController {
+            selectedTab.inspector.mode = vc.apply(
+                focusedPane: focusedPane,
+                mode: desired.mode,
+                pinnedList: desired.pinnedList,
+                visible: desired.isOpen
+            )
+        }
+        applyInspectorOpen(desired.isOpen, animated: animated)
+    }
+
+    private func applyInspectorOpen(_ open: Bool, animated: Bool) {
+        if let tabSplit {
+            tabSplit.setInspectorOpen(open, animated: animated)
+            return
+        }
+        guard let window else { return }
+        nativeInspectorOpen = open
+        if open {
+            inspectorController.setVisible(true)
+            if nativeInspectorSplit == nil {
+                let split = NSSplitView(frame: window.contentLayoutRect)
+                split.isVertical = true
+                split.dividerStyle = .thin
+                split.autoresizingMask = [.width, .height]
+                let delegate = NativeInspectorSplitDelegate(inspector: inspectorController)
+                delegate.isPlacingDivider = true
+                split.delegate = delegate
+                nativeInspectorSplitDelegate = delegate
+                content.removeFromSuperview()
+                split.addSubview(content)
+                let inspView = inspectorController.view
+                inspView.removeFromSuperview()
+                split.addSubview(inspView)
+                window.contentView = split
+                split.adjustSubviews()
+                let total = split.bounds.width
+                let targetWidth = inspectorController.preferredWidth
+                if total > targetWidth + 240 {
+                    split.setPosition(total - targetWidth, ofDividerAt: 0)
+                }
+                delegate.isPlacingDivider = false
+                nativeInspectorSplit = split
+            }
+        } else {
+            _inspectorController?.setVisible(false)
+            if let split = nativeInspectorSplit {
+                split.delegate = nil
+                nativeInspectorSplitDelegate = nil
+                inspectorController.view.removeFromSuperview()
+                content.removeFromSuperview()
+                nativeInspectorSplit = nil
+                content.frame = window.contentLayoutRect
+                window.contentView = content
+            }
+        }
+        content.needsLayout = true
+        syncCursorEffectOverlay()
+        syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
+    }
+
+    func syncTodoInspectorFocus() {
+        syncInspectorFocus()
+    }
+
+    func syncInspectorFocus() {
+        _inspectorController?.updateFocus(focusedPane)
+    }
 
     // MARK: Multi-tab hosting (single-window sidebar mode)
 
@@ -323,13 +827,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tab.applyConfigIfNeeded()
         syncRemoteOverlays(in: tab)
         syncTabMetadata(tab)
+        syncInspectorForSelectedTab(animated: false)
         tabSplit?.setContent(tab.content)
+        if changed { cursorEffectRouter.resetForTabSwitch() }
+        syncCursorEffectOverlay()
+        syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
 
-        if focus, let window, let view = tab.content.focusedView,
+        if focus, let window, let responder = tab.content.activeResponder(for: tab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: tab.content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         if changed {
+            previous.keepUnreadUntilFocusLeavesOrInteracted = false
             previous.content.focusedView?.reportFocus()
         }
         tab.content.focusedView?.reportFocus()
@@ -371,10 +882,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Removes `tab` from this window. Returns `true` without mutating when `tab` is the sole
     /// tab left (the caller then switches to another workspace or closes the window).
     @discardableResult
-    func removeTab(_ tab: TabItem, detach: Bool = true) -> Bool {
+    func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true,
+                   pruneBlocks: Bool = true,
+                   excludingBlockKeys: Set<PluginBlockKey> = []) -> Bool {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
+        let removedBrowsers = detach ? tab.content.browserIds : []
+        let removedBlocks = (detach && pruneBlocks)
+            ? tab.content.pluginBlockKeys.filter { !excludingBlockKeys.contains($0) }
+            : []
         tabs.remove(at: index)
         tab.windowController = nil
         tab.content.controller = nil
@@ -382,6 +899,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if detach {
             tab.isClosed = true
             tab.content.detachAll()
+            SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
+            if pruneBlocks {
+                SessionManager.shared.pruneClosedPluginBlocks(removedBlocks)
+            }
         }
         if index < selectedTabIndex {
             selectedTabIndex -= 1
@@ -393,14 +914,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             next.applyConfigIfNeeded()
             syncRemoteOverlays(in: next)
             syncTabMetadata(next)
+            syncInspectorForSelectedTab(animated: false)
             tabSplit?.setContent(next.content)
-            if let window, let view = next.content.focusedView,
+            cursorEffectRouter.resetForTabSwitch()
+            syncCursorEffectOverlay()
+            syncArenaBar()
+            if let window, let responder = next.content.activeResponder(for: next.content.focusedSurface),
                !((window.firstResponder as? NSView)?.isDescendant(of: next.content) ?? false) {
-                window.makeFirstResponder(view)
+                window.makeFirstResponder(responder)
             }
             next.content.focusedView?.reportFocus()
             updateTitle()
-            SessionManager.shared.tabSelected(next, in: self)
+            if notifySelection {
+                SessionManager.shared.tabSelected(next, in: self)
+            }
             sidebar?.reload()
         } else {
             updateTitle()
@@ -454,10 +981,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         active.applyConfigIfNeeded()
         syncRemoteOverlays(in: active)
         syncTabMetadata(active)
+        syncInspectorForSelectedTab(animated: false)
         tabSplit?.setContent(active.content)
-        if let window, let view = active.content.focusedView,
+        cursorEffectRouter.resetForTabSwitch()
+        syncCursorEffectOverlay()
+        syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
+        if let window, let responder = active.content.activeResponder(for: active.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         active.content.focusedView?.reportFocus()
         updateTitle()
@@ -480,10 +1013,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         selectedTab.applyConfigIfNeeded()
         syncRemoteOverlays(in: selectedTab)
         syncTabMetadata(selectedTab)
+        syncInspectorForSelectedTab(animated: false)
         tabSplit?.setContent(selectedTab.content)
-        if let window, let view = selectedTab.content.focusedView,
+        cursorEffectRouter.resetForTabSwitch()
+        syncCursorEffectOverlay()
+        syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
+        if let window, let responder = selectedTab.content.activeResponder(for: selectedTab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         updateTitle()
         sidebar?.reload()
@@ -519,6 +1058,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncTabMetadata(_ tab: TabItem) {
+        let windowVisible = window?.isVisible == true
+        let visiblePanes = windowVisible ? Set(tab.content.visiblePaneIds) : []
+        for key in tab.content.paneIds {
+            tab.content.syncAgentChatMode(
+                for: key,
+                info: SessionManager.shared.panes[key],
+                allowAutoActivate: windowVisible && visiblePanes.contains(key)
+            )
+        }
         tab.content.refreshHeaders()
         for (key, view) in tab.content.views {
             view.setProgress(TerminalView.shownProgress(SessionManager.shared.panes[key]))
@@ -534,19 +1082,39 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             if let tabSplit {
                 tabSplit.applyConfiguredWidth(cfg.sidebarWidth)
                 tabSplit.setContent(content)
+                syncCursorEffectOverlay()
                 return
             }
             let frame = window.frame
-            window.suppressTabBar = true
-            // The glass sidebar runs under the titlebar; the terminal keeps to the safe area.
+            // The sidebar runs under the titlebar; the terminal keeps to the safe area.
             window.styleMask.insert(.fullSizeContentView)
             window.titlebarAppearsTransparent = true
+            if let split = nativeInspectorSplit {
+                split.delegate = nil
+                nativeInspectorSplitDelegate = nil
+                inspectorController.view.removeFromSuperview()
+                content.removeFromSuperview()
+                split.removeFromSuperview()
+                nativeInspectorSplit = nil
+                nativeInspectorOpen = false
+            }
             content.removeFromSuperview()
-            let split = TabSplitViewController(content: content, width: cfg.sidebarWidth)
+            let split = TabSplitViewController(
+                content: content,
+                width: cfg.sidebarWidth,
+                inspector: isQuick ? nil : inspectorController
+            )
             split.sidebar.controller = self
+            split.onInspectorCollapsedChanged = { [weak self] collapsed in
+                guard let self, !self.isSyncingInspector else { return }
+                self.selectedTab.inspector.isOpen = !collapsed
+            }
             window.contentViewController = split
+            window.sidebarSplitView = split.splitView
+            window.suppressTabBar = true
             window.setFrame(frame, display: true)
             tabSplit = split
+            syncInspectorForSelectedTab(animated: false)
             window.sidebarCollapsed = split.sidebarCollapsed
             split.sidebar.reload()
         } else {
@@ -555,19 +1123,36 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             // Drop the sidebar's toolbar section while its split view still backs it: the
             // titlebar must never have more sections than the window.
             window.suppressTabBar = false
+            window.sidebarSplitView = nil
             if hadSplit {
+                tabSplit?.onInspectorCollapsedChanged = nil
                 tabSplit?.detachContent()
+                if let oldInspector = _inspectorController {
+                    inspectorPreferredWidth = oldInspector.preferredWidth
+                    if let draft = oldInspector.diffState.reviewCoordinator.draftSnapshot(
+                        for: oldInspector.diffState.focusedPane,
+                        scope: oldInspector.diffState.scope
+                    ) {
+                        pendingDiffReviewDraft = draft
+                    }
+                    oldInspector.onClose = nil
+                    oldInspector.onModeChange = nil
+                    oldInspector.onPinnedListChange = nil
+                    oldInspector.teardown()
+                    _inspectorController = nil
+                }
                 window.contentViewController = nil
                 content.removeFromSuperview()
                 tabSplit = nil
                 window.styleMask.remove(.fullSizeContentView)
                 window.titlebarAppearsTransparent = false
             }
-            if window.contentView !== content {
+            if window.contentView !== content && nativeInspectorSplit == nil {
                 content.frame = window.contentLayoutRect
                 window.contentView = content
             }
             if hadSplit { window.setFrame(frame, display: true) }
+            syncInspectorForSelectedTab(animated: false)
             if !isQuick, window.tabStrip == nil {
                 let strip = TabStrip()
                 strip.controller = self
@@ -575,6 +1160,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             }
         }
         content.needsLayout = true
+        syncCursorEffectOverlay()
+        syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     required init?(coder: NSCoder) {
@@ -584,7 +1173,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var focusedPane: PaneKey { content.focusedPane }
 
     /// Background opacity: `window.opacity`, or the quick terminal's own.
+    /// Forced to opaque (`1`) when macOS Reduce Transparency is enabled.
     var opacity: CGFloat {
+        if DisplayAccessibilityPreferences.current.reduceTransparency { return 1 }
         let cfg = SessionManager.shared.config
         return isQuick ? cfg.quickOpacity ?? cfg.opacity : cfg.opacity
     }
@@ -593,18 +1184,23 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     func applyConfig() {
         guard let window = window else { return }
         let cfg = SessionManager.shared.config
+        let effectiveOpacity = opacity
+        let reduceTransparency = DisplayAccessibilityPreferences.current.reduceTransparency
         // Chrome follows the terminal theme, not the system, so glass over a dark theme is dark.
         window.appearance = NSAppearance(named: cfg.theme.isDark ? .darkAqua : .aqua)
-        (window as? TerminalWindow)?.titlebarColor = colorFromRGB(cfg.theme.background, alpha: opacity)
+        (window as? TerminalWindow)?.titlebarColor = colorFromRGB(cfg.theme.background, alpha: effectiveOpacity)
         (window as? TerminalWindow)?.applyTitleColor()
         dot.applyTheme()
         applyTabStyle()
-        (window as? TerminalWindow)?.hidesTitle = cfg.sidebarTabs && cfg.paneHeaders
+        (window as? TerminalWindow)?.tabStrip?.reload()
+        (window as? TerminalWindow)?.hidesTitle = cfg.sidebarTabs && cfg.paneHeaders == .always
+        (window as? TerminalWindow)?.toolbarVisibility = cfg.toolbarVisibility
+        (window as? TerminalWindow)?.syncToolbarVisibility()
         (window as? TerminalWindow)?.sidebarActiveOnly = cfg.sidebarActiveOnly
         sidebar?.backgroundColor = cfg.sidebarColor
         sidebar?.syncAgeTimer()
-        // The quick terminal's rounded corners need a transparent window.
-        if opacity < 1 || isQuick {
+        // The quick terminal's rounded corners need a transparent window unless Reduce Transparency is active.
+        if effectiveOpacity < 1 || (isQuick && !reduceTransparency) {
             window.isOpaque = false
             window.backgroundColor = colorFromRGB(cfg.theme.background, alpha: 0.001)
         } else {
@@ -618,6 +1214,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             tab.content.applyConfig()
             tab.content.needsDisplay = true
         }
+        cursorEffectRouter.applyConfig(cfg)
+        syncCursorEffectOverlay()
+        syncArenaBar()
+        syncWaitingAgentOverlay(visible: !BringToMiddleCoordinator.shared.state.stack.isEmpty
+            && SessionManager.shared.currentRegularController === self)
     }
 
     /// Behind-window blur for translucent windows. With `window.blur` it is an untinted visual
@@ -630,8 +1231,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private func applyBlur(_ on: Bool) {
         guard let window = window, let frameView = window.contentView?.superview else { return }
         let cfg = SessionManager.shared.config
-        let full = on && cfg.blur > 0
-        let chrome = on && cfg.material != .theme
+        let allowBlur = on && !DisplayAccessibilityPreferences.current.reduceTransparency
+        let full = allowBlur && cfg.blur > 0
+        let chrome = allowBlur && cfg.material != .theme
         blurView = Self.backdrop(blurView, in: full ? frameView : nil, tint: 0,
                                  background: cfg.theme.background)
         let chromeHost = sidebar?.view ?? (window as? TerminalWindow)?.titlebarView
@@ -641,6 +1243,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     /// AppKit swaps the titlebar into another window in full screen (and back).
     func refreshBlur() {
+        if DisplayAccessibilityPreferences.current.reduceTransparency {
+            applyBlur(false)
+            return
+        }
         let cfg = SessionManager.shared.config
         applyBlur(opacity < 1 && (cfg.blur > 0 || cfg.material != .theme))
     }
@@ -706,10 +1312,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func updateTitle() {
         guard let window = window else { return }
+        syncTodoInspectorFocus()
         let panes = SessionManager.shared.panes
         let config = SessionManager.shared.config
         let info = panes[content.focusedPane]
-        let base = titleOverride ?? info?.displayTitle ?? "Thurm"
+        let base: String = {
+            if let titleOverride { return titleOverride }
+            if content.focusedSurface.isBrowser {
+                return MinimizedCardChip.title(for: content.focusedSurface)
+            }
+            return info?.displayTitle ?? "Thurm"
+        }()
 
         let (status, agentName, detail) = Self.tabAgentSummary(panes: content.paneIds, info: panes, config: config)
         var prefix = ""
@@ -746,6 +1359,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if !SessionManager.shared.isSwitchingWorkspace {
             SessionManager.shared.refreshSidebars()
         }
+        syncArenaBar()
     }
 
     /// Called by a hosted content view when its focused pane changes.
@@ -766,27 +1380,284 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: Tab close confirmation
 
-    /// Runs the handoff or busy-process confirmation for closing `tab`.
-    func confirmClose(tab: TabItem) -> (confirmed: Bool, handoffRemove: String?) {
+    enum ArenaCloseChoice: Equatable, Sendable {
+        case keepWorktrees
+        case removeCleanWorktrees
+        case cancel
+    }
+
+    static func makeBusyCloseAlert(busy: [PaneInfo]) -> NSAlert {
+        let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
+        let alert = NSAlert()
+        alert.messageText = "Close this tab?"
+        alert.informativeText = "Processes are still running: \(names). Closing the tab terminates them."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Do not ask again"
+        return alert
+    }
+
+    static func didConfirmClosePersist(response: Any?) -> Bool {
+        JSON.variant(response)?.name == "Text"
+    }
+
+    static func visibleToastHost(
+        current: TerminalWindowController? = SessionManager.shared.currentController,
+        live: [TerminalWindowController] = SessionManager.shared.liveControllers
+    ) -> TerminalView? {
+        func visibleFocusedView(in controller: TerminalWindowController?) -> TerminalView? {
+            guard let controller,
+                  !controller.isClosed,
+                  let view = controller.content.focusedView,
+                  let window = view.window,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  !view.isHiddenOrHasHiddenAncestor else {
+                return nil
+            }
+            return view
+        }
+        if let view = visibleFocusedView(in: current) {
+            return view
+        }
+        for controller in live {
+            if let view = visibleFocusedView(in: controller) {
+                return view
+            }
+        }
+        return nil
+    }
+
+    static func makePersistFailureAlert() -> NSAlert {
+        let failure = NSAlert()
+        failure.alertStyle = .warning
+        failure.messageText = "Could Not Save Preference"
+        failure.informativeText = "Close confirmation remains enabled because the preference could not be saved."
+        failure.addButton(withTitle: "OK")
+        return failure
+    }
+
+    static func applyBusyCloseSuppressionIfNeeded(
+        _ alert: NSAlert,
+        response: NSApplication.ModalResponse
+    ) {
+        guard response == .alertFirstButtonReturn, alert.suppressionButton?.state == .on else { return }
+        let finish: @MainActor (Bool) -> Void = { saved in
+            if saved {
+                SessionManager.shared.config.confirmClose = false
+            } else {
+                tlog("window.confirm_close persistence failed; keeping confirm_close enabled")
+                let host = visibleToastHost()
+                if let hook = onConfirmClosePersistFailureForTesting {
+                    hook(host)
+                    return
+                }
+                if let host {
+                    host.showToast("Could not save close-confirmation preference", duration: 3.5)
+                } else {
+                    makePersistFailureAlert().runModal()
+                }
+            }
+        }
+        if let hook = persistConfirmCloseForTesting {
+            hook(false, finish)
+        } else {
+            Core.shared.requestAsync(object: ["SetSetting": ["key": "window.confirm_close", "value": "false"]],
+                                     timeout: 5) { resp in
+                finish(didConfirmClosePersist(response: resp))
+            }
+        }
+    }
+
+    private func presentBusyCloseSheet(for target: TabItem, busy: [PaneInfo], on sheetWindow: NSWindow) {
+        guard !isPresentingCloseSheet else { return }
+        let alert = Self.makeBusyCloseAlert(busy: busy)
+        let presentedPanes = Set(target.content.paneIds)
+        isPresentingCloseSheet = true
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak sheetWindow] response in
+            guard let self else { return }
+            self.isPresentingCloseSheet = false
+            guard response == .alertFirstButtonReturn else { return }
+            let stillPresent = !self.isClosed && self.tabs.contains(where: { $0 === target })
+            if stillPresent {
+                let addedPanes = Set(target.content.paneIds).subtracting(presentedPanes)
+                if !addedPanes.isEmpty {
+                    let (confirmed, handoffRemove, arenaRemoveGroup) = self.confirmClose(tab: target)
+                    guard confirmed else { return }
+                    let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                        target,
+                        handoffRemove: handoffRemove,
+                        arenaRemoveGroup: arenaRemoveGroup,
+                        closeWindowIfNeeded: sheetWindow ?? self.window
+                    )
+                    if shouldCloseWindow, let win = sheetWindow ?? self.window {
+                        self.closingWithoutConfirmation = true
+                        win.close()
+                    }
+                    Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+                    return
+                }
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: nil,
+                    arenaRemoveGroup: nil,
+                    closeWindowIfNeeded: sheetWindow ?? self.window
+                )
+                if shouldCloseWindow, let win = sheetWindow ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
+            }
+            Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+        }
+        if let presentSheet = presentBusyCloseSheetForTesting {
+            presentSheet(alert, sheetWindow, handleResponse)
+        } else {
+            alert.beginSheetModal(for: sheetWindow) { response in
+                MainActor.assumeIsolated { handleResponse(response) }
+            }
+        }
+    }
+
+    /// Runs the handoff, compare-arena, or busy-process confirmation for closing `tab`.
+    /// When a live window is attached and busy-process confirmation is needed, presents a
+    /// sheet-modal alert on the window and completes the tab close asynchronously in its handler
+    /// (returning `confirmed: false` so synchronous callers like `windowShouldClose` and
+    /// `SessionManager.closeTab` wait without blocking on `runModal()`).
+    func confirmClose(tab: TabItem) -> (confirmed: Bool, handoffRemove: String?, arenaRemoveGroup: String?) {
         let manager = SessionManager.shared
-        if manager.isTerminating || closingWithoutConfirmation { return (true, nil) }
+        if manager.isTerminating || closingWithoutConfirmation { return (true, nil, nil) }
+        if isPresentingCloseSheet { return (false, nil, nil) }
         let busy = tab.content.paneIds.compactMap { manager.panes[$0] }.filter { $0.hasRunningProcess }
         var handoffChoice = SessionManager.HandoffClose.keepWorktree
+        var askedHandoff = false
         if let handoff = tab.handoffID, Remotes.shared.handoffs[handoff] != nil {
             // Before any pane is closed: that stops the agent.
+            askedHandoff = true
             handoffChoice = manager.askHandoffTabClose(handoff)
-            if handoffChoice == .cancel { return (false, nil) }
-        } else if manager.config.confirmClose && !busy.isEmpty {
-            let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
-            let alert = NSAlert()
-            alert.messageText = "Close this tab?"
-            alert.informativeText = "Processes are still running: \(names). Closing the tab terminates them."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Close")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return (false, nil) }
+            if handoffChoice == .cancel { return (false, nil, nil) }
+        } else if let group = tab.compareGroup, !group.isEmpty {
+            let candidates = TasksStore.shared.tasks(inCompareGroup: group)
+            if !candidates.isEmpty {
+                switch manager.askArenaTabClose(group, candidates: candidates) {
+                case .cancel:
+                    return (false, nil, nil)
+                case .keepWorktrees:
+                    return (true, nil, nil)
+                case .removeCleanWorktrees:
+                    return (true, nil, group)
+                }
+            }
         }
-        return (true, handoffChoice == .removeWorktree ? tab.handoffID : nil)
+        if !askedHandoff && manager.config.confirmClose && !busy.isEmpty {
+            if let handler = manager.askBusyCloseHandlerForTesting {
+                guard handler(busy) else { return (false, nil, nil) }
+            } else if let sheetWindow = window {
+                presentBusyCloseSheet(for: tab, busy: busy, on: sheetWindow)
+                return (false, nil, nil)
+            } else {
+                let alert = Self.makeBusyCloseAlert(busy: busy)
+                let response = alert.runModal()
+                Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+                guard response == .alertFirstButtonReturn else { return (false, nil, nil) }
+            }
+        }
+        return (true, askedHandoff && handoffChoice == .removeWorktree ? tab.handoffID : nil, nil)
+    }
+
+    private func completeTabClose(_ target: TabItem, handoffRemove: String?, arenaRemoveGroup: String?,
+                                  blocksAlreadyClosed: Bool = false) -> Bool {
+        let manager = SessionManager.shared
+        if let arenaRemoveGroup {
+            for id in target.content.paneIds { manager.sendClosePane(id) }
+            Task { @MainActor in
+                await manager.cleanupCleanArenaCandidates(group: arenaRemoveGroup)
+            }
+        } else {
+            manager.closeTabPanes(target, in: self, handoffRemove: handoffRemove)
+            if let handoffRemove {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { manager.removeHandoffWorktree(handoffRemove) }
+                }
+            }
+        }
+        // In single-window sidebar mode, closing one of several tabs switches to a neighbor tab
+        // in place without closing the window.
+        if usesSingleWindowTabs && tabs.count > 1 {
+            _ = removeTab(target, detach: true, pruneBlocks: !blocksAlreadyClosed)
+            return false
+        }
+        // Capture closing tab's blocks before switching workspaces: in sidebar mode tabs are
+        // replaced without calling `removeTab`, and in native mode `withWorkspaceSwitchBatch`
+        // suppresses `controllerDidClose` cleanup.
+        let closingBlocks = blocksAlreadyClosed ? [] : target.content.pluginBlockKeys
+        if manager.showNextWorkspace(closing: self) {
+            if !closingBlocks.isEmpty {
+                manager.pruneClosedPluginBlocks(closingBlocks)
+            }
+            return false
+        }
+        return true
+    }
+
+    /// Awaits daemon close acknowledgments for any last-placement plugin blocks in `target`
+    /// before completing the tab or window close, keeping placements reachable on failure.
+    private func closeTabAwaitingBlocksIfNeeded(
+        _ target: TabItem,
+        handoffRemove: String?,
+        arenaRemoveGroup: String?,
+        closeWindowIfNeeded: NSWindow?,
+        alreadyClosedBlocks: Set<PluginBlockKey> = []
+    ) -> Bool {
+        let manager = SessionManager.shared
+        let lastBlocks = manager.lastPlacementPluginBlocks(in: target).filter { !alreadyClosedBlocks.contains($0) }
+        guard !lastBlocks.isEmpty else {
+            return completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: !alreadyClosedBlocks.isEmpty
+            )
+        }
+        let expectedWorkspace = self.workspaceID
+        let confirmedPaneIds = Set(target.content.paneIds)
+        let closedAfterThisBatch = alreadyClosedBlocks.union(lastBlocks)
+        manager.closePluginBlocksForTabClose(lastBlocks) { [weak self, weak target, weak closeWindowIfNeeded] ok in
+            guard let self, let target, ok, !self.isClosed, !target.isClosed,
+                  self.workspaceID == expectedWorkspace,
+                  target.windowController === self,
+                  self.tabs.contains(where: { $0 === target }) else { return }
+            let addedPanes = Set(target.content.paneIds).subtracting(confirmedPaneIds)
+            if !addedPanes.isEmpty {
+                let (reconfirmed, newHandoffRemove, newArenaRemoveGroup) = self.confirmClose(tab: target)
+                guard reconfirmed else { return }
+                let shouldCloseWindow = self.closeTabAwaitingBlocksIfNeeded(
+                    target,
+                    handoffRemove: newHandoffRemove,
+                    arenaRemoveGroup: newArenaRemoveGroup,
+                    closeWindowIfNeeded: closeWindowIfNeeded,
+                    alreadyClosedBlocks: closedAfterThisBatch
+                )
+                if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
+                return
+            }
+            let shouldCloseWindow = self.completeTabClose(
+                target,
+                handoffRemove: handoffRemove,
+                arenaRemoveGroup: arenaRemoveGroup,
+                blocksAlreadyClosed: true
+            )
+            if shouldCloseWindow, let win = closeWindowIfNeeded ?? self.window {
+                self.closingWithoutConfirmation = true
+                win.close()
+            }
+        }
+        return false
     }
 
     // MARK: NSWindowDelegate
@@ -794,25 +1665,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         let manager = SessionManager.shared
         if manager.isTerminating || closingWithoutConfirmation { return true }
+        if isPresentingCloseSheet { return false }
         let target = selectedTab
-        let (confirmed, handoffRemove) = confirmClose(tab: target)
+        let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
         guard confirmed else { return false }
-        for id in target.content.paneIds {
-            manager.sendClosePane(id)
-        }
-        if let handoffRemove {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { manager.removeHandoffWorktree(handoffRemove) }
-            }
-        }
-        // In single-window sidebar mode, closing one of several tabs switches to a neighbor tab
-        // in place without closing the window.
-        if usesSingleWindowTabs && tabs.count > 1 {
-            _ = removeTab(target, detach: true)
-            return false
-        }
-        // The window shows another workspace now, and this tab is gone with it.
-        return !manager.showNextWorkspace(closing: self)
+        return closeTabAwaitingBlocksIfNeeded(
+            target,
+            handoffRemove: handoffRemove,
+            arenaRemoveGroup: arenaRemoveGroup,
+            closeWindowIfNeeded: sender
+        )
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
@@ -820,6 +1682,30 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        isPresentingCloseSheet = false
+        layoutObservation?.invalidate()
+        layoutObservation = nil
+        responderObservation?.invalidate()
+        responderObservation = nil
+        keySequenceController.teardown()
+        pendingDiffReviewDraft = nil
+        _inspectorController?.teardown()
+        arenaTasksCancellable?.cancel()
+        arenaTasksCancellable = nil
+        if let bar = _arenaBannerBar {
+            bar.removeFromSuperview()
+            _arenaBannerBar = nil
+        }
+        if let waiting = _waitingAgentOverlay {
+            waiting.removeFromSuperview()
+            _waitingAgentOverlay = nil
+        }
+        if let overlay = _cursorEffectOverlay {
+            overlay.stopAndHide()
+            overlay.removeFromSuperview()
+            cursorEffectRouter.overlayView = nil
+            _cursorEffectOverlay = nil
+        }
         if !tabsTransferred {
             for tab in tabs {
                 tab.isClosed = true
@@ -834,18 +1720,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             pendingSidebarMatch = nil
             tabSplit?.match(pending)
         }
+        content.reconcileVisibleAgentChatModes()
         // A tab AppKit brings forward (the neighbour of one that closed) keeps the responder
         // it was left with: its sidebar, clicked to switch away, or none if never shown.
         // The terminal takes it back; the find bar's field, inside `content`, keeps it.
-        if let window, let view = content.focusedView,
+        if let window, let responder = content.activeResponder(for: content.focusedSurface),
            !((window.firstResponder as? NSView)?.isDescendant(of: content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         SessionManager.shared.controllerBecameKey(self)
+        KeySequenceRegistry.shared.activeController = keySequenceController
         content.focusedView?.reportFocus()
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        keySequenceController.focusLost()
         if !tabsTransferred {
             content.focusedView?.reportFocus()
         }
@@ -858,6 +1747,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResize(_ notification: Notification) {
+        layoutArenaBar()
+        layoutWaitingAgentOverlay()
         SessionManager.shared.scheduleLayoutSave()
     }
 
@@ -886,21 +1777,44 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func closePane(_ sender: Any?) {
-        SessionManager.shared.userClosePane(content.focusedPane)
+        switch content.focusedSurface {
+        case .pane(let pane):
+            SessionManager.shared.userClosePane(pane)
+        case .browser(let id):
+            SessionManager.shared.userCloseBrowser(id)
+        case .pluginBlock(let key):
+            SessionManager.shared.userClosePluginBlock(id: key.id, host: key.effectiveHost)
+        }
     }
 
     @objc func copyPaneID(_ sender: Any?) {
-        PasteboardCache.shared.writeString(focusedPane.copyText)
+        switch content.focusedSurface {
+        case .browser(let id):
+            PasteboardCache.shared.writeString(id)
+        case .pluginBlock(let key):
+            PasteboardCache.shared.writeString(key.id)
+        case .pane:
+            PasteboardCache.shared.writeString(focusedPane.copyText)
+        }
+    }
+
+    @objc func copySessionLink(_ sender: Any?) {
+        guard let pane = sessionLinkPane else { return }
+        SessionManager.shared.copySessionLink(for: pane, toastIn: content.focusedView)
+    }
+
+    var sessionLinkPane: PaneKey? {
+        isClosed ? nil : selectedTab.sessionLinkPane
     }
 
     @objc func toggleZoom(_ sender: Any?) {
         content.toggleZoom()
     }
 
-    /// Floats the focused pane above the splits, or docks it back.
+    /// Floats the focused surface above the splits, or docks it back.
     @objc func toggleFloat(_ sender: Any?) {
-        let pane = content.focusedPane
-        if !content.setFloating(pane, nil) {
+        let surface = content.focusedSurface
+        if !content.setFloatingSurface(surface, nil) {
             content.focusedView?.showToast("The only pane of the splits can't float")
         }
     }
@@ -922,13 +1836,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func movePaneToEdge(_ sender: Any?) {
         guard let tag = (sender as? NSMenuItem)?.tag, Self.edgeMoves.indices.contains(tag) else { return }
-        let pane = content.focusedPane
-        content.moveToEdge(pane, Self.edgeMoves[tag].edge)
-        content.focus(pane)
+        let surface = content.focusedSurface
+        content.moveSurfaceToEdge(surface, Self.edgeMoves[tag].edge)
+        content.focusSurface(surface)
     }
 
     @objc func minimizeFloatingPane(_ sender: Any?) {
-        content.setMinimized(content.focusedPane, true)
+        content.setMinimizedSurface(content.focusedSurface, true)
     }
 
     @objc func newFloatingPane(_ sender: Any?) {
@@ -936,11 +1850,30 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func moveFloatingPaneToNewTab(_ sender: Any?) {
-        SessionManager.shared.moveCardToNewTab(content.focusedPane, from: selectedTab)
+        SessionManager.shared.moveSurfaceCardToNewTab(content.focusedSurface, from: selectedTab)
+    }
+
+    var pickTargetBrowser: BrowserPaneController? {
+        content.focusedBrowserController ?? content.browserIds.lazy.compactMap { self.content.browserControllers[$0] }.first
+    }
+
+    @objc func pickBrowserElement(_ sender: Any?) {
+        guard let ctrl = pickTargetBrowser else { return }
+        ctrl.setPickElementMode(!ctrl.isPickingElement)
     }
 
     @objc func toggleAgentWall(_ sender: Any?) {
         SessionManager.shared.toggleAgentWall(in: self)
+    }
+
+    @objc func togglePaneChat(_ sender: Any?) {
+        guard !isQuick else { return }
+        content.togglePaneChat(content.focusedPane)
+    }
+
+    @objc func toggleChatTerminalDrawer(_ sender: Any?) {
+        guard !isQuick, !content.focusedSurface.isBrowser else { return }
+        content.toggleChatTerminalDrawer(content.focusedPane)
     }
 
     @objc func equalizeSplits(_ sender: Any?) {
@@ -962,16 +1895,67 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func movePaneUp(_ sender: Any?) { content.movePane(.up) }
     @objc func movePaneDown(_ sender: Any?) { content.movePane(.down) }
 
+    private func isTerminalDrawerResponderActive(for pane: PaneKey) -> Bool {
+        guard content.isChatDrawerOpen(pane), let tv = content.views[pane] else { return false }
+        return window?.firstResponder === tv
+    }
+
+    private func shouldRouteFindToTerminal(for pane: PaneKey) -> Bool {
+        guard content.isChatActive(pane) else { return true }
+        return isTerminalDrawerResponderActive(for: pane)
+            || (content.isChatDrawerOpen(pane) && content.isTerminalFindBarFocused(for: pane))
+    }
+
+    @objc func enterCopyMode(_ sender: Any?) {
+        let pane = content.focusedPane
+        guard (!content.isChatActive(pane) || isTerminalDrawerResponderActive(for: pane)),
+              let tv = content.focusedView, !tv.isDetached, !tv.isOffline else { return }
+        if window?.firstResponder !== tv {
+            window?.makeFirstResponder(tv)
+        }
+        tv.enterCopyMode(sender)
+    }
+
     @objc func showFind(_ sender: Any?) {
+        let pane = content.focusedPane
+        if !shouldRouteFindToTerminal(for: pane),
+           let chat = content.chatController(for: pane) {
+            chat.showFind()
+            return
+        }
+        if let tv = content.focusedView, tv.isInCopyMode {
+            tv.beginCopyModeSearch(forward: true)
+            return
+        }
         content.showFindBar()
     }
 
     @objc func findNext(_ sender: Any?) {
+        let pane = content.focusedPane
+        if !shouldRouteFindToTerminal(for: pane),
+           let chat = content.chatController(for: pane) {
+            chat.findNext()
+            return
+        }
+        if let tv = content.focusedView, tv.isInCopyMode {
+            tv.stepCopyModeSearch(forward: true)
+            return
+        }
         content.showFindBar()
         content.findBar?.findNext(sender)
     }
 
     @objc func findPrevious(_ sender: Any?) {
+        let pane = content.focusedPane
+        if !shouldRouteFindToTerminal(for: pane),
+           let chat = content.chatController(for: pane) {
+            chat.findPrevious()
+            return
+        }
+        if let tv = content.focusedView, tv.isInCopyMode {
+            tv.stepCopyModeSearch(forward: false)
+            return
+        }
         content.showFindBar()
         content.findBar?.findPrevious(sender)
     }
@@ -989,6 +1973,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var orderedTabItems: [TabItem] {
         let all = SessionManager.shared.windowTabs(of: self)
         return SessionManager.shared.config.sidebarTabs ? TabSidebarViewController.displayOrder(all) : all
+    }
+
+    private var selectableTabCount: Int {
+        let config = SessionManager.shared.config
+        if !isQuick, config.sidebarTabs, config.sidebarByHost || config.sidebarAllWorkspaces {
+            return TabSidebarViewController.shortcutTargets(for: self).count
+        }
+        if usesSingleWindowTabs && SessionManager.shared.group(of: self).count == 1 {
+            return orderedTabItems.count
+        }
+        return orderedTabs.count
     }
 
     /// Cmd+1...9 (tag = number; 9 selects the last tab).
@@ -1035,13 +2030,29 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         target.makeKeyAndOrderFront(nil)
         // Restore terminal focus if a sidebar or search field kept it.
         if let controller = target.windowController as? TerminalWindowController,
-           let view = controller.content.focusedView {
-            target.makeFirstResponder(view)
+           let responder = controller.content.activeResponder(for: controller.content.focusedPane) {
+            target.makeFirstResponder(responder)
         }
     }
 
     @objc func togglePinTab(_ sender: Any?) {
         SessionManager.shared.togglePin(selectedTab)
+    }
+
+    @objc func toggleMuteTab(_ sender: Any?) {
+        SessionManager.shared.toggleMute(selectedTab)
+    }
+
+    @objc func toggleUnreadTab(_ sender: Any?) {
+        SessionManager.shared.toggleUnread(selectedTab)
+    }
+
+    @objc func moveTabToNewWindow(_ sender: Any?) {
+        SessionManager.shared.tearOffTabToNewWindow(selectedTab)
+    }
+
+    @objc func moveTabToNewWorkspace(_ sender: Any?) {
+        SessionManager.shared.moveTabToNewWorkspace(selectedTab)
     }
 
     /// The "+" button of the native tab bar.
@@ -1051,12 +2062,56 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 }
 
 extension TerminalWindowController: NSMenuItemValidation {
+    private func canMoveFocus(_ direction: FocusDirection) -> Bool {
+        guard content.zoomedSurface == nil else { return false }
+        let focused = content.focusedSurface
+        guard let currentFrame = content.surfaceLayoutFrame(for: focused) else { return false }
+        let candidates = content.surfaceIds.compactMap { surface -> (SurfaceKey, CGRect)? in
+            guard surface != focused,
+                  content.root.containsSurface(surface) || !content.isCardHiddenSurface(surface),
+                  let frame = content.surfaceLayoutFrame(for: surface) else {
+                return nil
+            }
+            return (surface, frame)
+        }
+        return SplitLayoutGeometry.neighbor(of: currentFrame, among: candidates, direction) != nil
+    }
+
     /// Float Pane reads Dock Pane while the focused pane floats, and Show Floating Panes reads
     /// Hide Floating Panes while they show. The quick terminal floats none.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(enterCopyMode(_:)):
+            let pane = content.focusedPane
+            guard (!content.isChatActive(pane) || isTerminalDrawerResponderActive(for: pane)),
+                  let tv = content.focusedView else {
+                menuItem.title = "Enter Copy Mode"
+                return false
+            }
+            menuItem.title = tv.isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
+            return !tv.isDetached && !tv.isOffline
+        case #selector(togglePaneChat(_:)):
+            guard !content.focusedSurface.isBrowser else {
+                menuItem.title = "Show Agent Chat"
+                return false
+            }
+            let pane = content.focusedPane
+            menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Agent Chat"
+            return !isQuick && content.canToggleChat(pane)
+        case #selector(toggleChatTerminalDrawer(_:)):
+            guard !isQuick, !content.focusedSurface.isBrowser else {
+                menuItem.title = "Show Terminal Drawer"
+                return false
+            }
+            let pane = content.focusedPane
+            guard content.isChatActive(pane) else {
+                menuItem.title = "Show Terminal Drawer"
+                return false
+            }
+            menuItem.title = content.isChatDrawerOpen(pane) ? "Hide Terminal Drawer" : "Show Terminal Drawer"
+            return true
         case #selector(toggleFloat(_:)):
-            let floats = content.isFloating(content.focusedPane)
+            let floats = content.isFloatingSurface(content.focusedSurface)
             menuItem.title = floats ? "Dock Pane" : "Float Pane"
             return floats || !isQuick
         case #selector(toggleFloatingPanes(_:)):
@@ -1068,14 +2123,326 @@ extension TerminalWindowController: NSMenuItemValidation {
         case #selector(togglePinTab(_:)):
             menuItem.title = pinned ? "Unpin Tab" : "Pin Tab"
             return !isQuick && SessionManager.shared.config.sidebarTabs
+        case #selector(toggleMuteTab(_:)):
+            menuItem.title = muted ? "Unmute Tab" : "Mute Tab"
+            return !isQuick
+        case #selector(toggleUnreadTab(_:)):
+            menuItem.title = unread ? "Mark Tab as Read" : "Mark Tab as Unread"
+            return !isQuick
+        case #selector(moveTabToNewWindow(_:)), #selector(moveTabToNewWorkspace(_:)):
+            return !isQuick && SessionManager.shared.canTearOffTab(selectedTab)
         case #selector(movePaneToEdge(_:)):
-            return content.isFloating(content.focusedPane) || content.canMoveSplit(content.focusedPane)
+            return content.isFloatingSurface(content.focusedSurface) || content.canMoveSplitSurface(content.focusedSurface)
         case #selector(minimizeFloatingPane(_:)):
-            return content.isFloating(content.focusedPane)
+            return content.isFloatingSurface(content.focusedSurface)
         case #selector(moveFloatingPaneToNewTab(_:)):
-            return SessionManager.shared.canMoveCards(selectedTab) && content.isFloating(content.focusedPane)
+            return SessionManager.shared.canMoveCards(selectedTab) && content.isFloatingSurface(content.focusedSurface)
+        case #selector(copySessionLink(_:)):
+            return sessionLinkPane != nil
+        case #selector(toggleZoom(_:)):
+            if let card = content.floating.first(where: { $0.surfaceKey == content.focusedSurface }) {
+                menuItem.title = card.zoomed ? "Unzoom Split" : "Zoom Split"
+                return true
+            }
+            let zoomed = content.zoomedSurface != nil
+            menuItem.title = zoomed ? "Unzoom Split" : "Zoom Split"
+            return content.root.surfaces.count > 1 || zoomed
+        case #selector(focusLeft(_:)):
+            return canMoveFocus(.left)
+        case #selector(focusRight(_:)):
+            return canMoveFocus(.right)
+        case #selector(focusUp(_:)):
+            return canMoveFocus(.up)
+        case #selector(focusDown(_:)):
+            return canMoveFocus(.down)
+        case #selector(equalizeSplits(_:)):
+            return content.root.surfaces.count > 1
+        case #selector(resizeLeft(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .horizontal, delta: -0.05).1
+        case #selector(resizeRight(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .horizontal, delta: 0.05).1
+        case #selector(resizeUp(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .vertical, delta: -0.05).1
+        case #selector(resizeDown(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .vertical, delta: 0.05).1
+        case #selector(movePaneLeft(_:)):
+            return content.movePaneTarget(.left) != nil
+        case #selector(movePaneRight(_:)):
+            return content.movePaneTarget(.right) != nil
+        case #selector(movePaneUp(_:)):
+            return content.movePaneTarget(.up) != nil
+        case #selector(movePaneDown(_:)):
+            return content.movePaneTarget(.down) != nil
+        case #selector(selectTabByNumber(_:)):
+            guard !isQuick, window != nil else { return false }
+            let count = selectableTabCount
+            guard count > 0 else { return false }
+            return menuItem.tag >= 9 ? true : (menuItem.tag >= 1 && menuItem.tag <= count)
+        case #selector(pickBrowserElement(_:)):
+            let ctrl = pickTargetBrowser
+            menuItem.title = (ctrl?.isPickingElement == true) ? "Stop Picking Element" : "Pick Browser Element"
+            return !isQuick && ctrl != nil
         default:
             return true
         }
+    }
+}
+
+/// Constrains and persists the right-side inspector width in native-tab mode (`sidebarTabs == false`).
+@MainActor
+private final class NativeInspectorSplitDelegate: NSObject, NSSplitViewDelegate {
+    weak var inspector: InspectorController?
+    var isPlacingDivider = false
+
+    init(inspector: InspectorController) {
+        self.inspector = inspector
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedMinimumPosition }
+        let total = splitView.bounds.width
+        return max(240, total - InspectorController.maxWidth)
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedMaximumPosition }
+        let total = splitView.bounds.width
+        return max(240, total - InspectorController.minWidth)
+    }
+
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        guard splitView.subviews.count == 2 else {
+            splitView.adjustSubviews()
+            return
+        }
+        let bounds = splitView.bounds
+        let divider = splitView.dividerThickness
+        let available = max(0, bounds.width - divider)
+        let preferred = inspector?.preferredWidth ?? InspectorController.defaultWidth
+        let rightWidth = min(InspectorController.maxWidth, max(InspectorController.minWidth, preferred))
+        let clampedRight = available > 240 + InspectorController.minWidth
+            ? min(rightWidth, available - 240)
+            : min(rightWidth, available / 2)
+        let leftWidth = max(0, available - clampedRight)
+        splitView.subviews[0].frame = NSRect(x: 0, y: 0, width: leftWidth, height: bounds.height)
+        splitView.subviews[1].frame = NSRect(x: leftWidth + divider, y: 0, width: clampedRight, height: bounds.height)
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !isPlacingDivider,
+              let splitView = notification.object as? NSSplitView,
+              splitView.subviews.count == 2,
+              splitView.window?.inLiveResize != true else { return }
+        let width = splitView.subviews[1].frame.width
+        if width >= InspectorController.minWidth && width <= InspectorController.maxWidth {
+            inspector?.preferredWidth = width
+        }
+    }
+}
+
+// MARK: - Compare Arena Floating HUD
+
+/// Compact floating HUD mounted inside `TabContentView` when `selectedTab.compareGroup != nil`,
+/// working identically in both sidebar (`tabSplit`) and native (`nativeInspectorSplit`) modes.
+@MainActor
+final class ArenaBannerBar: NSView {
+    struct CandidatePill: Equatable, Sendable {
+        let taskID: String
+        let preset: String
+        let paneKey: PaneKey?
+        let agentStatus: AgentStatus?
+        let taskStatus: TaskStatus
+    }
+
+    var onFocusCandidate: ((PaneKey) -> Void)?
+    var onCompareDiffs: (() -> Void)?
+    var onSelectWinner: (() -> Void)?
+    var onExitArena: (() -> Void)?
+
+    private let stack = NSStackView()
+    private let titleLabel = NSTextField(labelWithString: "Arena")
+    private let pillsStack = NSStackView()
+    private let divider = NSView()
+    private let compareButton: NSButton
+    private let winnerButton: NSButton
+    private let exitButton: NSButton
+    private var pillPaneByTag: [Int: PaneKey] = [:]
+    private(set) var currentGroup: String = ""
+    private(set) var currentCandidates: [CandidatePill] = []
+
+    override init(frame frameRect: NSRect) {
+        compareButton = NSButton(title: "Compare Diffs…", target: nil, action: nil)
+        winnerButton = NSButton(title: "Select Winner…", target: nil, action: nil)
+        exitButton = NSButton(title: "Exit Arena", target: nil, action: nil)
+        let initialFrame = frameRect.width > 0 && frameRect.height > 0
+            ? frameRect
+            : NSRect(x: 0, y: 0, width: 460, height: 34)
+        super.init(frame: initialFrame)
+
+        wantsLayer = true
+        layer?.cornerRadius = ChromeRadius.control
+        layer?.borderWidth = ChromeStroke.width
+        shadow = NSShadow()
+        layer?.shadowOpacity = 0.25
+        layer?.shadowRadius = 6
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        pillsStack.orientation = .horizontal
+        pillsStack.spacing = 4
+        pillsStack.alignment = .centerY
+
+        divider.wantsLayer = true
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        let dividerHeight = divider.heightAnchor.constraint(equalToConstant: 14)
+        dividerHeight.priority = .defaultHigh
+        dividerHeight.isActive = true
+
+        compareButton.target = self
+        compareButton.action = #selector(compareClicked(_:))
+        compareButton.bezelStyle = .recessed
+        compareButton.isBordered = true
+        compareButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        compareButton.controlSize = .small
+
+        winnerButton.target = self
+        winnerButton.action = #selector(winnerClicked(_:))
+        winnerButton.bezelStyle = .recessed
+        winnerButton.isBordered = true
+        winnerButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        winnerButton.controlSize = .small
+
+        exitButton.target = self
+        exitButton.action = #selector(exitClicked(_:))
+        exitButton.bezelStyle = .recessed
+        exitButton.isBordered = true
+        exitButton.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        exitButton.controlSize = .small
+
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(titleLabel)
+        stack.addArrangedSubview(pillsStack)
+        stack.addArrangedSubview(divider)
+        stack.addArrangedSubview(compareButton)
+        stack.addArrangedSubview(winnerButton)
+        stack.addArrangedSubview(exitButton)
+
+        addSubview(stack)
+        let trailing = stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        trailing.priority = .defaultHigh
+        let bottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor)
+        bottom.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            trailing,
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            bottom,
+        ])
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var fittingSize: NSSize {
+        stack.fittingSize
+    }
+
+    var candidatePillTitlesForTesting: [String] {
+        pillsStack.arrangedSubviews.compactMap { ($0 as? NSButton)?.title }
+    }
+
+    var buttonTitlesForTesting: [String] {
+        [compareButton.title, winnerButton.title, exitButton.title]
+    }
+
+    func clickCompareDiffsForTesting() { compareClicked(nil) }
+    func clickSelectWinnerForTesting() { winnerClicked(nil) }
+    func clickExitArenaForTesting() { exitClicked(nil) }
+
+    func update(group: String, candidates: [CandidatePill]) {
+        currentGroup = group
+        currentCandidates = candidates
+        titleLabel.stringValue = "Arena"
+
+        for sub in pillsStack.arrangedSubviews {
+            pillsStack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        pillPaneByTag.removeAll()
+
+        let chrome = SessionManager.shared.config.chrome
+        for (idx, candidate) in candidates.enumerated() {
+            let dotGlyph: String
+            switch candidate.agentStatus {
+            case .working: dotGlyph = "◌"
+            case .needsInput: dotGlyph = "●"
+            case .done: dotGlyph = "✓"
+            case .error: dotGlyph = "✗"
+            case .idle, .none:
+                dotGlyph = candidate.taskStatus == .merged ? "✓" : "•"
+            }
+            let btn = NSButton(
+                title: "\(dotGlyph) \(candidate.preset)",
+                target: self,
+                action: #selector(candidatePillClicked(_:))
+            )
+            btn.tag = idx
+            btn.bezelStyle = .recessed
+            btn.isBordered = false
+            btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 4
+            btn.layer?.backgroundColor = chrome.control.cgColor
+            btn.contentTintColor = color(for: candidate, chrome: chrome)
+            btn.isEnabled = candidate.paneKey != nil
+            if let pane = candidate.paneKey {
+                pillPaneByTag[idx] = pane
+            }
+            pillsStack.addArrangedSubview(btn)
+        }
+    }
+
+    func applyTheme() {
+        let chrome = SessionManager.shared.config.chrome
+        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.96).cgColor
+        layer?.borderColor = chrome.stroke.cgColor
+        titleLabel.textColor = chrome.contentPrimary
+        divider.layer?.backgroundColor = chrome.stroke.cgColor
+        compareButton.contentTintColor = chrome.contentPrimary
+        winnerButton.contentTintColor = chrome.accent
+        exitButton.contentTintColor = chrome.contentSecondary
+    }
+
+    private func color(for candidate: CandidatePill, chrome: ChromePalette) -> NSColor {
+        if candidate.taskStatus == .merged { return chrome.success }
+        if candidate.taskStatus == .failed { return chrome.danger }
+        if let status = candidate.agentStatus { return status.color }
+        return chrome.contentSecondary
+    }
+
+    @objc private func candidatePillClicked(_ sender: NSButton) {
+        guard let pane = pillPaneByTag[sender.tag] else { return }
+        onFocusCandidate?(pane)
+    }
+
+    @objc private func compareClicked(_ sender: Any?) {
+        onCompareDiffs?()
+    }
+
+    @objc private func winnerClicked(_ sender: Any?) {
+        onSelectWinner?()
+    }
+
+    @objc private func exitClicked(_ sender: Any?) {
+        onExitArena?()
     }
 }

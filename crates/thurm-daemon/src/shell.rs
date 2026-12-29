@@ -1,6 +1,7 @@
 //! Building the command line and environment for a new pane, including automatic shell
 //! integration injection (zsh via ZDOTDIR, bash via --rcfile, fish via XDG_DATA_DIRS).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use thurm_config::{Config, Osc52Mode};
@@ -41,18 +42,49 @@ pub fn install_integration(state_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Thread-safe `getpwuid_r` lookup for the current user's passwd record. Never calls the
+/// non-reentrant `getpwuid`, which shares a process-global static buffer across threads and can
+/// corrupt strings when called concurrently.
+fn lookup_passwd_field(extract: impl Fn(&libc::passwd) -> *const libc::c_char) -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf_len = 4096usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let field = extract(&pwd);
+        if field.is_null() {
+            return None;
+        }
+        return unsafe { std::ffi::CStr::from_ptr(field) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+}
+
 /// The user's login shell: the account database first (like Terminal.app and Ghostty), since
 /// `$SHELL` is whatever the process that started the app or daemon happened to run in.
 pub fn user_shell() -> String {
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null()
-            && !(*pw).pw_shell.is_null()
-            && let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_shell).to_str()
-            && !s.is_empty()
-        {
-            return s.to_owned();
-        }
+    if let Some(s) = lookup_passwd_field(|pw| pw.pw_shell) {
+        return s;
     }
     if let Ok(s) = std::env::var("SHELL")
         && !s.is_empty()
@@ -63,19 +95,12 @@ pub fn user_shell() -> String {
 }
 
 fn user_name() -> Option<String> {
-    if let Ok(u) = std::env::var("USER") {
+    if let Ok(u) = std::env::var("USER")
+        && !u.is_empty()
+    {
         return Some(u);
     }
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
-            return None;
-        }
-        std::ffi::CStr::from_ptr((*pw).pw_name)
-            .to_str()
-            .ok()
-            .map(str::to_owned)
-    }
+    lookup_passwd_field(|pw| pw.pw_name)
 }
 
 pub struct PaneLaunch<'a> {
@@ -450,18 +475,127 @@ fn term_features(cfg: &Config) -> String {
 pub fn spawn_options(l: PaneLaunch<'_>) -> SpawnOptions {
     let shims = clip_shims(
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", target_os = "macos")),
     );
     spawn_options_with(l, shims, |k| std::env::var(k).ok())
 }
 
-/// [`spawn_options`], with the clipboard tools' directory (if installed) and the daemon's own
-/// environment (`inherited`) given.
-fn spawn_options_with(
+/// Builds [`SpawnOptions`] that directly executes `program` with `args` without running a login
+/// shell or evaluating shell startup files. Used by the safe server-side agent launcher.
+///
+/// - Rejects an explicitly supplied `cwd` that does not exist or is not a directory instead of
+///   falling back to `HOME`.
+/// - Keeps `PATH` independent of `cwd` by retaining only absolute entries from `[terminal.env]`
+///   overrides (falling back to trusted `host_tool_dirs()` or `/usr/bin:/bin`).
+/// - Preserves native non-UTF-8 `PATH` bytes through `SpawnOptions::native_path`, including when
+///   prepending clipboard shims.
+pub fn direct_spawn_options(
     l: PaneLaunch<'_>,
+    program: String,
+    args: Vec<String>,
+) -> Result<SpawnOptions, String> {
+    let shims = clip_shims(
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    );
+    let host_dirs = thurm_config::host_tool_dirs();
+    direct_spawn_options_with(
+        l,
+        program,
+        args,
+        shims,
+        &host_dirs,
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn direct_launch_native_path(
+    env: &mut Vec<(String, String)>,
+    host_dirs: &[PathBuf],
     shims: Option<PathBuf>,
+    inherited: &impl Fn(&str) -> Option<String>,
+) -> OsString {
+    // Capture any `[terminal.env]` / `extra_env` PATH override and remove string PATH entries so
+    // `SpawnOptions::native_path` is the single authoritative PATH for the child.
+    let override_path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone());
+    let has_display = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == v)
+            .map(|(_, val)| val.clone())
+            .or_else(|| inherited(v))
+            .is_some_and(|d| !d.is_empty())
+    });
+    env.retain(|(k, _)| k != "PATH");
+
+    let mut dirs: Vec<PathBuf> = override_path
+        .as_deref()
+        .map(|raw| {
+            std::env::split_paths(raw)
+                .filter(|p| p.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        dirs = host_dirs
+            .iter()
+            .filter(|p| p.is_absolute() && std::env::join_paths([p]).is_ok())
+            .cloned()
+            .collect();
+    }
+    if dirs.is_empty() {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
+    }
+    if !has_display
+        && let Some(shim_dir) = shims
+        && shim_dir.is_absolute()
+        && std::env::join_paths([&shim_dir]).is_ok()
+    {
+        env.push((ENV_CLIP_SHIMS.into(), shim_dir.display().to_string()));
+        dirs.insert(0, shim_dir);
+    }
+    std::env::join_paths(&dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
+}
+
+fn direct_spawn_options_with(
+    l: PaneLaunch<'_>,
+    program: String,
+    args: Vec<String>,
+    shims: Option<PathBuf>,
+    host_dirs: &[PathBuf],
     inherited: impl Fn(&str) -> Option<String>,
-) -> SpawnOptions {
+) -> Result<SpawnOptions, String> {
+    let cwd = match l.cwd.as_deref() {
+        Some(raw) => {
+            let expanded = thurm_config::expand_home(raw);
+            if !expanded.is_dir() {
+                return Err(format!("working directory is not available: {raw}"));
+            }
+            Some(expanded)
+        }
+        None => std::env::var_os("HOME").map(PathBuf::from),
+    };
+    let mut env = build_pane_env(&l);
+    let native_path = direct_launch_native_path(&mut env, host_dirs, shims, &inherited);
+    Ok(SpawnOptions {
+        program,
+        args,
+        argv0: None,
+        cwd,
+        env,
+        native_path: Some(native_path),
+        strict_cwd: true,
+        strict_direct_exec: true,
+        size: l.size,
+    })
+}
+
+fn build_pane_env(l: &PaneLaunch<'_>) -> Vec<(String, String)> {
     let cfg = l.config;
     let mut env: Vec<(String, String)> = vec![
         ("TERM".into(), cfg.terminal.term.clone()),
@@ -475,6 +609,13 @@ fn spawn_options_with(
         (ENV_PANE_ID.into(), l.id.to_string()),
         (ENV_SOCKET.into(), l.socket.display().to_string()),
     ];
+    if matches!(cfg.terminal.osc52, Osc52Mode::Copy | Osc52Mode::CopyPaste) {
+        // Panes intentionally strip SSH_* variables and may be viewed from a remote desktop,
+        // web, or mobile client even on a host with a local clipboard (macOS or a Linux
+        // desktop). Pi uses its native clipboard before pbcopy on macOS and only emits OSC 52
+        // when SSH_*/MOSH_CONNECTION or PI_CLIPBOARD_OSC52=1 is set.
+        env.push(("PI_CLIPBOARD_OSC52".into(), "1".into()));
+    }
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
         env.push(("LANG".into(), "en_US.UTF-8".into()));
     }
@@ -484,7 +625,20 @@ fn spawn_options_with(
     for (k, v) in &cfg.terminal.env {
         env.push((k.clone(), v.clone()));
     }
-    env.extend(l.extra_env);
+    env.extend(l.extra_env.iter().cloned());
+    // Host-controlled ACP shell-interception settings always override the daemon's inherited
+    // environment, `[terminal.env]`, and client `extra_env` so stale or untrusted env values
+    // cannot enable or suppress interception.
+    env.retain(|(k, _)| k != "THURM_ACP_AUTO" && k != "THURM_ACP_KEEP_TUI");
+    env.push((
+        "THURM_ACP_AUTO".into(),
+        if cfg.agents.acp.auto_intercept {
+            "1".into()
+        } else {
+            String::new()
+        },
+    ));
+    env.push(("THURM_ACP_KEEP_TUI".into(), cfg.agents.acp.keep_tui.join(",")));
     // OSC 7577 token is set after `[terminal.env]` and client `extra_env` so config/clients
     // can never override or share a pane's per-terminal secret token.
     env.retain(|(k, _)| k != ENV_OSC7577_TOKEN);
@@ -514,13 +668,30 @@ fn spawn_options_with(
     env.push((ENV_RESUME_EXEC.into(), resume_exec));
     env.push((ENV_RESUME_TICKET.into(), resume_ticket));
     env.push((ENV_RESUME_INIT.into(), String::new()));
+    env
+}
+
+/// [`spawn_options`], with the clipboard tools' directory (if installed) and the daemon's own
+/// environment (`inherited`) given.
+fn spawn_options_with(
+    l: PaneLaunch<'_>,
+    shims: Option<PathBuf>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> SpawnOptions {
+    let cfg = l.config;
+    let resume_hook = l
+        .resume_hook
+        .filter(|_| cfg.terminal.shell_integration && l.integration_dir.is_some())
+        .filter(|(_, ticket)| is_resume_ticket(ticket));
+    let fish_hook = resume_hook.is_some() && interactive_shell_name(cfg) == "fish";
+    let mut env = build_pane_env(&l);
     // Last: on the PATH and display the pane ends up with, `[terminal.env]` and the client's
     // variables included.
     let shims = add_clip_shims(&mut env, shims, inherited);
-
     let cwd = l
         .cwd
-        .map(|c| thurm_config::expand_home(&c))
+        .as_deref()
+        .map(thurm_config::expand_home)
         .filter(|p| p.is_dir())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
 
@@ -535,6 +706,9 @@ fn spawn_options_with(
             argv0: None,
             cwd,
             env,
+            native_path: None,
+            strict_cwd: false,
+            strict_direct_exec: false,
             size: l.size,
         };
     }
@@ -654,6 +828,9 @@ fn spawn_options_with(
             argv0: None,
             cwd,
             env,
+            native_path: None,
+            strict_cwd: false,
+            strict_direct_exec: false,
             size: l.size,
         };
     }
@@ -665,15 +842,24 @@ fn spawn_options_with(
         args,
         cwd,
         env,
+        native_path: None,
+        strict_cwd: false,
+        strict_direct_exec: false,
         size: l.size,
     }
 }
 
-/// The clipboard tools `thurm remote doctor` installed under `home`, for panes on a Linux host:
-/// there `xclip` and the rest reach the app's clipboard instead (see [`add_clip_shims`]).
-fn clip_shims(home: Option<&Path>, linux: bool) -> Option<PathBuf> {
+/// The clipboard tools `thurm remote doctor` installed under `home`, for panes on a Linux or
+/// macOS host: there `pbcopy`, `xclip` and the rest reach the app's clipboard instead (see
+/// [`add_clip_shims`]). Rejects symlinked `shims` directories.
+fn clip_shims(home: Option<&Path>, supported_os: bool) -> Option<PathBuf> {
+    if !supported_os {
+        return None;
+    }
     let dir = home?.join(thurm_proto::CLIP_SHIMS_DIR);
-    (linux && dir.is_dir()).then_some(dir)
+    std::fs::symlink_metadata(&dir)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        .then_some(dir)
 }
 
 /// Puts `shims` first on the PATH of a pane whose `env` (later entries win over earlier ones
@@ -735,7 +921,8 @@ const CLIP_SHIMS_SH: &str = concat!(
     "unset IFS; set +f; case $PATH in *:) p=\"$p:\";; esac; ",
     "if [ -z \"$DISPLAY$WAYLAND_DISPLAY\" ]; then ",
     "if [ $n = 0 ]; then p=$THURM_CLIP_SHIMS; else p=\"$THURM_CLIP_SHIMS:$p\"; fi; ",
-    // With a display and nothing but the shims on PATH, PATH stays: an empty one finds nothing.
+    // With a display and nothing but the shims on PATH, keep PATH rather than leaving PATH=""
+    // (which searches only the current working directory).
     "elif [ $n = 0 ]; then p=$PATH; fi; ",
     "PATH=$p; export PATH; exec \"$@\"",
 );
@@ -779,9 +966,39 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+pub(crate) fn is_unsafe_shell_scalar(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+fn has_unsafe_shell_scalar(s: &str) -> bool {
+    s.chars().any(is_unsafe_shell_scalar)
+}
+
 pub fn try_shell_quote(s: &str) -> Result<String, &'static str> {
     if s.contains('\0') {
         return Err("shell argument contains NUL byte");
+    }
+    Ok(shell_quote(s))
+}
+
+/// Strictly validates and POSIX-quotes `s` before typing into an interactive PTY, rejecting all
+/// control, invisible-format, and U+2028/U+2029 scalars.
+pub fn try_shell_quote_strict(s: &str) -> Result<String, &'static str> {
+    if has_unsafe_shell_scalar(s) {
+        return Err("shell argument contains unsafe control or format character");
     }
     Ok(shell_quote(s))
 }
@@ -813,6 +1030,15 @@ pub fn try_fish_quote(s: &str) -> Result<String, &'static str> {
     Ok(fish_quote(s))
 }
 
+/// Strictly validates and fish-quotes `s` before typing into an interactive PTY, rejecting all
+/// control, invisible-format, and U+2028/U+2029 scalars.
+pub fn try_fish_quote_strict(s: &str) -> Result<String, &'static str> {
+    if has_unsafe_shell_scalar(s) {
+        return Err("shell argument contains unsafe control or format character");
+    }
+    Ok(fish_quote(s))
+}
+
 pub fn is_fish(shell: &str) -> bool {
     shell.rsplit('/').next().unwrap_or(shell).trim_start_matches('-') == "fish"
 }
@@ -830,6 +1056,15 @@ pub fn try_quote_for_shell(shell: &str, s: &str) -> Result<String, &'static str>
         try_fish_quote(s)
     } else {
         try_shell_quote(s)
+    }
+}
+
+/// Strictly validates and quotes `s` for `shell` before typing into an interactive PTY.
+pub fn try_quote_for_shell_strict(shell: &str, s: &str) -> Result<String, &'static str> {
+    if is_fish(shell) {
+        try_fish_quote_strict(s)
+    } else {
+        try_shell_quote_strict(s)
     }
 }
 
@@ -954,6 +1189,73 @@ mod tests {
         let restored = launch(Some((Path::new("/bin/thurmd"), "ab".repeat(16).as_str())));
         assert_eq!(values(&restored, "THURM_RESUME_EXEC"), ["/bin/thurmd"]);
         assert_eq!(values(&restored, "THURM_RESUME_TICKET"), ["ab".repeat(16)]);
+    }
+
+    #[test]
+    fn acp_shell_env_overrides_inherited_and_client_values() {
+        let sock = PathBuf::from("/tmp/s.sock");
+        let mut cfg = Config::default();
+        cfg.terminal.env.insert("THURM_ACP_AUTO".into(), "1".into());
+        cfg.terminal
+            .env
+            .insert("THURM_ACP_KEEP_TUI".into(), "codex".into());
+
+        let values = |env: &[(String, String)], key: &str| {
+            env.iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let disabled = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: None,
+                extra_env: vec![
+                    ("THURM_ACP_AUTO".into(), "1".into()),
+                    ("THURM_ACP_KEEP_TUI".into(), "claude".into()),
+                ],
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        )
+        .env;
+        assert_eq!(values(&disabled, "THURM_ACP_AUTO"), [""]);
+        assert_eq!(values(&disabled, "THURM_ACP_KEEP_TUI"), [""]);
+
+        cfg.agents.acp.auto_intercept = true;
+        cfg.agents.acp.keep_tui = vec!["codex".into(), "agy".into()];
+        let enabled = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: None,
+                extra_env: vec![
+                    ("THURM_ACP_AUTO".into(), "0".into()),
+                    ("THURM_ACP_KEEP_TUI".into(), "".into()),
+                ],
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        )
+        .env;
+        assert_eq!(values(&enabled, "THURM_ACP_AUTO"), ["1"]);
+        assert_eq!(values(&enabled, "THURM_ACP_KEEP_TUI"), ["codex,agy"]);
     }
 
     #[test]
@@ -1175,14 +1477,133 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_tools_only_on_a_linux_host() {
+    fn pi_clipboard_osc52_env() {
+        // Default (`osc52 = "copy"`) and `copy-paste` opt Pi into OSC 52 so copies from
+        // remote macOS and desktop Linux panes still reach attached Thurm clients.
+        assert_eq!(
+            last(&env_of(&Config::default()), "PI_CLIPBOARD_OSC52"),
+            Some("1")
+        );
+
+        let mut cfg = Config::default();
+        cfg.terminal.osc52 = Osc52Mode::CopyPaste;
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), Some("1"));
+
+        // Explicit command panes get the same default.
+        let sock = PathBuf::from("/tmp/x.sock");
+        let cmd_opts = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: Some(vec!["pi".into()]),
+                cwd: None,
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        );
+        assert_eq!(last(&cmd_opts.env, "PI_CLIPBOARD_OSC52"), Some("1"));
+
+        // Copies off (`disabled` / `paste`): not set.
+        cfg.terminal.osc52 = Osc52Mode::Paste;
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), None);
+        cfg.terminal.osc52 = Osc52Mode::Disabled;
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), None);
+
+        // User `[terminal.env]` and client `extra_env` still override the default.
+        let mut cfg = Config::default();
+        cfg.terminal
+            .env
+            .insert("PI_CLIPBOARD_OSC52".into(), "0".into());
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), Some("0"));
+
+        let extra_opts = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: None,
+                extra_env: vec![("PI_CLIPBOARD_OSC52".into(), String::new())],
+                size: PaneSize::default(),
+                config: &Config::default(),
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        );
+        assert_eq!(last(&extra_opts.env, "PI_CLIPBOARD_OSC52"), Some(""));
+    }
+
+    #[test]
+    fn clipboard_tools_on_linux_and_macos_hosts() {
         let home = std::env::temp_dir().join(format!("thurm-shims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
         assert_eq!(clip_shims(Some(&home), true), None, "not installed");
         let dir = home.join(thurm_proto::CLIP_SHIMS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(clip_shims(Some(&home), true), Some(dir));
-        assert_eq!(clip_shims(Some(&home), false), None, "macOS has pbcopy");
+        assert_eq!(clip_shims(Some(&home), true), Some(dir.clone()));
+        assert_eq!(clip_shims(Some(&home), false), None, "unsupported OS");
         assert_eq!(clip_shims(None, true), None);
+
+        // `spawn_options` enables shims on both Linux and macOS when installed and no display
+        // is set (in a clean `spawn_options_with` invocation matching `spawn_options`).
+        let sock = PathBuf::from("/tmp/x.sock");
+        let cfg = Config::default();
+        let enabled = clip_shims(
+            Some(&home),
+            cfg!(any(target_os = "linux", target_os = "macos")),
+        );
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(enabled.as_ref(), Some(&dir));
+            let opts = spawn_options_with(
+                PaneLaunch {
+                    id: 1,
+                    command: None,
+                    cwd: None,
+                    extra_env: Vec::new(),
+                    size: PaneSize::default(),
+                    config: &cfg,
+                    socket: &sock,
+                    integration_dir: None,
+                    token: "",
+                    resume_token: None,
+                    resume_hook: None,
+                },
+                enabled,
+                |k| (k == "PATH").then(|| "/usr/bin".to_owned()),
+            );
+            assert_eq!(last(&opts.env, ENV_CLIP_SHIMS), Some(dir.to_str().unwrap()));
+            let expected_path = format!("{}:/usr/bin", dir.display());
+            assert_eq!(last(&opts.env, "PATH"), Some(expected_path.as_str()));
+        }
+
+        // A symlinked `shims` directory (or a regular file) must be rejected.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let target = home.join("real-shims-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert_eq!(
+            clip_shims(Some(&home), true),
+            None,
+            "symlinked shims directory must be rejected"
+        );
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::write(&dir, b"not a dir").unwrap();
+        assert_eq!(
+            clip_shims(Some(&home), true),
+            None,
+            "regular file at shims path must be rejected"
+        );
+
         let _ = std::fs::remove_dir_all(home);
     }
 
@@ -1428,6 +1849,33 @@ mod tests {
         assert!(try_shell_quote("a\0b").is_err());
         assert!(try_quote_for_shell("/usr/bin/fish", "a\0b").is_err());
         assert!(try_quote_for_shell("/bin/sh", "a\0b").is_err());
+        for ok in [
+            "line1\nline2",
+            "👨\u{200D}👩\u{200D}👧",
+            "می\u{200C}خواهم",
+        ] {
+            assert!(try_fish_quote(ok).is_ok(), "{ok:?}");
+            assert!(try_shell_quote(ok).is_ok(), "{ok:?}");
+            assert!(try_quote_for_shell("/usr/bin/fish", ok).is_ok(), "{ok:?}");
+            assert!(try_quote_for_shell("/bin/sh", ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "a\u{202E}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{200B}b",
+        ] {
+            assert!(try_fish_quote_strict(bad).is_err(), "{bad:?}");
+            assert!(try_shell_quote_strict(bad).is_err(), "{bad:?}");
+            assert!(
+                try_quote_for_shell_strict("/usr/bin/fish", bad).is_err(),
+                "{bad:?}"
+            );
+            assert!(try_quote_for_shell_strict("/bin/sh", bad).is_err(), "{bad:?}");
+        }
         assert_eq!(quote_for_shell("/usr/bin/fish", "%self"), "'%self'");
         assert_eq!(quote_for_shell("/bin/sh", "%self"), "%self");
 
@@ -1846,6 +2294,194 @@ mod tests {
         std::fs::write(&leftover, b"leftover").unwrap();
         install_integration(&state_dir).unwrap();
         assert!(!leftover.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_user_shell_and_name_lookups_never_corrupt() {
+        let expected_shell = user_shell();
+        let expected_name = lookup_passwd_field(|pw| pw.pw_name);
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let expected_shell = expected_shell.clone();
+                let expected_name = expected_name.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let sh = user_shell();
+                        assert_eq!(sh, expected_shell);
+                        assert!(!sh.contains('\0'));
+                        let name = lookup_passwd_field(|pw| pw.pw_name);
+                        assert_eq!(name, expected_name);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_spawn_options_preserves_native_path_filters_relative_and_rejects_missing_cwd() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("thurm-shell-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let non_utf8_dir = PathBuf::from(OsStr::from_bytes(b"/opt/tools-\xff/bin"));
+        let host_dirs = vec![non_utf8_dir.clone(), PathBuf::from("/usr/bin")];
+        let shim_dir = PathBuf::from("/opt/thurm-shims");
+
+        // 1. Mixed UTF-8 + non-UTF-8 host dirs preserved verbatim with shims prepended when no DISPLAY.
+        let cfg = Config::default();
+        let opts = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            Some(shim_dir.clone()),
+            &host_dirs,
+            |_| None,
+        )
+        .unwrap();
+        assert!(opts.strict_cwd);
+        assert!(opts.strict_direct_exec);
+        assert!(!opts.env.iter().any(|(k, _)| k == "PATH"));
+        assert_eq!(
+            opts.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/thurm-shims:/opt/tools-\xff/bin:/usr/bin"
+        );
+
+        // 2. DISPLAY set suppresses clipboard shims while preserving native PATH.
+        let opts_disp = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            Some(shim_dir.clone()),
+            &host_dirs,
+            |k| (k == "DISPLAY").then(|| ":0".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            opts_disp.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/tools-\xff/bin:/usr/bin"
+        );
+
+        // 3. `[terminal.env]` PATH override strips relative and empty components; all-relative falls back to host_dirs.
+        let mut cfg_rel = Config::default();
+        cfg_rel
+            .terminal
+            .env
+            .insert("PATH".into(), ".:./bin::relative:/opt/custom/bin".into());
+        let opts_rel = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg_rel,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            None,
+            &host_dirs,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            opts_rel.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/custom/bin"
+        );
+
+        let mut cfg_only_rel = Config::default();
+        cfg_only_rel
+            .terminal
+            .env
+            .insert("PATH".into(), ".:relative:".into());
+        let opts_fb = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg_only_rel,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            None,
+            &host_dirs,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            opts_fb.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/tools-\xff/bin:/usr/bin"
+        );
+
+        // 4. Explicit missing cwd returns an error instead of falling back to HOME.
+        let missing = dir.join("missing");
+        let err = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(missing.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            None,
+            &host_dirs,
+            |_| None,
+        )
+        .err()
+        .expect("missing explicit cwd must fail");
+        assert!(err.contains("working directory is not available"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

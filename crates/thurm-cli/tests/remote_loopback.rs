@@ -170,6 +170,7 @@ fn setup() -> Option<World> {
             "-o".into(),
             "StrictHostKeyChecking=yes".into(),
         ],
+        ssh_agent: thurm_remote::SshAgentConfig::default(),
     };
     let ssh = ssh_with("user");
     // Wait for sshd.
@@ -241,12 +242,7 @@ fn remote(name: &str, socket: Option<String>) -> RemoteConfig {
         name: name.into(),
         host: "127.0.0.1".into(),
         socket,
-        enabled: true,
-        clipboard_read: Default::default(),
-        tailnet: None,
-        forward_links: true,
-        daemon_id: None,
-        icon: None,
+        ..Default::default()
     }
 }
 
@@ -415,7 +411,7 @@ fn remote_workspace_over_loopback_ssh() {
 
     // 2b. The doctor: what is left, and the fixes Thurm runs over ssh.
     let bins = Some(w.bins.as_path());
-    let r = doctor::run(&w.ssh, "loop", None, bins).unwrap();
+    let r = doctor::run(&w.ssh, "loop", None, bins, false).unwrap();
     let state = |r: &doctor::Report, id: &str| r.check(id).map(|c| c.state);
     assert_eq!(state(&r, "thurm"), Some(State::Ok), "{:#?}", r.checks);
     assert_eq!(state(&r, "daemon"), Some(State::Ok));
@@ -436,7 +432,7 @@ fn remote_workspace_over_loopback_ssh() {
     let claude = w.base.join("rhome/.local/bin/claude");
     std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let r = doctor::run(&w.ssh, "loop", None, bins).unwrap();
+    let r = doctor::run(&w.ssh, "loop", None, bins, false).unwrap();
     assert_eq!(state(&r, "path"), Some(State::Ok));
     assert_eq!(state(&r, "agent.claude"), Some(State::Ok));
     assert_eq!(state(&r, "hooks.claude"), Some(State::Fail));
@@ -450,7 +446,7 @@ fn remote_workspace_over_loopback_ssh() {
     assert!(out.contains("hooks installed"), "{out}");
     let settings = std::fs::read_to_string(w.base.join("rhome/.claude/settings.json")).unwrap();
     assert!(settings.contains("agent-hook claude"));
-    let r = doctor::run(&w.ssh, "loop", None, bins).unwrap();
+    let r = doctor::run(&w.ssh, "loop", None, bins, false).unwrap();
     assert_eq!(state(&r, "hooks.claude"), Some(State::Ok));
     let argv = w.ssh.interactive_argv("exec claude").unwrap();
     assert!(argv.contains(&"-t".to_owned()) && argv.last().unwrap().starts_with("sh -c "));
@@ -850,13 +846,30 @@ fn remote_workspace_over_loopback_ssh() {
     assert!(forward.wait().unwrap().success());
     assert!(std::net::TcpStream::connect(("127.0.0.1", fwd_port)).is_err());
 
-    // 5. The tunnel dies: reconnect with backoff; the remote pane is still there.
+    // 5. The tunnel dies: reconnect; the remote pane is still there.
     let pid = s.tunnel_pid.expect("tunnel pid");
+    let before = watch.seen.lock().len();
     unsafe {
         kill(pid as i32, 9);
     }
-    watch.wait(&sup, Phase::Reconnecting, 10);
-    let s = watch.wait(&sup, Phase::Connected, 30);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let s = loop {
+        let saw_reconnecting = watch.seen.lock()[before..]
+            .iter()
+            .any(|s| s.phase == Phase::Reconnecting);
+        let s = sup.status();
+        if saw_reconnecting && s.phase == Phase::Connected && s.tunnel_pid != Some(pid) {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waited for Reconnecting -> Connected with new pid; now {:?}: {:?}\nhistory: {:?}",
+            s.phase,
+            s.message,
+            watch.seen.lock().iter().map(|s| s.phase).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_ne!(s.tunnel_pid, Some(pid));
     let c = connect(&local);
     wait_screen(&c, pane, "remote-42");

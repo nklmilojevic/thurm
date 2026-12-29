@@ -9,15 +9,45 @@
 pub mod bytes;
 pub mod codec;
 pub mod ext;
+pub mod host_book;
 pub mod layout;
+pub mod share;
 pub mod stream;
 pub mod tailnet;
 pub mod template;
+pub mod todo;
 
 use serde::{Deserialize, Serialize};
 
-pub use layout::{FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin, WindowLayout};
-pub use tailnet::{Principal, PrincipalKind, TailscaleStatus};
+pub use host_book::{
+    DISCOVER_MAX_PEERS, DiscoveredPeer, HOST_BOOK_ID_MAX_BYTES, HOST_BOOK_MAX_HOST_KEYS,
+    HOST_BOOK_MAX_RECORDS, HOST_BOOK_MAX_TAILNET_URLS, HOST_BOOK_NAME_MAX_BYTES,
+    HOST_BOOK_PATCH_SIGN_DOMAIN, HOST_BOOK_SIGN_DOMAIN, HostBookPatch, HostBookWriterInfo,
+    PeerProbeStatus, SignedHostBook, SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter,
+    canonical_host_book_bytes, canonical_host_book_patch_bytes, normalize_record,
+    validate_host_book_patch, validate_signed_host_book, validate_synced_host_record,
+    validate_trusted_writer,
+};
+pub use layout::{
+    FloatingBrowser, FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin,
+    WindowLayout,
+};
+pub use share::{
+    DEFAULT_SHARE_TTL_SECS, MAX_ACTIVE_SHARES, MAX_CONTROL_REASON_BYTES, MAX_PEERS_PER_SHARE,
+    MAX_PRESENCE_PER_PANE, MAX_SHARE_LABEL_BYTES, MAX_SHARE_TTL_SECS, MIN_SHARE_TTL_SECS,
+    PeerPresence, SHARE_ID_LEN, SHARE_SECRET_LEN, ShareControlRequest, ShareInfo, ShareMode,
+    ShareScope, ShareSessionState, ct_eq_32, validate_control_reason, validate_share_id,
+    validate_share_label, validate_share_secret, validate_share_ttl,
+};
+pub use tailnet::{
+    IngressPreamble, IrohPeerInfo, IrohRevokeOutcome, IrohStatus, Principal, PrincipalKind,
+    TailscaleStatus,
+};
+pub use todo::{
+    TODO_MAX_GROUPS, TODO_MAX_ITEMS, TODO_MAX_LISTS, TODO_MAX_NAME_BYTES, TODO_MAX_TEXT_BYTES,
+    TODO_MAX_TITLE_BYTES, TodoGroup, TodoItem, TodoList, TodoListKey, TodoOp, TodoStatus,
+    TodoSummary,
+};
 
 /// Bumped whenever the wire format changes incompatibly.
 ///
@@ -101,6 +131,23 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_GIT_DIFF_SCOPES,
     CAP_PERMISSION_ACTIONS,
     CAP_AGENT_INTERRUPT,
+    CAP_TODO,
+    CAP_IDEMPOTENCY,
+    CAP_UNDO_CLOSE,
+    CAP_PROGRAM_RESUME_V2,
+    CAP_AGENT_MEDIA,
+    CAP_AGENT_POLICY,
+    CAP_TAILNET_DISCOVER,
+    CAP_HOST_BOOK_SYNC,
+    CAP_NVIM_LAYOUT,
+    CAP_NVIM_OPEN,
+    CAP_REPLAY,
+    CAP_SHARE,
+    CAP_PRESENCE,
+    CAP_AGENT_LAUNCHER,
+    CAP_TRANSFER_CWD,
+    CAP_HOOK_DECISION,
+    CAP_IOS_BUILDS,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -124,9 +171,18 @@ pub const CAP_DIAL_AT: &str = "dial-at";
 /// hosts, `thurm remote forward`): while one is connected, the daemon watches its panes' ports.
 /// Not in [`CAPABILITIES`], so other clients don't start that watch.
 pub const CAP_PORT_EVENTS: &str = "port-events";
+/// Sent alongside [`CAP_PORT_EVENTS`] by a client that decodes [`Event::PortsChangedV2`] carrying
+/// [`PortEntryV2`] (optional wildcard `v6_only` reachability). Not in [`CAPABILITIES`], so other
+/// clients don't start port watching; older daemons ignore it and keep sending
+/// [`Event::PortsChanged`].
+pub const CAP_PORT_EVENTS_V2: &str = "port-events-v2";
 /// The daemon takes files on streams and sends its files back: it answers
 /// [`Request::UploadBegin`] and [`Request::DownloadBegin`]. Implies [`CAP_STREAMS`].
 pub const CAP_TRANSFER: &str = "transfer";
+
+/// The daemon accepts CWD-targeted and recursive folder uploads via [`Request::UploadBeginCwd`].
+/// Implies [`CAP_TRANSFER`].
+pub const CAP_TRANSFER_CWD: &str = "transfer-cwd";
 
 /// The daemon copies files to and from paths its caller names: it answers [`Request::CopyTo`]
 /// and [`Request::CopyFrom`] (`thurm cp`). Implies [`CAP_STREAMS`].
@@ -155,9 +211,136 @@ pub const CAP_PERMISSION_ACTIONS: &str = "permission-actions";
 /// its native interrupt key sequence.
 pub const CAP_AGENT_INTERRUPT: &str = "agent-interrupt";
 
+/// Native interactive todo checklists: [`Request::TodoListAll`], [`Request::TodoGet`],
+/// [`Request::TodoSet`], [`Request::TodoMutate`], [`Request::TodoClear`],
+/// [`Event::TodoChanged`], and [`UiCommand::TodoInspector`].
+pub const CAP_TODO: &str = "todo";
+
+/// The daemon answers [`Request::CreatePaneIdempotent`] with caller-scoped idempotency
+/// deduplication and emits [`Event::EventDropped`] on bounded outbound queue overflow.
+pub const CAP_IDEMPOTENCY: &str = "idempotency";
+
+/// The daemon answers [`Request::ClosePaneUndoable`], [`Request::ClosePanesUndoable`], and
+/// [`Request::UndoClose`] with bounded, caller-scoped TTL quarantine for recently closed panes.
+pub const CAP_UNDO_CLOSE: &str = "undo_close";
+
+/// The daemon supports Program Resume v2 flag rewriting, env allowlists, and foreground detection,
+/// and answers [`Request::ResumeRecordsV2`] with [`Response::ResumeRecordsV2`].
+pub const CAP_PROGRAM_RESUME_V2: &str = "program-resume-v2";
+
+/// Maximum quarantine TTL (in seconds) accepted by [`Request::ClosePaneUndoable`] and
+/// [`Request::ClosePanesUndoable`].
+pub const MAX_UNDOABLE_FOR_SECS: u32 = 600;
+
+/// Maximum number of panes accepted in a single [`Request::ClosePanesUndoable`] batch.
+pub const MAX_UNDO_GROUP_PANES: usize = 32;
+
+/// Maximum byte length of a caller-supplied [`Request::CreatePaneIdempotent::idempotency_key`].
+pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 128;
+
+/// Validates a caller-supplied idempotency key.
+///
+/// Rejects empty or whitespace-only keys, keys exceeding [`IDEMPOTENCY_KEY_MAX_BYTES`] bytes,
+/// and keys containing control characters or Unicode line/paragraph separators.
+pub fn validate_idempotency_key(key: &str) -> Result<(), &'static str> {
+    if key.trim().is_empty() {
+        return Err("idempotency_key must not be empty or whitespace-only");
+    }
+    if key.len() > IDEMPOTENCY_KEY_MAX_BYTES {
+        return Err("idempotency_key must not exceed 128 bytes");
+    }
+    if key
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("idempotency_key must not contain control characters");
+    }
+    Ok(())
+}
+
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
 pub const CAP_AGENT_STREAM: &str = "agent-stream";
+
+/// The daemon answers [`Request::SubscribeAgentV2`], [`Request::AgentStreamPageV2`], and
+/// [`Request::ReadAgentMedia`], and pushes [`Event::AgentStreamV2`] deltas carrying safe raster
+/// [`AgentMediaRef`] attachments for subscribed panes.
+pub const CAP_AGENT_MEDIA: &str = "agent-media";
+
+/// The daemon answers [`Request::ListAgentLaunchOptions`] and [`Request::LaunchAgentPane`] for
+/// safe, server-resolved in-chat agent launching.
+pub const CAP_AGENT_LAUNCHER: &str = "agent-launcher";
+
+/// Maximum ASCII byte length accepted for [`Request::LaunchAgentPane::model`].
+pub const AGENT_LAUNCH_MODEL_MAX_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length accepted for [`Request::LaunchAgentPane::initial_prompt`] after
+/// newline normalization.
+pub const AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES: usize = 64 * 1024;
+
+/// Validates a caller-supplied agent model identifier for [`Request::LaunchAgentPane`].
+///
+/// Requires a non-empty ASCII string of at most [`AGENT_LAUNCH_MODEL_MAX_BYTES`] bytes using only
+/// `[A-Za-z0-9._:/@-]` and never starting with `'-'`.
+pub fn validate_agent_launch_model(model: &str) -> Result<&str, &'static str> {
+    if model.is_empty() {
+        return Err("model must not be empty");
+    }
+    if model.len() > AGENT_LAUNCH_MODEL_MAX_BYTES {
+        return Err("model must not exceed 128 bytes");
+    }
+    if model.starts_with('-') {
+        return Err("model must not start with '-'");
+    }
+    if !model.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+    }) {
+        return Err("model contains invalid characters");
+    }
+    Ok(model)
+}
+
+/// Validates and normalizes an optional initial prompt for [`Request::LaunchAgentPane`].
+///
+/// Normalizes `\r\n` and `\r` to `\n`, rejects NUL and other control characters except `\n` and
+/// `\t`, enforces [`AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES`], and maps empty/whitespace-only
+/// prompts to `Ok(None)`.
+pub fn sanitize_agent_initial_prompt(prompt: &str) -> Result<Option<String>, &'static str> {
+    if prompt.len() > AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES * 2 {
+        return Err("initial_prompt exceeds 64 KiB limit");
+    }
+    let normalized = prompt.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("initial_prompt must not contain control characters other than newline or tab");
+    }
+    if normalized.len() > AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES {
+        return Err("initial_prompt exceeds 64 KiB limit");
+    }
+    if normalized.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(normalized))
+}
+
+/// Maximum byte size accepted for a single agent media raster image (`24 MiB`).
+pub const AGENT_MEDIA_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum total in-memory inline media bytes cached per pane (`32 MiB`).
+pub const AGENT_MEDIA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Default chunk size when [`Request::ReadAgentMedia::max_bytes`] is `0` (`256 KiB`).
+pub const AGENT_MEDIA_CHUNK_DEFAULT: u32 = 256 * 1024;
+/// Maximum chunk size returned by [`Request::ReadAgentMedia`] (`960 KiB`, safely under `codec::MAX_MESSAGE`).
+pub const AGENT_MEDIA_CHUNK_MAX: u32 = 960 * 1024;
+/// Strict allowlist of safe raster MIME types for [`AgentMediaRef`] and [`Request::ReadAgentMedia`].
+pub const AGENT_MEDIA_ALLOWED_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+];
 
 /// The daemon retains a bounded per-pane output ring and answers [`Request::SubscribeSince`]
 /// with [`Event::AttachDelta`] sequence anchors and missed-byte deltas when still retained,
@@ -191,6 +374,19 @@ pub const CAP_MOBILE_EXT_UI: &str = "mobile-ext-ui";
 /// desktop [`CAP_EXT_FORWARDS`] app is connected. Intentionally omitted from [`CAPABILITIES`].
 pub const CAP_MOBILE_EXT_FORWARDS: &str = "mobile-ext-forwards";
 
+/// Sent only by a trusted remote desktop UI client (`Hello.ui = true`, [`CAP_PASSIVE_UI`]) that
+/// opts in to running installed actions ([`ext::method::ACTIONS_RUN`]), receiving
+/// [`ext::UiRequest::{Toast, Pick, Input, Confirm}`] and [`ext::notice::UI_CANCEL`], replying via
+/// [`ext::method::UI_REPLY`], and receiving [`Event::Ui`] placement commands for panes opened by
+/// actions it invoked. Intentionally omitted from [`CAPABILITIES`].
+pub const CAP_REMOTE_EXT_UI: &str = "remote-ext-ui";
+
+/// Sent by a client (such as the web UI) that receives [`ext::notice::UI_WIDGETS_CHANGED`] and
+/// invokes declarative plugin panel buttons via [`ext::method::UI_PANEL_ACTION`] without
+/// claiming [`CAP_MOBILE_EXT_UI`] modal prompt routing. Intentionally omitted from
+/// [`CAPABILITIES`].
+pub const CAP_WIDGET_ACTIONS: &str = "widget-actions";
+
 /// The pane takes the size of the client that used it last (see the daemon's `active_size`)
 /// instead of the last `Resize`.
 pub const CAP_ACTIVE_SIZE: &str = "active-size";
@@ -198,6 +394,30 @@ pub const CAP_ACTIVE_SIZE: &str = "active-size";
 /// The daemon serves over Tailscale (see [`tailnet`]): it answers the `Tailscale*` requests and
 /// `Whoami`, and reports `TailscaleStatusChanged`.
 pub const CAP_TAILSCALE: &str = "tailscale";
+
+/// The daemon answers [`Request::TailnetDiscover`] with [`Response::TailnetDiscovered`] to
+/// enumerate and safely probe netmap peers on the tailnet.
+pub const CAP_TAILNET_DISCOVER: &str = "tailnet-discover";
+
+/// The daemon supports signed host-book synchronization: [`Request::HostBookGet`],
+/// [`Request::HostBookSyncPush`], [`Request::HostBookTrustWriter`],
+/// [`Request::HostBookUntrustWriter`], [`Response::HostBook`], and [`Event::HostBookUpdated`].
+pub const CAP_HOST_BOOK_SYNC: &str = "host-book-sync";
+
+/// The daemon records bounded, secret-redacted per-pane terminal replays and answers
+/// [`Request::ExportReplay`] with [`Response::ReplayCast`].
+pub const CAP_REPLAY: &str = "replay";
+
+/// The daemon supports scoped ephemeral pane/workspace sharing: [`Request::CreateShare`],
+/// [`Request::ListShares`], [`Request::RevokeShare`], [`Request::AuthenticateShare`],
+/// [`Request::RequestShareControl`], [`Request::AnswerShareControl`], [`Request::ShareStatus`],
+/// [`Response::ShareCreated`], [`Response::Shares`], [`Response::ShareSession`],
+/// [`Event::ShareControlRequested`], [`Event::ShareControlUpdated`], and [`Event::ShareRevoked`].
+pub const CAP_SHARE: &str = "share";
+
+/// The daemon tracks and broadcasts per-pane peer presence cursors via
+/// [`Request::UpdatePresence`] and [`Event::PanePresence`].
+pub const CAP_PRESENCE: &str = "presence";
 
 /// The UI carries out [`UiCommand::Open`], [`UiCommand::Zoom`], [`UiCommand::MovePane`] and
 /// [`UiCommand::SwapPanes`]; the daemon refuses them with [`UI_TOO_OLD`] when no open UI does.
@@ -263,11 +483,114 @@ pub const CAP_AGENT_ACTIVITY: &str = "agent-activity";
 /// preserving `shell_title` alongside generated agent topics.
 pub const CAP_PANE_TITLES: &str = "pane-titles";
 
+/// The client accepts `PaneIdentity` events and responses in place of `PaneInfo` /
+/// `PaneActivity` / `PaneTitles`, carrying a non-reused per-pane `uid` alongside
+/// `updated_at_ms` and `shell_title`.
+pub const CAP_PANE_UID: &str = "pane-uid";
+
+/// The client accepts `PaneStatus` events and responses in place of `PaneInfo` /
+/// `PaneActivity` / `PaneTitles` / `PaneIdentity`, carrying `status_since_ms` alongside
+/// `updated_at_ms`, `shell_title`, and optional non-reused per-pane `uid`.
+pub const CAP_AGENT_STATUS_SINCE: &str = "agent-status-since";
+
+/// Maximum UTF-8 byte length of a per-pane session identity (`PaneIdentity::uid`).
+pub const MAX_PANE_UID_BYTES: usize = 64;
+
+/// Validates a non-reused per-pane session identifier (`[0-9A-Za-z_-]`, 1..=64 bytes).
+pub fn is_valid_pane_uid(uid: &str) -> bool {
+    let bytes = uid.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_PANE_UID_BYTES
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// The daemon answers [`Request::GetPendingPrompt`] with [`Response::PendingPrompt`], and sends
 /// [`Event::NotifyPrompt`] (carrying the optional verbatim permission request) in place of
 /// [`Event::Notify`] to clients that advertise this capability. Older clients receive
 /// [`Event::Notify`]; older daemons ignore this capability and send [`Event::Notify`].
 pub const CAP_PENDING_PROMPT: &str = "pending-prompt";
+
+/// The daemon evaluates declarative `[agents.policy]` rules on agent permission prompts,
+/// answers [`Request::GetPolicyAudit`], [`Request::ClearPolicyAudit`], and
+/// [`Request::GetPendingPromptV2`], and pushes [`Event::NotifyPromptV2`] and
+/// [`Event::PolicyAuditAdded`].
+pub const CAP_AGENT_POLICY: &str = "agent-policy";
+
+/// The desktop UI carries out Neovim-driven layout synchronization commands
+/// ([`UiCommand::MoveToNewTab`], [`UiCommand::ResizeSplit`], and [`UiCommand::MovePaneToEdge`]).
+pub const CAP_NVIM_LAYOUT: &str = "nvim-layout";
+
+/// The daemon answers [`Request::NvimRegister`], [`Request::NvimSplit`], and
+/// [`Request::NvimOpen`], and pushes [`Event::NvimSplit`] and [`Event::NvimOpen`] to the
+/// registered `thurm-nvim` session owner.
+pub const CAP_NVIM_OPEN: &str = "nvim-open";
+
+/// Maximum UTF-8 byte length accepted for [`Request::NvimOpen::path`] and [`Request::NvimOpen::cwd`].
+pub const MAX_NVIM_OPEN_PATH_BYTES: usize = 4096;
+
+fn is_nvim_open_format_scalar(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Validates a file path for [`Request::NvimOpen`].
+///
+/// Rejects empty strings, paths exceeding [`MAX_NVIM_OPEN_PATH_BYTES`] bytes, NUL bytes,
+/// Unicode control characters, Unicode line/paragraph separators (`\u{2028}`, `\u{2029}`),
+/// and Unicode Format scalars.
+pub fn validate_nvim_open_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("path must not be empty");
+    }
+    if path.len() > MAX_NVIM_OPEN_PATH_BYTES {
+        return Err("path exceeds 4096 bytes");
+    }
+    if path.chars().any(|c| {
+        c == '\0'
+            || c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || is_nvim_open_format_scalar(c)
+    }) {
+        return Err("path contains forbidden control or format characters");
+    }
+    Ok(())
+}
+
+/// Validates an optional working directory for [`Request::NvimOpen`].
+///
+/// Enforces all [`validate_nvim_open_path`] checks and requires `cwd` to be absolute
+/// (`/…`) or home-relative (`~` or `~/…`).
+pub fn validate_nvim_open_cwd(cwd: &str) -> Result<(), &'static str> {
+    validate_nvim_open_path(cwd)?;
+    if !(cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/")) {
+        return Err("cwd must be absolute or start with ~/");
+    }
+    Ok(())
+}
 
 /// Sent only by remote clients (the iOS app over ssh or the tailnet, the web client): the daemon
 /// deflates the events it sends them, as [`Event::Compressed`] (see [`codec::encode_frame`]).
@@ -310,7 +633,9 @@ pub const CLIP_SPOOL_CHUNK_MAX: u32 = 960 * 1024;
 pub const CLIP_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// The clipboard tools `thurm` stands in for when run under their name.
 pub const CLIP_TOOLS: &[&str] = &["pbcopy", "pbpaste", "xclip", "xsel", "wl-copy", "wl-paste"];
-/// Where `thurm remote doctor` links [`CLIP_TOOLS`] to `thurm`, under the home directory.
+/// The editor CLI tool `thurm` stands in for when run under its name (`zed PATH`).
+pub const ZED_TOOL: &str = "zed";
+/// Where `thurm remote doctor` links [`CLIP_TOOLS`] and [`ZED_TOOL`] to `thurm`, under the home directory.
 pub const CLIP_SHIMS_DIR: &str = ".local/share/thurm/shims";
 
 /// The daemon accepts [`Request::SetPushRules`] to store per-device alert filters and
@@ -320,6 +645,238 @@ pub const CAP_PUSH_RULES: &str = "push-rules";
 /// The daemon triggers Push-to-Start Live Activities (`event: "start"`) when an unfollowed
 /// agent becomes active on a device that opted in via [`Request::SetPushRules`].
 pub const CAP_PUSH_START: &str = "push-start";
+
+/// The desktop UI carries out browser preview surfaces (`UiCommand::BrowserOpen`,
+/// `UiCommand::BrowserNavigate`, `UiCommand::BrowserClose`, and `ext::UiRequest::Browser*`).
+/// Desktop-only: intentionally omitted from [`CAPABILITIES`].
+pub const CAP_BROWSER: &str = "browser";
+
+/// The desktop UI carries out `ext::UiRequest::Open` with an `app` target (e.g. `app: "zed"`).
+/// Desktop-only: intentionally omitted from [`CAPABILITIES`].
+pub const CAP_EXT_OPEN_APP: &str = "ext-open-app";
+
+/// The daemon's Git probe queries `rev-parse --show-toplevel` separately and strips only Git's
+/// single trailing `\n` output delimiter so `GitInfo.root` preserves path whitespace verbatim.
+/// Daemon-advertised: intentionally omitted from shared [`CAPABILITIES`].
+pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
+
+/// The daemon's `acp.cancel` handler accepts an optional boolean `pause_queue` parameter
+/// (default `false`); when `true`, queued follow-up prompts are discarded atomically before
+/// cancelling so `PromptCompleted` cannot drain them after explicit Stop.
+/// Daemon-advertised: intentionally omitted from shared [`CAPABILITIES`].
+pub const CAP_ACP_STOP_QUEUE: &str = "acp-stop-queue";
+
+/// The daemon accepts [`Request::AgentHookWithDecision`] and answers [`Response::HookDecision`]
+/// when `[agents.policy]` auto-allows or auto-denies a synchronous permission hook (such as
+/// Claude Code's `PermissionRequest`), letting the hook apply the decision natively without
+/// injecting PTY keystrokes before the prompt UI mounts.
+pub const CAP_HOOK_DECISION: &str = "hook-decision";
+
+/// The daemon keeps signed iOS builds and serves their install pages ([`Request::IosBuilds`]).
+pub const CAP_IOS_BUILDS: &str = "ios-builds";
+
+/// The client understands `plugin_block` layout nodes and floating plugin blocks.
+/// Clients without this capability receive a legacy projection without plugin block surfaces
+/// so older typed decoders do not reject the layout.
+pub const CAP_PLUGIN_BLOCK_LAYOUT: &str = "plugin-block-layout";
+
+/// The client preserves unrecognized future layout node types and unknown `floating_order`
+/// references without rejecting the layout or dropping them on write. Clients without this
+/// capability receive layouts with unknown nodes projected out and cannot overwrite a layout
+/// that contains them.
+pub const CAP_OPAQUE_LAYOUT_NODES: &str = "opaque-layout-nodes";
+
+/// Maximum UTF-8 byte length accepted for a browser preview URL.
+pub const MAX_BROWSER_URL_BYTES: usize = 8192;
+
+/// Maximum ASCII byte length accepted for a browser surface identifier.
+pub const MAX_BROWSER_ID_BYTES: usize = 64;
+
+fn is_unsafe_browser_format_scalar(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Validates a browser surface identifier: 1..=64 ASCII `[A-Za-z0-9_-]`.
+pub fn validate_browser_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_BROWSER_ID_BYTES {
+        return Err(format!(
+            "browser id must be 1..={MAX_BROWSER_ID_BYTES} bytes"
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("browser id must contain only ASCII [A-Za-z0-9_-]".into());
+    }
+    Ok(())
+}
+
+fn is_ipv4_numeric_part(part: &str) -> bool {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_canonical_ipv4_part(part: &str) -> bool {
+    (part == "0" || (!part.starts_with('0') && !part.is_empty()))
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && part.parse::<u8>().is_ok()
+}
+
+fn validate_browser_authority(authority: &str) -> Result<(), String> {
+    if authority.is_empty() {
+        return Err("browser URL must include a host".into());
+    }
+    if authority.contains('@') {
+        return Err("browser URL must not contain userinfo".into());
+    }
+    if authority.contains('\\') || authority.contains('%') {
+        return Err("browser URL host contains invalid characters".into());
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return Err("browser URL has an unclosed IPv6 host".into());
+        };
+        let inner = &authority[1..close];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("browser URL has an invalid IPv6 host".into());
+        }
+        let rest = &authority[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(
+                rest.strip_prefix(':')
+                    .ok_or_else(|| "browser URL has invalid characters after IPv6 host".to_owned())?,
+            )
+        };
+        (inner, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("browser URL host has stray brackets".into());
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err("browser URL host has invalid port separator".into());
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        }
+    };
+    if let Some(port_str) = port
+        && (port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().filter(|&p| p >= 1).is_none())
+    {
+        return Err("browser URL port must be 1..=65535".into());
+    }
+    if host.is_empty() {
+        return Err("browser URL must include a non-empty host".into());
+    }
+    if !authority.starts_with('[') {
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() {
+            return Err("browser URL must include a non-empty host".into());
+        }
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return Err("browser URL host contains an empty label".into());
+        }
+        if trimmed.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b'"' | b'`' | b'^' | b'{' | b'}' | b'|' | b';' | b','
+            )
+        }) {
+            return Err("browser URL host contains invalid characters".into());
+        }
+        if (1..=4).contains(&parts.len()) && parts.iter().all(|p| is_ipv4_numeric_part(p)) {
+            let is_canonical = !host.ends_with('.')
+                && parts.len() == 4
+                && parts.iter().all(|p| is_canonical_ipv4_part(p));
+            if !is_canonical {
+                return Err("browser URL non-canonical IPv4 host is not allowed".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates and normalizes a browser preview URL:
+/// - non-empty, `<= MAX_BROWSER_URL_BYTES`
+/// - rejects whitespace, control chars, line/paragraph separators, and format/bidi scalars
+/// - percent-decodes valid `%XX` sequences and rejects decoded ASCII control bytes and decoded
+///   format/bidi/line-separator scalars (e.g. `%E2%80%AE`, `%D8%9C`)
+/// - requires `http://` or `https://` only, normalized to lowercase scheme
+/// - rejects `userinfo@`, requires valid host (`[ipv6]` or hostname/canonical IPv4) and `1..=65535` port.
+pub fn validate_browser_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_BROWSER_URL_BYTES {
+        return Err(format!(
+            "browser URL must be 1..={MAX_BROWSER_URL_BYTES} bytes"
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || is_unsafe_browser_format_scalar(c))
+    {
+        return Err("browser URL must not contain whitespace, control, or bidi characters".into());
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            if val < 0x20 || val == 0x7F {
+                return Err(
+                    "browser URL must not contain percent-encoded control characters".into(),
+                );
+            }
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded_str = String::from_utf8_lossy(&decoded);
+    if decoded_str.chars().any(is_unsafe_browser_format_scalar) {
+        return Err(
+            "browser URL must not contain percent-encoded control, format, or bidi scalars".into(),
+        );
+    }
+    let Some((scheme, after)) = raw.split_once("://") else {
+        return Err("browser URL must use http:// or https://".into());
+    };
+    let scheme_lower = if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return Err("browser URL scheme must be http or https".into());
+    };
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    validate_browser_authority(authority)?;
+    Ok(format!("{scheme_lower}://{after}"))
+}
 /// Environment variable with that directory, in panes that have it first on `PATH`: the shell
 /// integration keeps it there.
 pub const ENV_CLIP_SHIMS: &str = "THURM_CLIP_SHIMS";
@@ -882,6 +1439,324 @@ pub enum Request {
     InterruptAgent {
         pane: PaneId,
     },
+    /// Return every non-empty todo checklist stored on this daemon. Answers
+    /// [`Response::TodoLists`]. Requires [`CAP_TODO`].
+    TodoListAll,
+    /// Return one todo checklist, or `None` when empty/absent. Answers [`Response::TodoList`].
+    /// Requires [`CAP_TODO`].
+    TodoGet {
+        list: TodoListKey,
+    },
+    /// Replace a todo checklist in full (normalizing IDs and bounds). Passing empty `groups`
+    /// clears the list. Answers [`Response::TodoList`]. Requires [`CAP_TODO`].
+    TodoSet {
+        list: TodoListKey,
+        groups: Vec<TodoGroup>,
+        #[serde(default)]
+        next_id: Option<u64>,
+    },
+    /// Apply one atomic mutation to a todo checklist. Answers [`Response::TodoMutated`].
+    /// Requires [`CAP_TODO`].
+    TodoMutate {
+        list: TodoListKey,
+        op: TodoOp,
+    },
+    /// Delete a todo checklist. Answers [`Response::Ok`]. Requires [`CAP_TODO`].
+    TodoClear {
+        list: TodoListKey,
+    },
+    /// Create a pane idempotently using an optional caller-supplied `idempotency_key`
+    /// ([`CAP_IDEMPOTENCY`]). Answers [`Response::PaneCreated`].
+    ///
+    /// Note: [`CreatePane`] keeps its fixed 8-field postcard wire layout so older clients and
+    /// daemons remain wire-compatible across the protocol window.
+    CreatePaneIdempotent {
+        pane: CreatePane,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    /// Close `pane` and retain its live PTY and terminal state in bounded daemon-side TTL
+    /// quarantine for up to `undoable_for_secs` (`0` performs a normal immediate close;
+    /// values above [`MAX_UNDOABLE_FOR_SECS`] are rejected). Requires [`CAP_UNDO_CLOSE`].
+    ClosePaneUndoable {
+        pane: PaneId,
+        undoable_for_secs: u32,
+    },
+    /// Atomically close `panes` as a single undoable group (e.g. a multi-pane tab) and retain
+    /// them in bounded daemon-side TTL quarantine for up to `undoable_for_secs` (`0` performs a
+    /// normal immediate close; values above [`MAX_UNDOABLE_FOR_SECS`] are rejected). Rejects
+    /// empty lists, lists exceeding [`MAX_UNDO_GROUP_PANES`], and duplicate pane IDs.
+    /// Requires [`CAP_UNDO_CLOSE`].
+    ClosePanesUndoable {
+        panes: Vec<PaneId>,
+        undoable_for_secs: u32,
+    },
+    /// Restore the caller's most recently closed undoable pane or pane group from quarantine.
+    /// Answers [`Response::UndoRestored`], or an error when nothing undoable remains for the
+    /// caller's identity scope. Requires [`CAP_UNDO_CLOSE`].
+    UndoClose,
+    /// Program Resume v2 records held for `pane`, or every pane when `None`.
+    /// Answers [`Response::ResumeRecordsV2`]. Requires [`CAP_PROGRAM_RESUME_V2`].
+    ResumeRecordsV2 {
+        pane: Option<PaneId>,
+    },
+    /// Subscribe to structured v2 transcript updates (carrying [`AgentMediaRef`] attachments) for
+    /// `pane`, returning the latest `limit` items ([`Response::AgentStreamV2`]). Does not claim
+    /// terminal resize ownership (`OwnPanes`). Requires [`CAP_AGENT_MEDIA`].
+    SubscribeAgentV2 {
+        pane: PaneId,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Fetch older v2 transcript items before `before_seq` (or latest when `None`). Answers
+    /// [`Response::AgentStreamV2`]. Requires [`CAP_AGENT_MEDIA`].
+    AgentStreamPageV2 {
+        pane: PaneId,
+        #[serde(default)]
+        before_seq: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Read a byte chunk of an [`AgentMediaRef`] registered for `pane` by its 64-char SHA-256 hex
+    /// `id`. `max_bytes == 0` defaults to [`AGENT_MEDIA_CHUNK_DEFAULT`] and clamps to
+    /// [`AGENT_MEDIA_CHUNK_MAX`]. Answers [`Response::AgentMediaChunk`]. Requires [`CAP_AGENT_MEDIA`].
+    ReadAgentMedia {
+        pane: PaneId,
+        id: String,
+        offset: u64,
+        max_bytes: u32,
+    },
+    /// Query recorded `[agents.policy]` permission evaluation decisions (local peer only).
+    /// Answers [`Response::PolicyAudit`]. Requires [`CAP_AGENT_POLICY`].
+    GetPolicyAudit(PolicyAuditQuery),
+    /// Clear all recorded `[agents.policy]` permission audit entries (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_AGENT_POLICY`].
+    ClearPolicyAudit,
+    /// The pane's current untouched permission prompt with policy escalation metadata, if any.
+    /// Answers [`Response::PendingPromptV2`]. Requires [`CAP_AGENT_POLICY`].
+    GetPendingPromptV2 {
+        pane: PaneId,
+    },
+    /// Enumerate and safely probe tailnet peers for Thurm daemons (local peer only).
+    /// Answers [`Response::TailnetDiscovered`]. Requires [`CAP_TAILNET_DISCOVER`].
+    TailnetDiscover(TailnetDiscoverOptions),
+    /// Return the daemon's signed host-book snapshot (authorized local/SSH/owner connections only).
+    /// Answers [`Response::HostBook`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookGet,
+    /// Apply a signed patch from a trusted writer device to the daemon's host book.
+    /// Answers [`Response::HostBook`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookSyncPush(HostBookPatch),
+    /// Authorize a paired device's P-256 public key to push host-book patches (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookTrustWriter {
+        writer: TrustedWriter,
+    },
+    /// Revoke a paired device's P-256 public key from pushing host-book patches (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookUntrustWriter {
+        pubkey: String,
+    },
+    /// List currently trusted paired device host-book writers (local peer only).
+    /// Answers [`Response::HostBookWriters`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookListWriters,
+    /// Registers the caller connection as the active `thurm-nvim` session owner for `panes`.
+    /// Requires a verified local peer with [`CAP_NVIM_OPEN`]. Answers [`Response::Ok`].
+    NvimRegister {
+        panes: Vec<PaneId>,
+    },
+    /// Asks the `thurm-nvim` session owning `pane` to create a Neovim split in `dir`.
+    /// Answers [`Response::Ok`], or an error when no active session owns `pane`.
+    NvimSplit {
+        pane: PaneId,
+        dir: SplitDir,
+    },
+    /// Asks the `thurm-nvim` session owning `pane` to open `path` (at optional 1-based `line`)
+    /// in a new Neovim split in `dir`, optionally resolving relative paths against `cwd`.
+    /// Answers [`Response::Ok`], or an error when no active session owns `pane`.
+    NvimOpen {
+        pane: PaneId,
+        path: String,
+        line: Option<u32>,
+        dir: SplitDir,
+        cwd: Option<String>,
+    },
+    /// Export the pane's bounded, secret-redacted session replay in asciicast v2 (`.cast`) format.
+    /// Local owner callers only. Answers [`Response::ReplayCast`]. Requires [`CAP_REPLAY`].
+    ExportReplay {
+        pane: PaneId,
+    },
+    /// Create a scoped ephemeral share token (local peer only).
+    /// Answers [`Response::ShareCreated`]. Requires [`CAP_SHARE`].
+    CreateShare {
+        scope: ShareScope,
+        mode: ShareMode,
+        ttl_secs: u32,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// List active shares and their pending control requests (local peer only).
+    /// Answers [`Response::Shares`]. Requires [`CAP_SHARE`].
+    ListShares,
+    /// Revoke one active share by `share_id`, or all active shares when `None` (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_SHARE`].
+    RevokeShare {
+        #[serde(default)]
+        share_id: Option<String>,
+    },
+    /// Authenticate a share connection using its `share_id` and raw `secret`.
+    /// Answers [`Response::ShareSession`]. Requires [`CAP_SHARE`].
+    AuthenticateShare {
+        share_id: String,
+        secret: String,
+    },
+    /// Request a per-connection keyboard control upgrade on a read-only share.
+    /// Answers [`Response::ShareSession`]. Requires [`CAP_SHARE`].
+    RequestShareControl {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Approve or deny a pending guest keyboard-control request (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_SHARE`].
+    AnswerShareControl {
+        request_id: u64,
+        allow: bool,
+    },
+    /// Query this connection's share session state.
+    /// Answers [`Response::ShareSession`]. Requires [`CAP_SHARE`].
+    ShareStatus,
+    /// Report this client's active cursor position in `pane` (`col`/`row` `None` clears cursor).
+    /// Answers [`Response::Ok`]. Requires [`CAP_PRESENCE`].
+    UpdatePresence {
+        pane: PaneId,
+        #[serde(default)]
+        col: Option<u16>,
+        #[serde(default)]
+        row: Option<u16>,
+    },
+    /// Status of the daemon's Iroh peer-to-peer QUIC listener. Local-only.
+    /// Answers [`Response::IrohStatus`].
+    IrohStatus,
+    /// Authorize a paired Iroh peer (`name`, `endpoint_id`) on this daemon. Local-only.
+    /// Answers [`Response::IrohStatus`].
+    IrohAuthorizePeer {
+        name: String,
+        endpoint_id: String,
+    },
+    /// Revoke paired Iroh peer(s) matching `name` on this daemon. Local-only.
+    /// Answers [`Response::IrohRevokeOutcome`].
+    IrohRevokePeer { name: String },
+    /// Retired wire slot (index 137) previously used by managed chat.
+    /// Kept so future protocol version 18 requests cannot reuse tag 137.
+    #[doc(hidden)]
+    RetiredManagedChat { payload: String },
+    /// Retired wire slot (index 138) previously used by `AgentHistory`.
+    /// Kept so future protocol version 18 requests cannot reuse tag 138.
+    #[doc(hidden)]
+    RetiredAgentHistory {
+        pane: PaneId,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+    },
+    /// List safe, server-resolved agent launch options available on this host.
+    /// Answers [`Response::AgentLaunchOptions`]. Requires [`CAP_AGENT_LAUNCHER`].
+    ListAgentLaunchOptions,
+    /// Launch a coding agent in a new PTY pane using server-resolved presets, allowlisted flags,
+    /// and optional best-effort background dispatch of `initial_prompt`.
+    /// Answers [`Response::PaneCreated`]; the pane creation response does not confirm that the
+    /// prompt was delivered. Requires [`CAP_AGENT_LAUNCHER`].
+    LaunchAgentPane {
+        preset: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        inherit_cwd_from: Option<PaneId>,
+        #[serde(default)]
+        size: PaneSize,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        mode: AgentLaunchMode,
+        #[serde(default)]
+        initial_prompt: Option<String>,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+    /// Like [`Request::UploadBegin`], targeting the pane's working directory directly without
+    /// overwriting existing files or directories, and supporting recursive folder trees.
+    /// Answers [`Response::Ticket`]. Requires [`CAP_TRANSFER_CWD`].
+    UploadBeginCwd {
+        pane: PaneId,
+        name: String,
+        size: u64,
+        batch: Option<UploadBatch>,
+        #[serde(default)]
+        destination: UploadDestination,
+        #[serde(default)]
+        entry_kind: UploadEntryKind,
+        #[serde(default)]
+        mode: Option<u32>,
+        /// Groups entries belonging to the same top-level dropped source (every file and
+        /// directory inside one dropped folder shares a `root_index`, while distinct top-level
+        /// sources use distinct indices). The daemon allocates one collision-free root per index
+        /// and pastes completed top-level paths in ascending `root_index` order. When omitted,
+        /// defaults to the entry's `batch.index` (or `0` when sent outside a batch).
+        #[serde(default)]
+        root_index: Option<u32>,
+    },
+    /// Like [`Request::AgentHook`], for synchronous permission hooks (such as Claude Code's
+    /// `PermissionRequest`) that can apply an allow/deny policy decision natively on stdout
+    /// without PTY keystroke injection. Answers [`Response::HookDecision`] when `[agents.policy]`
+    /// auto-allows or auto-denies, or [`Response::Ok`] to fall through to interactive approval.
+    /// Local verified peers only. Requires [`CAP_HOOK_DECISION`].
+    AgentHookWithDecision {
+        pane: PaneId,
+        agent: String,
+        event: String,
+        session_id: Option<String>,
+        message: Option<String>,
+        transcript_path: Option<String>,
+        pgrp: Option<u32>,
+        /// Working directory reported by the tool/hook payload (used for policy evaluation instead
+        /// of the pane shell's cached cwd).
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Publishes, lists or removes the signed iOS builds this daemon serves to phones. Answers
+    /// [`Response::IosBuilds`]. Local verified peers only. Requires [`CAP_IOS_BUILDS`].
+    IosBuilds(IosBuildsRequest),
+}
+
+/// Allowlisted execution mode for [`Request::LaunchAgentPane`], mapped strictly server-side to
+/// fixed CLI flags per provider kind.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLaunchMode {
+    #[default]
+    Standard,
+    Plan,
+    FullAccess,
+}
+
+/// One safe agent launch option advertised by [`Request::ListAgentLaunchOptions`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentLaunchOption {
+    /// Stable provider kind (`"claude"`, `"codex"`, `"agy"`, `"opencode"`, `"pi"`).
+    pub kind: String,
+    /// Display name (e.g. `"Claude Code"`).
+    pub name: String,
+    /// Preset identifier accepted by [`Request::LaunchAgentPane::preset`].
+    pub preset: String,
+    /// Whether the executable was discovered in trusted host tool directories.
+    pub available: bool,
+    /// Model ID reported by discovery, if known; `None` does not imply the CLI's default.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Curated or host-configured safe model IDs for this provider.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Allowlisted launch modes available for this caller and host.
+    #[serde(default)]
+    pub modes: Vec<AgentLaunchMode>,
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -893,8 +1768,129 @@ pub enum PermissionAction {
     DenyWithReason { reason: String },
 }
 
+/// Maximum UTF-8 byte length accepted for [`PermissionAction::DenyWithReason::reason`].
+pub const MAX_DENIAL_REASON_BYTES: usize = 4096;
+
+/// Normalizes and validates an agent permission denial reason across CLI, FFI, and daemon.
+///
+/// Replaces `\r\n`, `\r`, and `\n` with spaces, rejects any remaining control characters,
+/// trims leading/trailing Unicode whitespace, and enforces [`MAX_DENIAL_REASON_BYTES`].
+pub fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
+    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if normalized.chars().any(|c| c.is_control()) {
+        return Err("invalid denial reason");
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err("invalid denial reason");
+    }
+    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
+        return Err("denial reason is too long");
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
 pub const MAX_UPLOAD_BATCH: u32 = 256;
+
+/// Maximum relative path component depth allowed in a folder upload.
+pub const MAX_UPLOAD_DEPTH: usize = 32;
+
+/// Maximum byte length of a single path component in an upload.
+pub const MAX_UPLOAD_NAME_BYTES: usize = 255;
+
+/// Maximum cumulative bytes across a single CWD upload batch (8 GiB).
+pub const MAX_UPLOAD_BATCH_BYTES: u64 = 8 << 30;
+
+/// Where an upload batch writes its files on the daemon's host.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadDestination {
+    /// Private daemon drops directory (`<state>/drops/<pane>/<batch>/`).
+    #[default]
+    Drops,
+    /// Directly into the target pane's current working directory without overwriting existing
+    /// files or directories.
+    PaneCwd,
+}
+
+impl UploadDestination {
+    pub fn is_drops(&self) -> bool {
+        matches!(self, Self::Drops)
+    }
+}
+
+/// What kind of filesystem entry an [`Request::UploadBegin`] item describes.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadEntryKind {
+    #[default]
+    File,
+    Directory,
+}
+
+impl UploadEntryKind {
+    pub fn is_file(&self) -> bool {
+        matches!(self, Self::File)
+    }
+}
+
+fn has_unsafe_upload_scalar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0000}'..='\u{001F}'
+                | '\u{007F}'..='\u{009F}'
+                | '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+    })
+}
+
+/// Validates a relative POSIX upload path used for direct-to-CWD file and folder uploads.
+///
+/// Rejects empty paths, leading/trailing/repeated slashes, `.` / `..`, backslashes, NUL bytes,
+/// control/invisible-format/line-separator scalars, oversized components, and nesting deeper than
+/// [`MAX_UPLOAD_DEPTH`].
+pub fn validate_upload_rel_path(path: &str) -> Result<Vec<&str>, String> {
+    if path.is_empty() {
+        return Err("upload path cannot be empty".into());
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(format!("upload path must be relative: {path:?}"));
+    }
+    if path.contains('\\') {
+        return Err(format!("upload path contains unsupported backslash: {path:?}"));
+    }
+    if has_unsafe_upload_scalar(path) {
+        return Err("upload path contains unsafe control or format characters".into());
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("upload path contains invalid component: {path:?}"));
+        }
+        if seg.len() > MAX_UPLOAD_NAME_BYTES {
+            return Err(format!(
+                "upload path component exceeds {MAX_UPLOAD_NAME_BYTES} bytes"
+            ));
+        }
+        parts.push(seg);
+        if parts.len() > MAX_UPLOAD_DEPTH {
+            return Err(format!(
+                "folder nesting exceeds the maximum depth of {MAX_UPLOAD_DEPTH}"
+            ));
+        }
+    }
+    Ok(parts)
+}
 
 /// Where a file of [`Request::UploadBegin`] goes in a batch: the `index`th of `count` files
 /// the client calls `id`. The paths are pasted in `index` order.
@@ -1135,6 +2131,165 @@ pub enum Response {
     PaneTitles(PaneTitles),
     /// Pane list with activity timestamps and preserved shell titles ([`CAP_PANE_TITLES`]).
     PanesWithTitles(Vec<PaneTitles>),
+    /// One todo checklist (or `None` when empty/absent), for [`Request::TodoGet`] / [`Request::TodoSet`].
+    TodoList(Option<TodoList>),
+    /// All non-empty todo checklists on this daemon, for [`Request::TodoListAll`].
+    TodoLists(Vec<TodoList>),
+    /// Result of [`Request::TodoMutate`]: the updated list and the created item ID for `AddItem`.
+    TodoMutated {
+        list: TodoList,
+        added_id: Option<u64>,
+    },
+    /// Restored pane(s) returned by [`Request::UndoClose`].
+    UndoRestored {
+        panes: Vec<PaneInfo>,
+    },
+    /// Program Resume v2 records for one or more panes ([`Request::ResumeRecordsV2`]).
+    ResumeRecordsV2(Vec<PaneResumeRecordsV2>),
+    /// Structured v2 agent transcript page or initial subscription snapshot ([`CAP_AGENT_MEDIA`]).
+    AgentStreamV2(AgentStreamV2Snapshot),
+    /// Chunk of a raster image read via [`Request::ReadAgentMedia`] ([`CAP_AGENT_MEDIA`]).
+    AgentMediaChunk(AgentMediaChunk),
+    /// Recorded `[agents.policy]` permission evaluation entries ([`Request::GetPolicyAudit`]).
+    PolicyAudit(Vec<PolicyAuditEntry>),
+    /// The answer to [`Request::GetPendingPromptV2`]: the pane's active untouched permission
+    /// prompt with escalation/rule metadata, or `None` when none is waiting.
+    PendingPromptV2(Option<PendingPromptV2>),
+    /// Discovered netmap peers and their Thurm probe status ([`Request::TailnetDiscover`]).
+    TailnetDiscovered(Vec<DiscoveredPeer>),
+    /// Signed host-book snapshot ([`Request::HostBookGet`], [`Request::HostBookSyncPush`]).
+    HostBook(SignedHostBook),
+    /// Currently trusted host-book writer keys ([`Request::HostBookListWriters`]).
+    HostBookWriters(Vec<HostBookWriterInfo>),
+    /// Redacted asciicast v2 (`.cast`) recording returned by [`Request::ExportReplay`].
+    ReplayCast(ReplayCast),
+    /// Newly created share metadata and one-time raw `secret` ([`Request::CreateShare`]).
+    ShareCreated {
+        share: ShareInfo,
+        secret: String,
+    },
+    /// Active shares on this daemon ([`Request::ListShares`]).
+    Shares(Vec<ShareInfo>),
+    /// Current connection's share session state ([`Request::AuthenticateShare`],
+    /// [`Request::RequestShareControl`], [`Request::ShareStatus`]).
+    ShareSession(ShareSessionState),
+    /// Status of the daemon's Iroh peer-to-peer QUIC listener ([`Request::IrohStatus`],
+    /// [`Request::IrohAuthorizePeer`]).
+    IrohStatus(IrohStatus),
+    /// Result of revoking paired Iroh peer(s) ([`Request::IrohRevokePeer`]).
+    IrohRevokeOutcome(IrohRevokeOutcome),
+    /// Retired wire slot (index 56) previously used by managed chat.
+    /// Kept so future protocol version 18 responses cannot reuse tag 56.
+    #[doc(hidden)]
+    RetiredManagedChat { payload: String },
+    /// Retired wire slot (index 57) previously used by `AgentHistory`.
+    /// Kept so future protocol version 18 responses cannot reuse tag 57.
+    #[doc(hidden)]
+    RetiredAgentHistory {
+        generation: u64,
+        snapshot: AgentStreamSnapshot,
+    },
+    /// Safe, server-resolved agent launch options for the caller
+    /// ([`Request::ListAgentLaunchOptions`]).
+    AgentLaunchOptions(Vec<AgentLaunchOption>),
+    /// Pane snapshot with non-reused per-pane identity, activity timestamp, and preserved shell
+    /// title ([`CAP_PANE_UID`]).
+    PaneIdentity(PaneIdentity),
+    /// Pane list with non-reused per-pane identity, activity timestamps, and preserved shell
+    /// titles ([`CAP_PANE_UID`]).
+    PanesWithIdentity(Vec<PaneIdentity>),
+    /// Restored pane(s) with non-reused per-pane identity, activity timestamps, and preserved
+    /// shell titles returned by [`Request::UndoClose`] for [`CAP_PANE_UID`] clients.
+    UndoRestoredWithIdentity {
+        panes: Vec<PaneIdentity>,
+    },
+    /// Native allow/deny outcome returned to a synchronous permission hook
+    /// ([`Request::AgentHookWithDecision`], [`CAP_HOOK_DECISION`]).
+    HookDecision(HookDecision),
+    /// Pane snapshot with status episode start timestamp, activity timestamp, preserved shell
+    /// title, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
+    PaneStatus(PaneStatus),
+    /// Pane list with status episode start timestamps, activity timestamps, preserved shell
+    /// titles, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
+    PanesWithStatus(Vec<PaneStatus>),
+    /// The kept iOS builds after a [`Request::IosBuilds`] ([`CAP_IOS_BUILDS`]).
+    IosBuilds(IosBuildList),
+}
+
+/// What to do with the iOS builds the daemon keeps ([`Request::IosBuilds`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum IosBuildsRequest {
+    /// Keeps a copy of the IPA at `ipa` as the latest build of its app, replacing the one before.
+    Publish {
+        /// Absolute path of the IPA on the daemon's machine.
+        ipa: String,
+        app: IosApp,
+        /// The pane to notify about the build.
+        pane: Option<PaneId>,
+    },
+    List,
+    Remove {
+        bundle_id: String,
+    },
+}
+
+/// An iOS app as its `Info.plist` and the person who built it describe it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IosApp {
+    pub bundle_id: String,
+    pub name: String,
+    /// `CFBundleShortVersionString`.
+    pub version: String,
+    /// `CFBundleVersion`.
+    pub build: String,
+    /// What changed, in the words of whoever built it.
+    pub note: Option<String>,
+    /// The branch and commit it was built from.
+    pub source: Option<String>,
+}
+
+/// A build the daemon keeps and serves.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IosBuild {
+    pub app: IosApp,
+    /// Size of the IPA in bytes.
+    pub size: u64,
+    /// Unix time in milliseconds.
+    pub published_ms: u64,
+    /// The install page, on the daemon's loopback; `None` while installs are off.
+    pub url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IosBuildList {
+    /// Why nothing can be published now, such as a missing `[ios] manifest_url`.
+    pub problem: Option<String>,
+    /// The page that lists every build, on the daemon's loopback; `None` while there is none.
+    pub url: Option<String>,
+    /// Newest first.
+    pub builds: Vec<IosBuild>,
+}
+
+/// Native allow/deny decision returned by [`Request::AgentHookWithDecision`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookDecision {
+    Allow,
+    Deny {
+        #[serde(default)]
+        message: Option<String>,
+    },
+}
+
+/// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
+/// ([`CAP_REPLAY`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReplayCast {
+    pub pane: PaneId,
+    /// Asciicast v2 NDJSON document (UTF-8).
+    pub cast: String,
+    /// True when older events were evicted by the bounded ring or export cap.
+    pub truncated: bool,
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1149,6 +2304,60 @@ pub struct PendingPrompt {
     /// Never populated from generic fallback strings or model paraphrases.
     #[serde(default)]
     pub request: Option<String>,
+}
+
+/// An agent's untouched permission prompt with policy escalation metadata, as returned by
+/// [`Request::GetPendingPromptV2`] ([`CAP_AGENT_POLICY`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingPromptV2 {
+    pub pane: PaneId,
+    pub prompt: u64,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub escalated: bool,
+    #[serde(default)]
+    pub policy_rule: Option<String>,
+}
+
+/// Decision outcome recorded for a `[agents.policy]` permission evaluation.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDecisionKind {
+    Allow,
+    Deny,
+    Escalate,
+    Ask,
+}
+
+/// One recorded `[agents.policy]` permission evaluation decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PolicyAuditEntry {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub pane: PaneId,
+    pub agent: String,
+    pub workspace: Option<String>,
+    pub repo_root: Option<String>,
+    pub tool: Option<String>,
+    pub verbatim_request: Option<String>,
+    pub decision: PolicyDecisionKind,
+    pub rule_name: Option<String>,
+    pub safety_override: Option<String>,
+    pub escalated: bool,
+}
+
+/// Filter parameters for [`Request::GetPolicyAudit`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyAuditQuery {
+    #[serde(default)]
+    pub pane: Option<PaneId>,
+    #[serde(default)]
+    pub decision: Option<PolicyDecisionKind>,
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// Program Resume Protocol (OSC 7577) records currently held for one pane.
@@ -1176,6 +2385,38 @@ pub struct ResumeRecordInfo {
     pub rule: Option<String>,
     /// Why this record is not currently trusted (e.g. `no_rule`, `wrapped`, `dir_not_allowed`).
     pub untrusted_reason: Option<String>,
+}
+
+/// Program Resume v2 records currently held for one pane ([`CAP_PROGRAM_RESUME_V2`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PaneResumeRecordsV2 {
+    pub pane: PaneId,
+    pub records: Vec<ResumeRecordInfoV2>,
+}
+
+/// One accepted Program Resume v2 record, including detection source and allowlisted env keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ResumeRecordInfoV2 {
+    pub pid: u32,
+    pub process_name: String,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub cwd_from_report: bool,
+    pub first_process: bool,
+    pub reported_at: u64,
+    /// Whether this is the pane's current candidate, before trust and restore-time checks.
+    pub chosen: bool,
+    /// Whether current trust rules allow resuming this record.
+    pub trusted: bool,
+    /// Name of the matching rule, when trusted under `"rules"` mode.
+    pub rule: Option<String>,
+    /// Why this record is not currently trusted (e.g. `no_rule`, `wrapped`, `dir_not_allowed`).
+    pub untrusted_reason: Option<String>,
+    /// True when synthesized from live foreground process detection (`detect = true`) rather
+    /// than an OSC 7577 escape report.
+    pub detected: bool,
+    /// Names of allowlisted environment variables captured for restoration (values omitted).
+    pub env_keys: Vec<String>,
 }
 
 /// A pane that had keyboard focus in a UI (the Mac app, the iOS app).
@@ -1403,6 +2644,145 @@ pub enum Event {
     },
     /// Pane state, activity time, and preserved shell title, for clients with [`CAP_PANE_TITLES`].
     PaneTitles(PaneTitles),
+    /// A todo checklist was created, updated, or cleared (`state: None`). Sent only to clients
+    /// with [`CAP_TODO`].
+    TodoChanged {
+        list: TodoListKey,
+        state: Option<TodoList>,
+    },
+    /// The daemon dropped `count` queued outbound events for this client because its bounded
+    /// event queue was full. Clients maintaining cached state should refresh as needed.
+    EventDropped {
+        count: u64,
+    },
+    /// Structured v2 agent transcript update for a pane subscribed via [`Request::SubscribeAgentV2`].
+    /// Sent only to clients with [`CAP_AGENT_MEDIA`] for V2 subscriptions.
+    AgentStreamV2(AgentStreamV2Delta),
+    /// Like [`Event::NotifyPrompt`], carrying policy escalation and rule metadata.
+    /// Sent only to clients with [`CAP_AGENT_POLICY`].
+    NotifyPromptV2 {
+        pane: PaneId,
+        title: String,
+        body: String,
+        permission: Option<u64>,
+        #[serde(default)]
+        sound: Option<String>,
+        #[serde(default)]
+        request: Option<String>,
+        #[serde(default)]
+        escalated: bool,
+        #[serde(default)]
+        policy_rule: Option<String>,
+    },
+    /// A new `[agents.policy]` audit entry was recorded. Sent only to local UI clients with
+    /// [`CAP_AGENT_POLICY`].
+    PolicyAuditAdded(PolicyAuditEntry),
+    /// The daemon's signed host book was updated. Sent only to host-book-authorized clients with
+    /// [`CAP_HOST_BOOK_SYNC`].
+    HostBookUpdated(SignedHostBook),
+    /// Routed to the registered `thurm-nvim` owner of `pane` for [`Request::NvimSplit`].
+    NvimSplit {
+        pane: PaneId,
+        dir: SplitDir,
+    },
+    /// Routed to the registered `thurm-nvim` owner of `pane` for [`Request::NvimOpen`].
+    NvimOpen {
+        pane: PaneId,
+        path: String,
+        line: Option<u32>,
+        dir: SplitDir,
+        cwd: Option<String>,
+    },
+    /// A guest peer on a read-only share requested keyboard control (local peers only).
+    ShareControlRequested(ShareControlRequest),
+    /// A share peer's keyboard control state was updated.
+    ShareControlUpdated {
+        share_id: String,
+        peer_id: u64,
+        interactive: bool,
+        approved_by_host: bool,
+    },
+    /// An active share was revoked or expired.
+    ShareRevoked {
+        share_id: String,
+        reason: String,
+    },
+    /// Updated live peer presence list for `pane` ([`CAP_PRESENCE`]).
+    PanePresence {
+        pane: PaneId,
+        peers: Vec<PeerPresence>,
+    },
+    /// Like [`Event::PortsChanged`], carrying [`PortEntryV2`] with optional wildcard socket
+    /// reachability (`v6_only`). Sent only to clients with [`CAP_PORT_EVENTS_V2`].
+    PortsChangedV2 {
+        pane: PaneId,
+        ports: Vec<PortEntryV2>,
+        complete: bool,
+        initial: bool,
+    },
+    /// Pane snapshot with non-reused per-pane identity, activity timestamp, and preserved shell
+    /// title ([`CAP_PANE_UID`]).
+    PaneIdentity(PaneIdentity),
+    /// Pane snapshot with status episode start timestamp, activity timestamp, preserved shell
+    /// title, and optional per-pane identity ([`CAP_AGENT_STATUS_SINCE`]).
+    PaneStatus(PaneStatus),
+}
+
+/// An extended pane snapshot carrying `status_since_ms` (when the current agent status run
+/// began) alongside `PaneInfo`, activity timestamp, preserved `shell_title`, and optional `uid`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PaneStatus {
+    pub info: PaneInfo,
+    pub updated_at_ms: Option<u64>,
+    /// Raw terminal/shell title (OSC 0/2) when non-empty, preserved even when
+    /// `info.title` carries an agent's generated or renamed `topic`.
+    pub shell_title: Option<String>,
+    /// Non-reused per-pane identifier when negotiated and available (`CAP_PANE_UID`).
+    pub uid: Option<String>,
+    /// When the current agent status run began (Unix ms). Stays unchanged across metadata-only
+    /// updates (topic, message, turn_ms, first-arriving session_id) and strictly advances on
+    /// every new run or status transition.
+    pub status_since_ms: Option<u64>,
+}
+
+impl PaneStatus {
+    pub fn from_info(info: PaneInfo, shell_title: Option<String>, uid: Option<String>) -> Self {
+        let updated_at_ms = info.agent.as_ref().and_then(|a| a.updated_at_ms);
+        let status_since_ms = info.agent.as_ref().and_then(|a| a.status_since_ms);
+        Self {
+            info,
+            updated_at_ms,
+            shell_title,
+            uid,
+            status_since_ms,
+        }
+    }
+}
+
+/// An extended pane snapshot carrying a non-reused per-pane session identity (`uid`) alongside
+/// `PaneInfo`, activity timestamp, and preserved `shell_title`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PaneIdentity {
+    pub info: PaneInfo,
+    pub updated_at_ms: Option<u64>,
+    /// Raw terminal/shell title (OSC 0/2) when non-empty, preserved even when
+    /// `info.title` carries an agent's generated or renamed `topic`.
+    pub shell_title: Option<String>,
+    /// Non-reused per-pane identifier preserved across snapshot restore, undo-close, and
+    /// in-place daemon upgrade handoff, but newly generated for every fresh pane.
+    pub uid: String,
+}
+
+impl PaneIdentity {
+    pub fn from_info(info: PaneInfo, shell_title: Option<String>, uid: String) -> Self {
+        let updated_at_ms = info.agent.as_ref().and_then(|a| a.updated_at_ms);
+        Self {
+            info,
+            updated_at_ms,
+            shell_title,
+            uid,
+        }
+    }
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -1623,6 +3003,58 @@ pub struct PortEntry {
     pub command: String,
 }
 
+/// Extended [`PortEntry`] carrying optional wildcard socket reachability
+/// ([`CAP_PORT_EVENTS_V2`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PortEntryV2 {
+    pub port: u16,
+    /// The address it listens on: `127.0.0.1`, `::1`, `0.0.0.0`, `::`, or another; empty when
+    /// the system did not say.
+    pub address: String,
+    pub pid: u32,
+    /// The listening process's command line.
+    pub command: String,
+    /// For an IPv6 wildcard (`::`) listener, whether `IPV6_V6ONLY` is enabled (`Some(true)` =
+    /// IPv6-only, cannot accept IPv4; `Some(false)` = dual-stack, accepts both IPv4 and IPv6;
+    /// `None` = unknown or not an IPv6 wildcard).
+    /// Always encoded: postcard has no field tags, so `skip_serializing_if` would break wire
+    /// decoding when `None`.
+    #[serde(default)]
+    pub v6_only: Option<bool>,
+}
+
+impl From<PortEntry> for PortEntryV2 {
+    fn from(entry: PortEntry) -> Self {
+        Self {
+            port: entry.port,
+            address: entry.address,
+            pid: entry.pid,
+            command: entry.command,
+            v6_only: None,
+        }
+    }
+}
+
+impl PortEntryV2 {
+    pub fn to_v1(&self) -> PortEntry {
+        PortEntry {
+            port: self.port,
+            address: self.address.clone(),
+            pid: self.pid,
+            command: self.command.clone(),
+        }
+    }
+
+    pub fn into_v1(self) -> PortEntry {
+        PortEntry {
+            port: self.port,
+            address: self.address,
+            pid: self.pid,
+            command: self.command,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitInfo {
     /// Work tree root.
@@ -1659,6 +3091,29 @@ pub enum GitDiffScope {
         #[serde(default)]
         rev: Option<String>,
     },
+}
+
+/// Maximum UTF-8 byte length accepted for a git commit reference in [`GitDiffScope::Commit`].
+pub const MAX_COMMIT_REF_BYTES: usize = 256;
+
+/// Validates and normalizes a git commit reference across CLI, FFI, and daemon.
+///
+/// Trims leading and trailing whitespace, returning `Ok(None)` when empty. Rejects references
+/// exceeding [`MAX_COMMIT_REF_BYTES`], starting with `-`, containing `..`, or containing any
+/// control or whitespace character.
+pub fn validate_commit_ref(rev: &str) -> Result<Option<String>, &'static str> {
+    let target = rev.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    if target.len() > MAX_COMMIT_REF_BYTES
+        || target.starts_with('-')
+        || target.contains("..")
+        || target.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid commit reference.");
+    }
+    Ok(Some(target.to_owned()))
 }
 
 /// Summary of a single git commit returned by [`Request::GitCommits`].
@@ -1796,6 +3251,121 @@ pub enum AgentItemKind {
         label: String,
         text: String,
     },
+}
+
+/// Safe raster image attachment reference associated with a transcript entry ([`CAP_AGENT_MEDIA`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum AgentMediaRef {
+    /// Inline image extracted from JSONL and stored in the daemon's bounded ephemeral media cache.
+    Inline {
+        /// Stable SHA-256 hex digest (lowercase, 64 chars) within the pane's media cache.
+        id: String,
+        /// Validated raster MIME type (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/heic`).
+        mime: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        byte_len: u64,
+        alt: Option<String>,
+    },
+    /// Host file path extracted from a user upload/paste prompt or markdown `![alt](path)`.
+    Path {
+        /// Stable cache/lookup id assigned by `agent_stream` for [`Request::ReadAgentMedia`].
+        id: String,
+        /// Original/resolved path string (display & `DownloadBegin` / local fallback).
+        path: String,
+        /// Effective working directory when parsed (for resolving relative paths).
+        cwd: Option<String>,
+        /// Inferred raster MIME type if known.
+        mime: Option<String>,
+        alt: Option<String>,
+    },
+}
+
+/// One normalized timeline entry with optional raster attachments ([`CAP_AGENT_MEDIA`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentItemV2 {
+    pub seq: u64,
+    pub timestamp_ms: Option<u64>,
+    pub kind: AgentItemKind,
+    pub attachments: Vec<AgentMediaRef>,
+}
+
+impl AgentItemV2 {
+    /// Projects this v2 item down to a v1 [`AgentItem`] (dropping attachments).
+    pub fn into_v1(self) -> AgentItem {
+        AgentItem {
+            seq: self.seq,
+            timestamp_ms: self.timestamp_ms,
+            kind: self.kind,
+        }
+    }
+}
+
+/// Snapshot of a pane's normalized v2 agent transcript ([`Request::SubscribeAgentV2`] /
+/// [`Request::AgentStreamPageV2`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStreamV2Snapshot {
+    pub pane: PaneId,
+    pub supported: bool,
+    pub agent_kind: Option<String>,
+    pub session_id: Option<String>,
+    pub items: Vec<AgentItemV2>,
+    pub has_more: bool,
+    pub total_items: u64,
+}
+
+impl AgentStreamV2Snapshot {
+    /// Projects this v2 snapshot down to a v1 [`AgentStreamSnapshot`].
+    pub fn into_v1(self) -> AgentStreamSnapshot {
+        AgentStreamSnapshot {
+            pane: self.pane,
+            supported: self.supported,
+            agent_kind: self.agent_kind,
+            session_id: self.session_id,
+            items: self.items.into_iter().map(AgentItemV2::into_v1).collect(),
+            has_more: self.has_more,
+            total_items: self.total_items,
+        }
+    }
+}
+
+/// Incremental v2 transcript update pushed to [`Request::SubscribeAgentV2`] subscribers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStreamV2Delta {
+    pub pane: PaneId,
+    pub supported: bool,
+    pub agent_kind: Option<String>,
+    pub session_id: Option<String>,
+    pub reset: bool,
+    pub items: Vec<AgentItemV2>,
+    pub has_more: bool,
+    pub total_items: u64,
+}
+
+impl AgentStreamV2Delta {
+    /// Projects this v2 delta down to a v1 [`AgentStreamDelta`].
+    pub fn into_v1(self) -> AgentStreamDelta {
+        AgentStreamDelta {
+            pane: self.pane,
+            supported: self.supported,
+            agent_kind: self.agent_kind,
+            session_id: self.session_id,
+            reset: self.reset,
+            items: self.items.into_iter().map(AgentItemV2::into_v1).collect(),
+            has_more: self.has_more,
+            total_items: self.total_items,
+        }
+    }
+}
+
+/// Chunk of a raster image returned by [`Request::ReadAgentMedia`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentMediaChunk {
+    pub mime: String,
+    #[serde(with = "bytes")]
+    pub data: Vec<u8>,
+    pub total_bytes: u64,
+    pub eof: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -2371,6 +3941,55 @@ pub enum UiCommand {
         minimized: bool,
         place: Option<FloatPlace>,
     },
+    /// Show (`Some(true)`), hide (`Some(false)`), or toggle (`None`) the todo inspector drawer,
+    /// optionally targeting `pane` and/or a specific `list` (e.g. a shared named list). Needs
+    /// [`CAP_TODO`].
+    TodoInspector {
+        pane: Option<PaneId>,
+        list: Option<TodoListKey>,
+        open: Option<bool>,
+    },
+    /// Open or focus a native `WKWebView` browser preview surface. Needs [`CAP_BROWSER`].
+    BrowserOpen {
+        id: String,
+        url: String,
+        target: Option<PaneId>,
+        split: Option<SplitDir>,
+        float: bool,
+        place: Option<FloatPlace>,
+        minimized: bool,
+        background: bool,
+        host: Option<String>,
+        pane: Option<PaneId>,
+    },
+    /// Navigate an existing browser preview surface to `url` (`http`/`https` only). Needs [`CAP_BROWSER`].
+    BrowserNavigate {
+        id: String,
+        url: String,
+    },
+    /// Close a browser preview surface. Needs [`CAP_BROWSER`].
+    BrowserClose {
+        id: String,
+    },
+    /// Move `pane` out of its current split tab into a new tab next to `target`'s tab (or the
+    /// current regular window), keeping the running process. Needs [`CAP_NVIM_LAYOUT`].
+    MoveToNewTab {
+        pane: PaneId,
+        target: Option<PaneId>,
+        background: bool,
+    },
+    /// Adjust `pane`'s enclosing split divider along `dir`'s axis. Needs [`CAP_NVIM_LAYOUT`].
+    ResizeSplit {
+        pane: PaneId,
+        dir: SplitDir,
+        delta_cells: i16,
+        target_cells: Option<u16>,
+    },
+    /// Move `pane` to the outer `dir` edge of its tab. Needs [`CAP_NVIM_LAYOUT`].
+    MovePaneToEdge {
+        pane: PaneId,
+        dir: SplitDir,
+    },
 }
 
 /// Where a floating pane goes.
@@ -2428,6 +4047,16 @@ impl UiCommand {
             UiCommand::SwapPanes { a, b } => vec![*a, *b],
             UiCommand::AgentWall { pane, .. } => vec![*pane],
             UiCommand::Float { pane, .. } => vec![*pane],
+            UiCommand::TodoInspector { pane, .. } => pane.iter().copied().collect(),
+            UiCommand::BrowserOpen { target, pane, .. } => {
+                [target, pane].into_iter().flatten().copied().collect()
+            }
+            UiCommand::MoveToNewTab { pane, target, .. } => {
+                std::iter::once(*pane).chain(*target).collect()
+            }
+            UiCommand::ResizeSplit { pane, .. } | UiCommand::MovePaneToEdge { pane, .. } => {
+                vec![*pane]
+            }
             _ => Vec::new(),
         }
     }
@@ -2447,7 +4076,39 @@ impl UiCommand {
                 | UiCommand::PlaceFloating { .. }
                 | UiCommand::OpenFloatingMinimized { .. }
                 | UiCommand::MinimizeFloating { .. }
+                | UiCommand::TodoInspector { .. }
+                | UiCommand::BrowserOpen { .. }
+                | UiCommand::BrowserNavigate { .. }
+                | UiCommand::BrowserClose { .. }
+                | UiCommand::MoveToNewTab { .. }
+                | UiCommand::ResizeSplit { .. }
+                | UiCommand::MovePaneToEdge { .. }
         )
+    }
+
+    /// Only UIs with [`CAP_NVIM_LAYOUT`] carry it out.
+    pub fn needs_nvim_layout(&self) -> bool {
+        matches!(
+            self,
+            UiCommand::MoveToNewTab { .. }
+                | UiCommand::ResizeSplit { .. }
+                | UiCommand::MovePaneToEdge { .. }
+        )
+    }
+
+    /// Only UIs with [`CAP_BROWSER`] carry it out.
+    pub fn needs_browser(&self) -> bool {
+        matches!(
+            self,
+            UiCommand::BrowserOpen { .. }
+                | UiCommand::BrowserNavigate { .. }
+                | UiCommand::BrowserClose { .. }
+        )
+    }
+
+    /// Only UIs with [`CAP_TODO`] carry it out.
+    pub fn needs_todo(&self) -> bool {
+        matches!(self, UiCommand::TodoInspector { .. })
     }
 
     /// Only UIs with [`CAP_AGENT_WALL`] carry it out.
@@ -3110,6 +4771,30 @@ mod tests {
         assert!(CAPABILITIES.contains(&CAP_PERMISSION_ACTIONS));
         assert!(CAPABILITIES.contains(&CAP_AGENT_INTERRUPT));
 
+        assert_eq!(
+            sanitize_denial_reason("  line1\r\nline2\nline3\r ").unwrap(),
+            "line1 line2 line3"
+        );
+        assert_eq!(sanitize_denial_reason("\u{00A0}"), Err("invalid denial reason"));
+        assert_eq!(
+            sanitize_denial_reason(&"a".repeat(MAX_DENIAL_REASON_BYTES + 1)),
+            Err("denial reason is too long")
+        );
+        assert_eq!(validate_commit_ref("  HEAD~1  "), Ok(Some("HEAD~1".into())));
+        assert_eq!(validate_commit_ref("  \u{00A0}  "), Ok(None));
+        assert_eq!(validate_commit_ref("--flag"), Err("Invalid commit reference."));
+        assert_eq!(validate_commit_ref("main..feat"), Err("Invalid commit reference."));
+        assert_eq!(validate_commit_ref("HEAD\u{0080}"), Err("Invalid commit reference."));
+        assert_eq!(validate_commit_ref("HEAD\u{00A0}1"), Err("Invalid commit reference."));
+        assert_eq!(
+            validate_commit_ref(&"é".repeat(129)),
+            Err("Invalid commit reference.")
+        );
+        assert_eq!(
+            validate_commit_ref(&"a".repeat(MAX_COMMIT_REF_BYTES)),
+            Ok(Some("a".repeat(MAX_COMMIT_REF_BYTES)))
+        );
+
         let reqs = [
             (
                 Request::AnswerPermissionWith {
@@ -3162,5 +4847,2167 @@ mod tests {
             let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
             assert_eq!(to_json(&back.request), *expected_json);
         }
+    }
+
+    #[test]
+    fn idempotency_and_event_dropped_postcard_and_json() {
+        assert_eq!(CAP_IDEMPOTENCY, "idempotency");
+        assert!(CAPABILITIES.contains(&CAP_IDEMPOTENCY));
+
+        // Legacy CreatePane wire layout stays frozen (variant index 1, 8 fields).
+        let legacy_req = Request::CreatePane(CreatePane::default());
+        let legacy_bytes = postcard::to_allocvec(&legacy_req).expect("encodes");
+        assert_eq!(legacy_bytes[0], 1);
+        let decoded_legacy: Request = postcard::from_bytes(&legacy_bytes).expect("decodes");
+        assert!(matches!(decoded_legacy, Request::CreatePane(_)));
+
+        // CreatePaneIdempotent appends after TodoClear (104) at index 105.
+        assert_eq!(
+            postcard::to_allocvec(&Request::TodoClear {
+                list: TodoListKey::Pane(1)
+            })
+            .unwrap()[0],
+            104
+        );
+        let req_with_key = Request::CreatePaneIdempotent {
+            pane: CreatePane {
+                cwd: Some("/tmp".into()),
+                hold: true,
+                ..Default::default()
+            },
+            idempotency_key: Some("req-abc-123".into()),
+        };
+        let bytes = postcard::to_allocvec(&Envelope {
+            id: 42,
+            request: req_with_key,
+        })
+        .expect("encodes");
+        assert_eq!(bytes[1], 105);
+        let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(
+            back.request,
+            Request::CreatePaneIdempotent {
+                ref pane,
+                idempotency_key: Some(ref k),
+            } if pane.cwd.as_deref() == Some("/tmp") && pane.hold && k == "req-abc-123"
+        ));
+
+        // JSON compatibility: omitted idempotency_key defaults to None.
+        let json_omitted: Request = serde_json::from_str(
+            r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"fork_from":null}}}"#,
+        )
+        .expect("decodes omitted key");
+        assert!(matches!(
+            json_omitted,
+            Request::CreatePaneIdempotent {
+                idempotency_key: None,
+                ..
+            }
+        ));
+        let bin_omitted = postcard::to_allocvec(&json_omitted).expect("encodes");
+        let bin_back: Request = postcard::from_bytes(&bin_omitted).expect("decodes");
+        assert!(matches!(
+            bin_back,
+            Request::CreatePaneIdempotent {
+                idempotency_key: None,
+                ..
+            }
+        ));
+
+        // Event::TodoChanged remains index 28; Event::EventDropped appends at index 29.
+        assert_eq!(
+            postcard::to_allocvec(&Event::TodoChanged {
+                list: TodoListKey::Pane(1),
+                state: None,
+            })
+            .unwrap()[0],
+            28
+        );
+        let ev = ServerMessage::Event(Event::EventDropped { count: 17 });
+        let ev_bytes = postcard::to_allocvec(&ev).expect("encodes");
+        assert_eq!(ev_bytes[1], 29);
+        let ev_back: ServerMessage = postcard::from_bytes(&ev_bytes).expect("decodes");
+        assert!(matches!(
+            ev_back,
+            ServerMessage::Event(Event::EventDropped { count: 17 })
+        ));
+        let ev_json = serde_json::to_string(&ev).expect("json");
+        assert_eq!(ev_json, r#"{"Event":{"EventDropped":{"count":17}}}"#);
+        let ev_json_back: ServerMessage = serde_json::from_str(&ev_json).expect("decodes json");
+        assert!(matches!(
+            ev_json_back,
+            ServerMessage::Event(Event::EventDropped { count: 17 })
+        ));
+    }
+
+    #[test]
+    fn idempotency_key_validation() {
+        assert!(validate_idempotency_key("abc-123_XYZ").is_ok());
+        assert!(validate_idempotency_key(&"x".repeat(128)).is_ok());
+        assert!(validate_idempotency_key("").is_err());
+        assert!(validate_idempotency_key("   \t ").is_err());
+        assert!(validate_idempotency_key(&"x".repeat(129)).is_err());
+        assert!(validate_idempotency_key("bad\nkey").is_err());
+        assert!(validate_idempotency_key("bad\rkey").is_err());
+        assert!(validate_idempotency_key("bad\0key").is_err());
+        assert!(validate_idempotency_key("bad\x1bkey").is_err());
+        assert!(validate_idempotency_key("bad\u{2028}key").is_err());
+    }
+
+    #[test]
+    fn undo_close_postcard_index_and_json() {
+        assert_eq!(CAP_UNDO_CLOSE, "undo_close");
+        assert!(CAPABILITIES.contains(&CAP_UNDO_CLOSE));
+        assert_eq!(MAX_UNDOABLE_FOR_SECS, 600);
+        assert_eq!(MAX_UNDO_GROUP_PANES, 32);
+
+        // Request indices: CreatePaneIdempotent = 105, then ClosePaneUndoable = 106,
+        // ClosePanesUndoable = 107, UndoClose = 108.
+        assert_eq!(
+            postcard::to_allocvec(&Request::CreatePaneIdempotent {
+                pane: CreatePane::default(),
+                idempotency_key: None,
+            })
+            .unwrap()[0],
+            105
+        );
+        let reqs = [
+            (
+                106u8,
+                Request::ClosePaneUndoable {
+                    pane: 7,
+                    undoable_for_secs: 60,
+                },
+                r#"{"ClosePaneUndoable":{"pane":7,"undoable_for_secs":60}}"#,
+            ),
+            (
+                107u8,
+                Request::ClosePanesUndoable {
+                    panes: vec![7, 8, 9],
+                    undoable_for_secs: 120,
+                },
+                r#"{"ClosePanesUndoable":{"panes":[7,8,9],"undoable_for_secs":120}}"#,
+            ),
+            (108u8, Request::UndoClose, r#""UndoClose""#),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).expect("decodes json");
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 99,
+                request: parsed,
+            })
+            .expect("encodes");
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).expect("decodes");
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        // Response::TodoMutated remains index 40; Response::UndoRestored appends at index 41.
+        let todo_mut_idx = postcard::to_allocvec(&Response::TodoMutated {
+            list: TodoList {
+                list: TodoListKey::Pane(1),
+                ..Default::default()
+            },
+            added_id: None,
+        })
+        .unwrap()[0];
+        assert_eq!(todo_mut_idx, 40);
+        let info = PaneInfo {
+            id: 7,
+            title: "zsh".into(),
+            alive: true,
+            ..Default::default()
+        };
+        let resp = ServerMessage::Response {
+            id: 99,
+            result: Ok(Response::UndoRestored {
+                panes: vec![info.clone()],
+            }),
+        };
+        let resp_bytes = postcard::to_allocvec(&resp).expect("encodes");
+        let undo_idx = postcard::to_allocvec(&Response::UndoRestored { panes: vec![info] }).unwrap()[0];
+        assert_eq!(undo_idx, 41);
+        let resp_back: ServerMessage = postcard::from_bytes(&resp_bytes).expect("decodes");
+        assert_eq!(to_json(&resp_back), to_json(&resp));
+        let resp_json = serde_json::to_string(&resp).expect("json");
+        let resp_json_back: ServerMessage = serde_json::from_str(&resp_json).expect("decodes json");
+        assert_eq!(to_json(&resp_json_back), to_json(&resp));
+    }
+
+    #[test]
+    fn program_resume_v2_postcard_index_and_json() {
+        assert_eq!(CAP_PROGRAM_RESUME_V2, "program-resume-v2");
+        assert!(CAPABILITIES.contains(&CAP_PROGRAM_RESUME_V2));
+
+        // Request::UndoClose remains index 108; Request::ResumeRecordsV2 appends at 109.
+        assert_eq!(postcard::to_allocvec(&Request::UndoClose).unwrap()[0], 108);
+        let req_v2 = Request::ResumeRecordsV2 { pane: Some(3) };
+        let req_v2_bytes = postcard::to_allocvec(&req_v2).unwrap();
+        assert_eq!(req_v2_bytes[0], 109);
+        assert!(matches!(
+            postcard::from_bytes::<Request>(&req_v2_bytes).unwrap(),
+            Request::ResumeRecordsV2 { pane: Some(3) }
+        ));
+        let req_json = r#"{"ResumeRecordsV2":{"pane":3}}"#;
+        assert_eq!(to_json(&req_v2), req_json);
+
+        // Response::UndoRestored remains index 41; Response::ResumeRecordsV2 appends at 42.
+        assert_eq!(
+            postcard::to_allocvec(&Response::UndoRestored { panes: Vec::new() }).unwrap()[0],
+            41
+        );
+
+        // ResumeRecordInfo v1 layout stays frozen (exactly 11 fields, identical postcard bytes).
+        #[derive(Serialize)]
+        struct LegacyResumeRecordInfoV1 {
+            pid: u32,
+            process_name: String,
+            argv: Vec<String>,
+            cwd: Option<String>,
+            cwd_from_report: bool,
+            first_process: bool,
+            reported_at: u64,
+            chosen: bool,
+            trusted: bool,
+            rule: Option<String>,
+            untrusted_reason: Option<String>,
+        }
+        let legacy = vec![PaneResumeRecords {
+            pane: 1,
+            records: vec![ResumeRecordInfo {
+                pid: 42,
+                process_name: "claude".into(),
+                argv: vec!["claude".into(), "--resume".into(), "id1".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                reported_at: 1700000000,
+                chosen: true,
+                trusted: true,
+                rule: Some("claude".into()),
+                untrusted_reason: None,
+            }],
+        }];
+        let legacy_shadow = vec![(
+            1u64,
+            vec![LegacyResumeRecordInfoV1 {
+                pid: 42,
+                process_name: "claude".into(),
+                argv: vec!["claude".into(), "--resume".into(), "id1".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                reported_at: 1700000000,
+                chosen: true,
+                trusted: true,
+                rule: Some("claude".into()),
+                untrusted_reason: None,
+            }],
+        )];
+        let v1_bytes = postcard::to_allocvec(&Response::ResumeRecords(legacy.clone())).unwrap();
+        let shadow_bytes = postcard::to_allocvec(&legacy_shadow).unwrap();
+        assert_eq!(&v1_bytes[1..], shadow_bytes.as_slice());
+        match postcard::from_bytes::<Response>(&v1_bytes).unwrap() {
+            Response::ResumeRecords(got) => {
+                assert_eq!(to_json(&got), to_json(&legacy));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Response::ResumeRecordsV2 appends at index 42 and round-trips over postcard & JSON.
+        let v2 = Response::ResumeRecordsV2(vec![PaneResumeRecordsV2 {
+            pane: 1,
+            records: vec![ResumeRecordInfoV2 {
+                pid: 42,
+                process_name: "ssh".into(),
+                argv: vec!["ssh".into(), "example.com".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                reported_at: 1700000000,
+                chosen: true,
+                trusted: true,
+                rule: Some("ssh".into()),
+                untrusted_reason: None,
+                detected: true,
+                env_keys: vec!["LANG".into()],
+            }],
+        }]);
+        let v2_items = match &v2 {
+            Response::ResumeRecordsV2(items) => items.clone(),
+            _ => unreachable!(),
+        };
+        let v2_bytes = postcard::to_allocvec(&v2).unwrap();
+        assert_eq!(v2_bytes[0], 42);
+        match postcard::from_bytes::<Response>(&v2_bytes).unwrap() {
+            Response::ResumeRecordsV2(got) => {
+                assert_eq!(to_json(&got), to_json(&v2_items));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let msg = ServerMessage::Response {
+            id: 7,
+            result: Ok(v2),
+        };
+        let msg_json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            to_json(&serde_json::from_str::<ServerMessage>(&msg_json).unwrap()),
+            to_json(&msg)
+        );
+    }
+
+    #[test]
+    fn agent_media_v2_postcard_index_and_json() {
+        assert_eq!(CAP_AGENT_MEDIA, "agent-media");
+        assert!(CAPABILITIES.contains(&CAP_AGENT_MEDIA));
+        assert_eq!(AGENT_MEDIA_MAX_BYTES, 24 * 1024 * 1024);
+        assert_eq!(AGENT_MEDIA_CACHE_MAX_BYTES, 32 * 1024 * 1024);
+        assert_eq!(AGENT_MEDIA_CHUNK_DEFAULT, 256 * 1024);
+        assert_eq!(AGENT_MEDIA_CHUNK_MAX, 960 * 1024);
+        assert_eq!(
+            AGENT_MEDIA_ALLOWED_MIMES,
+            &["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic"]
+        );
+
+        // Request::ResumeRecordsV2 stays index 109; new requests append at 110..=112.
+        assert_eq!(
+            postcard::to_allocvec(&Request::ResumeRecordsV2 { pane: None }).unwrap()[0],
+            109
+        );
+        let reqs = [
+            (
+                110u8,
+                Request::SubscribeAgentV2 {
+                    pane: 9,
+                    limit: Some(80),
+                },
+                r#"{"SubscribeAgentV2":{"pane":9,"limit":80}}"#,
+            ),
+            (
+                111u8,
+                Request::AgentStreamPageV2 {
+                    pane: 9,
+                    before_seq: Some(40),
+                    limit: Some(25),
+                },
+                r#"{"AgentStreamPageV2":{"pane":9,"before_seq":40,"limit":25}}"#,
+            ),
+            (
+                112u8,
+                Request::ReadAgentMedia {
+                    pane: 9,
+                    id: "a".repeat(64),
+                    offset: 1024,
+                    max_bytes: 262_144,
+                },
+                &format!(
+                    r#"{{"ReadAgentMedia":{{"pane":9,"id":"{}","offset":1024,"max_bytes":262144}}}}"#,
+                    "a".repeat(64)
+                ),
+            ),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).unwrap();
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 55,
+                request: parsed,
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        // JSON defaults for optional limit/before_seq.
+        let sub_default: Request =
+            serde_json::from_str(r#"{"SubscribeAgentV2":{"pane":4}}"#).unwrap();
+        assert!(matches!(
+            sub_default,
+            Request::SubscribeAgentV2 {
+                pane: 4,
+                limit: None
+            }
+        ));
+        let page_default: Request =
+            serde_json::from_str(r#"{"AgentStreamPageV2":{"pane":4}}"#).unwrap();
+        assert!(matches!(
+            page_default,
+            Request::AgentStreamPageV2 {
+                pane: 4,
+                before_seq: None,
+                limit: None
+            }
+        ));
+
+        // Response::ResumeRecordsV2 stays index 42; AgentStreamV2 = 43, AgentMediaChunk = 44.
+        assert_eq!(
+            postcard::to_allocvec(&Response::ResumeRecordsV2(Vec::new())).unwrap()[0],
+            42
+        );
+        let item_v2 = AgentItemV2 {
+            seq: 1,
+            timestamp_ms: Some(1_700_000_000_000),
+            kind: AgentItemKind::User {
+                text: "Check screenshot".into(),
+            },
+            attachments: vec![
+                AgentMediaRef::Inline {
+                    id: "0".repeat(64),
+                    mime: "image/png".into(),
+                    width: Some(640),
+                    height: Some(480),
+                    byte_len: 1234,
+                    alt: Some("shot".into()),
+                },
+                AgentMediaRef::Path {
+                    id: "1".repeat(64),
+                    path: "/tmp/paste-1.png".into(),
+                    cwd: Some("/repo".into()),
+                    mime: Some("image/png".into()),
+                    alt: None,
+                },
+            ],
+        };
+        let snap_v2 = AgentStreamV2Snapshot {
+            pane: 9,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            items: vec![item_v2.clone()],
+            has_more: false,
+            total_items: 1,
+        };
+        let resp_v2 = Response::AgentStreamV2(snap_v2.clone());
+        let resp_v2_bytes = postcard::to_allocvec(&resp_v2).unwrap();
+        assert_eq!(resp_v2_bytes[0], 43);
+        let back_v2: Response = postcard::from_bytes(&resp_v2_bytes).unwrap();
+        assert_eq!(to_json(&back_v2), to_json(&resp_v2));
+        assert_eq!(snap_v2.clone().into_v1().items.len(), 1);
+
+        let chunk = AgentMediaChunk {
+            mime: "image/png".into(),
+            data: vec![0x89, b'P', b'N', b'G'],
+            total_bytes: 4,
+            eof: true,
+        };
+        let resp_chunk = Response::AgentMediaChunk(chunk.clone());
+        let chunk_bytes = postcard::to_allocvec(&resp_chunk).unwrap();
+        assert_eq!(chunk_bytes[0], 44);
+        let back_chunk: Response = postcard::from_bytes(&chunk_bytes).unwrap();
+        assert_eq!(to_json(&back_chunk), to_json(&resp_chunk));
+
+        // Event::EventDropped stays index 29; Event::AgentStreamV2 = 30.
+        assert_eq!(
+            postcard::to_allocvec(&Event::EventDropped { count: 1 }).unwrap()[0],
+            29
+        );
+        let delta_v2 = AgentStreamV2Delta {
+            pane: 9,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            reset: false,
+            items: vec![item_v2],
+            has_more: false,
+            total_items: 1,
+        };
+        let ev_v2 = Event::AgentStreamV2(delta_v2.clone());
+        let ev_bytes = postcard::to_allocvec(&ev_v2).unwrap();
+        assert_eq!(ev_bytes[0], 30);
+        let back_ev: Event = postcard::from_bytes(&ev_bytes).unwrap();
+        assert_eq!(to_json(&back_ev), to_json(&ev_v2));
+        assert_eq!(delta_v2.into_v1().items.len(), 1);
+    }
+
+    #[test]
+    fn agent_policy_postcard_index_and_json() {
+        assert_eq!(CAP_AGENT_POLICY, "agent-policy");
+        assert!(CAPABILITIES.contains(&CAP_AGENT_POLICY));
+
+        // Existing boundary indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::ReadAgentMedia {
+                pane: 1,
+                id: "0".into(),
+                offset: 0,
+                max_bytes: 0,
+            })
+            .unwrap()[0],
+            112
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::AgentMediaChunk(AgentMediaChunk {
+                mime: "image/png".into(),
+                data: Vec::new(),
+                total_bytes: 0,
+                eof: true,
+            }))
+            .unwrap()[0],
+            44
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Event::AgentStreamV2(AgentStreamV2Delta::default())).unwrap()[0],
+            30
+        );
+
+        // Request indices 113..=115.
+        let reqs = [
+            (
+                113u8,
+                Request::GetPolicyAudit(PolicyAuditQuery {
+                    pane: Some(5),
+                    decision: Some(PolicyDecisionKind::Escalate),
+                    limit: Some(25),
+                }),
+                r#"{"GetPolicyAudit":{"pane":5,"decision":"escalate","limit":25}}"#,
+            ),
+            (114u8, Request::ClearPolicyAudit, r#""ClearPolicyAudit""#),
+            (
+                115u8,
+                Request::GetPendingPromptV2 { pane: 5 },
+                r#"{"GetPendingPromptV2":{"pane":5}}"#,
+            ),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).unwrap();
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 88,
+                request: parsed,
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        // JSON default for omitted PolicyAuditQuery fields.
+        let query_default: Request =
+            serde_json::from_str(r#"{"GetPolicyAudit":{}}"#).expect("decodes query default");
+        assert!(matches!(
+            query_default,
+            Request::GetPolicyAudit(PolicyAuditQuery {
+                pane: None,
+                decision: None,
+                limit: None,
+            })
+        ));
+
+        let entry = PolicyAuditEntry {
+            id: 7,
+            timestamp_ms: 1_700_000_000_123,
+            pane: 5,
+            agent: "claude".into(),
+            workspace: Some("prod".into()),
+            repo_root: Some("/repo".into()),
+            tool: Some("Bash".into()),
+            verbatim_request: Some("Bash: git status".into()),
+            decision: PolicyDecisionKind::Allow,
+            rule_name: Some("allow-git-status".into()),
+            safety_override: None,
+            escalated: false,
+        };
+        let prompt_v2 = PendingPromptV2 {
+            pane: 5,
+            prompt: 42,
+            title: "Claude Code".into(),
+            body: "Bash: rm -rf /tmp/x".into(),
+            request: Some("Bash: rm -rf /tmp/x".into()),
+            escalated: true,
+            policy_rule: Some("escalate-rm".into()),
+        };
+
+        // Response indices 45..=46.
+        let resp_audit = Response::PolicyAudit(vec![entry.clone()]);
+        let audit_bytes = postcard::to_allocvec(&resp_audit).unwrap();
+        assert_eq!(audit_bytes[0], 45);
+        let back_audit: Response = postcard::from_bytes(&audit_bytes).unwrap();
+        assert_eq!(to_json(&back_audit), to_json(&resp_audit));
+
+        let resp_prompt = Response::PendingPromptV2(Some(prompt_v2.clone()));
+        let prompt_bytes = postcard::to_allocvec(&resp_prompt).unwrap();
+        assert_eq!(prompt_bytes[0], 46);
+        let back_prompt: Response = postcard::from_bytes(&prompt_bytes).unwrap();
+        assert_eq!(to_json(&back_prompt), to_json(&resp_prompt));
+
+        let prompt_default: PendingPromptV2 = serde_json::from_str(
+            r#"{"pane":5,"prompt":42,"title":"Claude","body":"Bash: ls"}"#,
+        )
+        .unwrap();
+        assert_eq!(prompt_default.request, None);
+        assert!(!prompt_default.escalated);
+        assert_eq!(prompt_default.policy_rule, None);
+
+        // Event indices 31..=32.
+        let ev_notify = Event::NotifyPromptV2 {
+            pane: 5,
+            title: "Claude Code".into(),
+            body: "needs permission".into(),
+            permission: Some(42),
+            sound: Some("Glass".into()),
+            request: Some("Bash: rm -rf /".into()),
+            escalated: true,
+            policy_rule: Some("escalate-destructive".into()),
+        };
+        let notify_bytes = postcard::to_allocvec(&ev_notify).unwrap();
+        assert_eq!(notify_bytes[0], 31);
+        let back_notify: Event = postcard::from_bytes(&notify_bytes).unwrap();
+        assert_eq!(to_json(&back_notify), to_json(&ev_notify));
+
+        let ev_notify_default: Event = serde_json::from_str(
+            r#"{"NotifyPromptV2":{"pane":5,"title":"Claude","body":"Ask","permission":42}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev_notify_default,
+            Event::NotifyPromptV2 {
+                escalated: false,
+                request: None,
+                sound: None,
+                policy_rule: None,
+                ..
+            }
+        ));
+
+        let ev_audit = Event::PolicyAuditAdded(entry);
+        let ev_audit_bytes = postcard::to_allocvec(&ev_audit).unwrap();
+        assert_eq!(ev_audit_bytes[0], 32);
+        let back_ev_audit: Event = postcard::from_bytes(&ev_audit_bytes).unwrap();
+        assert_eq!(to_json(&back_ev_audit), to_json(&ev_audit));
+    }
+
+    #[test]
+    fn browser_capability_url_id_and_ui_commands() {
+        assert_eq!(CAP_BROWSER, "browser");
+        assert!(
+            !CAPABILITIES.contains(&CAP_BROWSER),
+            "CAP_BROWSER is desktop-only and must not appear in shared CAPABILITIES"
+        );
+        assert_eq!(CAP_EXT_OPEN_APP, "ext-open-app");
+        assert!(
+            !CAPABILITIES.contains(&CAP_EXT_OPEN_APP),
+            "CAP_EXT_OPEN_APP is desktop-only and must not appear in shared CAPABILITIES"
+        );
+
+        assert!(validate_browser_id("preview-1_a").is_ok());
+        assert!(validate_browser_id(&"a".repeat(MAX_BROWSER_ID_BYTES)).is_ok());
+        assert!(validate_browser_id("").is_err());
+        assert!(validate_browser_id(&"a".repeat(MAX_BROWSER_ID_BYTES + 1)).is_err());
+        assert!(validate_browser_id("bad/id").is_err());
+        assert!(validate_browser_id("bad id").is_err());
+
+        // Valid http/https URLs + scheme normalization.
+        assert_eq!(
+            validate_browser_url("HTTP://localhost:5173/app?a=1#frag").unwrap(),
+            "http://localhost:5173/app?a=1#frag"
+        );
+        assert_eq!(
+            validate_browser_url("HTTPS://127.0.0.1:8443/a%20b").unwrap(),
+            "https://127.0.0.1:8443/a%20b"
+        );
+        assert_eq!(
+            validate_browser_url("http://[::1]:3000/").unwrap(),
+            "http://[::1]:3000/"
+        );
+        assert_eq!(
+            validate_browser_url("http://sub.localhost.:8080").unwrap(),
+            "http://sub.localhost.:8080"
+        );
+
+        // Rejected schemes, smuggling, userinfo, non-canonical IPv4, bad ports.
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "blob:https://example.com/1",
+            "about:blank",
+            "file:///etc/passwd",
+            "applescript://com.apple.scripteditor",
+            "osascript:foo",
+            "shortcuts://run-shortcut?name=x",
+            "smb://host/share",
+            "ssh://host",
+            "thurm://pair?d=1",
+            "http://",
+            "http:///path",
+            "http://user:pass@localhost:5173",
+            "https://trusted.com@evil.com",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://localhost:",
+            "http://localhost:5173/a\nb",
+            "http://localhost:5173/a b",
+            "http://localhost:5173/\u{061C}abc",
+            "http://localhost:5173/\u{202E}abc",
+            "http://localhost:5173/\u{2028}abc",
+            "http://localhost:5173/%00",
+            "http://localhost:5173/%0a",
+            "http://localhost:5173/%7f",
+            "http://localhost:5173/%E2%80%AE",
+            "http://localhost:5173/%D8%9C",
+            "http://localhost:5173/%C2%85",
+            "http://2130706433:8080",
+            "http://0177.0.0.1:8080",
+            "http://0x7f000001:8080",
+            "http://127.1:8080",
+            "http://127.0.0.01:8080",
+            "http://[::1]garbage:80",
+            "http://[127.0.0.1]:80",
+        ] {
+            assert!(validate_browser_url(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert!(validate_browser_url(&format!("https://example.com/{}", "a".repeat(8200))).is_err());
+
+        // Postcard variant ordering: TodoInspector stays before BrowserOpen..BrowserClose.
+        let todo_idx = postcard::to_allocvec(&UiCommand::TodoInspector {
+            pane: None,
+            list: None,
+            open: None,
+        })
+        .unwrap()[0];
+        let open_cmd = UiCommand::BrowserOpen {
+            id: "b1".into(),
+            url: "http://localhost:5173".into(),
+            target: Some(3),
+            split: Some(SplitDir::Right),
+            float: false,
+            place: None,
+            minimized: false,
+            background: false,
+            host: Some("devbox".into()),
+            pane: Some(4),
+        };
+        assert!(open_cmd.needs_browser());
+        assert!(open_cmd.needs_ui_layout());
+        assert_eq!(open_cmd.layout_panes(), vec![3, 4]);
+        let open_bytes = postcard::to_allocvec(&open_cmd).unwrap();
+        assert_eq!(open_bytes[0], todo_idx + 1);
+        assert_eq!(
+            postcard::from_bytes::<UiCommand>(&open_bytes).unwrap(),
+            open_cmd
+        );
+
+        let nav_cmd = UiCommand::BrowserNavigate {
+            id: "b1".into(),
+            url: "https://example.com".into(),
+        };
+        assert!(nav_cmd.needs_browser());
+        assert!(nav_cmd.needs_ui_layout());
+        assert_eq!(postcard::to_allocvec(&nav_cmd).unwrap()[0], todo_idx + 2);
+
+        let close_cmd = UiCommand::BrowserClose { id: "b1".into() };
+        assert!(close_cmd.needs_browser());
+        assert!(close_cmd.needs_ui_layout());
+        assert_eq!(postcard::to_allocvec(&close_cmd).unwrap()[0], todo_idx + 3);
+    }
+
+    #[test]
+    fn tailnet_discover_and_host_book_postcard_indices_and_wire_compat() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+        assert_eq!(CAP_TAILNET_DISCOVER, "tailnet-discover");
+        assert_eq!(CAP_HOST_BOOK_SYNC, "host-book-sync");
+        assert!(CAPABILITIES.contains(&CAP_TAILNET_DISCOVER));
+        assert!(CAPABILITIES.contains(&CAP_HOST_BOOK_SYNC));
+
+        // Existing boundary indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::GetPendingPromptV2 { pane: 1 }).unwrap()[0],
+            115
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::PendingPromptV2(None)).unwrap()[0],
+            46
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Event::PolicyAuditAdded(PolicyAuditEntry {
+                id: 1,
+                timestamp_ms: 0,
+                pane: 1,
+                agent: "claude".into(),
+                workspace: None,
+                repo_root: None,
+                tool: None,
+                verbatim_request: None,
+                decision: PolicyDecisionKind::Allow,
+                rule_name: None,
+                safety_override: None,
+                escalated: false,
+            }))
+            .unwrap()[0],
+            32
+        );
+
+        let record = SyncedHostRecord {
+            id: "daemon-abc".into(),
+            name: "devbox".into(),
+            ssh_host: Some("devbox.tail1234.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("alice".into()),
+            ssh_target: Some("devbox".into()),
+            ssh_socket: None,
+            ssh_host_keys: vec!["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".into()],
+            tailnet_url: Some("wss://devbox.tail1234.ts.net/v1/connect".into()),
+            plain_urls: vec!["ws://100.64.0.1:7297/v1/connect".into()],
+            daemon_id: Some("daemon-abc".into()),
+            icon: Some("server".into()),
+            forward_links: true,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 1_700_000_000_000,
+            writer_id: "local".into(),
+            deleted: false,
+        };
+        let book = SignedHostBook {
+            book_id: "book-1".into(),
+            revision: 2,
+            updated_at_ms: 1_700_000_000_000,
+            signing_pubkey: "BKPub==".into(),
+            signature: "BKSig==".into(),
+            records: vec![record.clone()],
+        };
+        let patch = HostBookPatch {
+            book_id: "book-1".into(),
+            writer_pubkey: "BKWriter==".into(),
+            base_revision: 2,
+            records: vec![record],
+            signature: "BKSig==".into(),
+        };
+        let writer = TrustedWriter {
+            label: "iPhone".into(),
+            pubkey: "BKWriter==".into(),
+            added_at_ms: 1_700_000_000_000,
+        };
+
+        // Request indices 116..=120.
+        let reqs = [
+            (
+                116u8,
+                Request::TailnetDiscover(TailnetDiscoverOptions {
+                    include_non_thurm: true,
+                    include_offline: false,
+                    include_plain: true,
+                    timeout_ms: Some(2500),
+                }),
+            ),
+            (117u8, Request::HostBookGet),
+            (118u8, Request::HostBookSyncPush(patch)),
+            (119u8, Request::HostBookTrustWriter { writer }),
+            (
+                120u8,
+                Request::HostBookUntrustWriter {
+                    pubkey: "BKWriter==".into(),
+                },
+            ),
+        ];
+        for (idx, req) in reqs {
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 99,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), to_json(&req));
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(to_json(&parsed), json);
+        }
+
+        // Response indices 47..=48.
+        let discovered = Response::TailnetDiscovered(vec![DiscoveredPeer {
+            name: "devbox".into(),
+            dns_name: "devbox.tail1234.ts.net".into(),
+            addrs: vec!["100.64.0.1".into()],
+            online: true,
+            status: PeerProbeStatus::Ready,
+            url: Some("wss://devbox.tail1234.ts.net/v1/connect".into()),
+            via: Some("node".into()),
+            protocol: Some(PROTOCOL_VERSION),
+            build: Some("0.37.0".into()),
+            daemon_id: Some("daemon-abc".into()),
+            already_saved: false,
+            detail: None,
+        }]);
+        let disc_bytes = postcard::to_allocvec(&discovered).unwrap();
+        assert_eq!(disc_bytes[0], 47);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Response>(&disc_bytes).unwrap()),
+            to_json(&discovered)
+        );
+
+        let resp_book = Response::HostBook(book.clone());
+        let book_bytes = postcard::to_allocvec(&resp_book).unwrap();
+        assert_eq!(book_bytes[0], 48);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Response>(&book_bytes).unwrap()),
+            to_json(&resp_book)
+        );
+
+        // Event index 33.
+        let ev_book = Event::HostBookUpdated(book);
+        let ev_bytes = postcard::to_allocvec(&ev_book).unwrap();
+        assert_eq!(ev_bytes[0], 33);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Event>(&ev_bytes).unwrap()),
+            to_json(&ev_book)
+        );
+
+        // Principal (`Response::Whoami(Principal)`) stays unchanged.
+        let who = Response::Whoami(Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "me@example.com".into(),
+            uid: None,
+            user_id: Some(7),
+            login_name: Some("me@example.com".into()),
+            node: Some("iphone".into()),
+            tags: vec![],
+            remote_addr: Some("100.64.0.2:1234".into()),
+            via: Some("node".into()),
+        });
+        let who_bytes = postcard::to_allocvec(&who).unwrap();
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Response>(&who_bytes).unwrap()),
+            to_json(&who)
+        );
+    }
+
+    #[test]
+    fn nvim_layout_and_open_postcard_indices_and_validation() {
+        assert_eq!(CAP_NVIM_LAYOUT, "nvim-layout");
+        assert_eq!(CAP_NVIM_OPEN, "nvim-open");
+        assert!(CAPABILITIES.contains(&CAP_NVIM_LAYOUT));
+        assert!(CAPABILITIES.contains(&CAP_NVIM_OPEN));
+
+        // Existing boundary indices stay frozen:
+        // Request::GetPendingPromptV2 == 115
+        // Event::PolicyAuditAdded == 32
+        // UiCommand::BrowserClose == 22 (TodoInspector = 19, BrowserOpen..Close = 20..=22)
+        assert_eq!(
+            postcard::to_allocvec(&Request::GetPendingPromptV2 { pane: 1 }).unwrap()[0],
+            115
+        );
+        let policy_ev = Event::PolicyAuditAdded(PolicyAuditEntry {
+            id: 1,
+            timestamp_ms: 1,
+            pane: 1,
+            agent: "claude".into(),
+            workspace: None,
+            repo_root: None,
+            tool: None,
+            verbatim_request: None,
+            decision: PolicyDecisionKind::Allow,
+            rule_name: None,
+            safety_override: None,
+            escalated: false,
+        });
+        assert_eq!(postcard::to_allocvec(&policy_ev).unwrap()[0], 32);
+        let browser_close_idx =
+            postcard::to_allocvec(&UiCommand::BrowserClose { id: "b".into() }).unwrap()[0];
+
+        let ui_cmds = [
+            (
+                browser_close_idx + 1,
+                UiCommand::MoveToNewTab {
+                    pane: 7,
+                    target: Some(8),
+                    background: true,
+                },
+                vec![7, 8],
+            ),
+            (
+                browser_close_idx + 2,
+                UiCommand::ResizeSplit {
+                    pane: 7,
+                    dir: SplitDir::Right,
+                    delta_cells: -4,
+                    target_cells: Some(80),
+                },
+                vec![7],
+            ),
+            (
+                browser_close_idx + 3,
+                UiCommand::MovePaneToEdge {
+                    pane: 7,
+                    dir: SplitDir::Left,
+                },
+                vec![7],
+            ),
+        ];
+        for (idx, cmd, panes) in ui_cmds {
+            assert!(cmd.needs_ui_layout());
+            assert!(cmd.needs_nvim_layout());
+            assert_eq!(cmd.layout_panes(), panes);
+            let bytes = postcard::to_allocvec(&cmd).unwrap();
+            assert_eq!(bytes[0], idx);
+            let back: UiCommand = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(back, cmd);
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<UiCommand>(&json).unwrap(), cmd);
+        }
+
+        let reqs = [
+            (
+                122u8,
+                Request::NvimRegister { panes: vec![1, 2, 3] },
+                r#"{"NvimRegister":{"panes":[1,2,3]}}"#,
+            ),
+            (
+                123u8,
+                Request::NvimSplit {
+                    pane: 2,
+                    dir: SplitDir::Down,
+                },
+                r#"{"NvimSplit":{"pane":2,"dir":"down"}}"#,
+            ),
+            (
+                124u8,
+                Request::NvimOpen {
+                    pane: 2,
+                    path: "src/main.rs".into(),
+                    line: Some(42),
+                    dir: SplitDir::Right,
+                    cwd: Some("/tmp/work".into()),
+                },
+                r#"{"NvimOpen":{"pane":2,"path":"src/main.rs","line":42,"dir":"right","cwd":"/tmp/work"}}"#,
+            ),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).unwrap();
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 99,
+                request: parsed,
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        let ev_split = Event::NvimSplit {
+            pane: 2,
+            dir: SplitDir::Left,
+        };
+        let split_bytes = postcard::to_allocvec(&ev_split).unwrap();
+        assert_eq!(split_bytes[0], 34);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Event>(&split_bytes).unwrap()),
+            to_json(&ev_split)
+        );
+
+        let ev_open = Event::NvimOpen {
+            pane: 2,
+            path: "-weird file.rs".into(),
+            line: Some(10),
+            dir: SplitDir::Right,
+            cwd: Some("~/dev".into()),
+        };
+        let open_bytes = postcard::to_allocvec(&ev_open).unwrap();
+        assert_eq!(open_bytes[0], 35);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Event>(&open_bytes).unwrap()),
+            to_json(&ev_open)
+        );
+
+        // validate_nvim_open_path
+        for ok in [
+            "src/main.rs",
+            "/tmp/my file (1).txt",
+            "-leading-dash.rs",
+            "~/notes/café.md",
+            &"a".repeat(MAX_NVIM_OPEN_PATH_BYTES),
+        ] {
+            assert!(validate_nvim_open_path(ok).is_ok(), "expected ok for {ok:?}");
+        }
+        let too_long = "a".repeat(MAX_NVIM_OPEN_PATH_BYTES + 1);
+        for bad in [
+            "",
+            too_long.as_str(),
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "a\x1bb",
+            "a\x7fb",
+            "a\u{0085}b",
+            "a\u{0600}b",
+            "a\u{200B}b",
+            "a\u{202E}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{FEFF}b",
+        ] {
+            assert!(
+                validate_nvim_open_path(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        // validate_nvim_open_cwd
+        for ok_cwd in ["/", "/tmp/work", "~", "~/dev"] {
+            assert!(
+                validate_nvim_open_cwd(ok_cwd).is_ok(),
+                "expected ok cwd for {ok_cwd:?}"
+            );
+        }
+        for bad_cwd in ["", "foo/bar", "./here", "~user/dir", "/tmp/\u{202E}evil"] {
+            assert!(
+                validate_nvim_open_cwd(bad_cwd).is_err(),
+                "expected err cwd for {bad_cwd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_cast_postcard_indices_and_wire_compat() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(CAP_REPLAY, "replay");
+        assert!(CAPABILITIES.contains(&CAP_REPLAY));
+
+        // Existing tail indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::HostBookListWriters).unwrap()[0],
+            121
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Request::NvimOpen {
+                pane: 1,
+                path: "a".into(),
+                line: None,
+                dir: SplitDir::Right,
+                cwd: None,
+            })
+            .unwrap()[0],
+            124
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::HostBookWriters(Vec::new())).unwrap()[0],
+            49
+        );
+
+        let req = Request::ExportReplay { pane: 42 };
+        let env_bytes = postcard::to_allocvec(&Envelope {
+            id: 7,
+            request: req.clone(),
+        })
+        .unwrap();
+        assert_eq!(env_bytes[1], 125);
+        let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+        assert_eq!(to_json(&back.request), to_json(&req));
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            to_json(&serde_json::from_str::<Request>(&req_json).unwrap()),
+            req_json
+        );
+
+        let cast = ReplayCast {
+            pane: 42,
+            cast: "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hi\"]\n".into(),
+            truncated: true,
+        };
+        let resp = Response::ReplayCast(cast.clone());
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(resp_bytes[0], 50);
+        let decoded: Response = postcard::from_bytes(&resp_bytes).unwrap();
+        assert_eq!(to_json(&decoded), to_json(&resp));
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            to_json(&serde_json::from_str::<Response>(&resp_json).unwrap()),
+            resp_json
+        );
+    }
+
+    #[test]
+    fn share_and_presence_postcard_indices_and_wire_compat() {
+        assert_eq!(CAP_SHARE, "share");
+        assert_eq!(CAP_PRESENCE, "presence");
+        assert!(CAPABILITIES.contains(&CAP_SHARE));
+        assert!(CAPABILITIES.contains(&CAP_PRESENCE));
+
+        // Existing boundary indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::ExportReplay { pane: 1 }).unwrap()[0],
+            125
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::ReplayCast(ReplayCast {
+                pane: 1,
+                cast: String::new(),
+                truncated: false,
+            }))
+            .unwrap()[0],
+            50
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Event::NvimOpen {
+                pane: 1,
+                path: "a".into(),
+                line: None,
+                dir: SplitDir::Right,
+                cwd: None,
+            })
+            .unwrap()[0],
+            35
+        );
+
+        let share_id = "AbCdEf0123456789_-abcd".to_owned();
+        let secret = "0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE".to_owned();
+
+        // Request indices 126..=133.
+        let reqs = [
+            (
+                126u8,
+                Request::CreateShare {
+                    scope: ShareScope::Pane(7),
+                    mode: ShareMode::ReadOnly,
+                    ttl_secs: DEFAULT_SHARE_TTL_SECS,
+                    label: Some("pair".into()),
+                },
+            ),
+            (127u8, Request::ListShares),
+            (
+                128u8,
+                Request::RevokeShare {
+                    share_id: Some(share_id.clone()),
+                },
+            ),
+            (
+                129u8,
+                Request::AuthenticateShare {
+                    share_id: share_id.clone(),
+                    secret: secret.clone(),
+                },
+            ),
+            (
+                130u8,
+                Request::RequestShareControl {
+                    reason: Some("run cargo test".into()),
+                },
+            ),
+            (
+                131u8,
+                Request::AnswerShareControl {
+                    request_id: 42,
+                    allow: true,
+                },
+            ),
+            (132u8, Request::ShareStatus),
+            (
+                133u8,
+                Request::UpdatePresence {
+                    pane: 7,
+                    col: Some(12),
+                    row: Some(4),
+                },
+            ),
+        ];
+        for (idx, req) in reqs {
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 10,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), to_json(&req));
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(to_json(&parsed), json);
+        }
+
+        let ctrl_req = ShareControlRequest {
+            request_id: 42,
+            share_id: share_id.clone(),
+            peer_id: 9,
+            peer_display: "guest@example.com".into(),
+            peer_node: Some("laptop".into()),
+            reason: Some("run cargo test".into()),
+            scope: ShareScope::Workspace(3),
+            requested_at_ms: 1_700_000_000_000,
+        };
+        let info = ShareInfo {
+            id: share_id.clone(),
+            scope: ShareScope::Pane(7),
+            mode: ShareMode::ReadOnly,
+            label: Some("pair".into()),
+            created_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_001_800_000,
+            peer_count: 1,
+            pending_control_requests: vec![ctrl_req.clone()],
+        };
+        let session = ShareSessionState {
+            is_share: true,
+            share_id: Some(share_id.clone()),
+            peer_id: 9,
+            scope: Some(ShareScope::Pane(7)),
+            interactive: false,
+            can_edit_layout: false,
+            expires_at_ms: Some(1_700_001_800_000),
+            control_requested: true,
+        };
+
+        // Response indices 51..=53.
+        for (idx, resp) in [
+            (
+                51u8,
+                Response::ShareCreated {
+                    share: info.clone(),
+                    secret,
+                },
+            ),
+            (52u8, Response::Shares(vec![info])),
+            (53u8, Response::ShareSession(session)),
+        ] {
+            let bytes = postcard::to_allocvec(&resp).unwrap();
+            assert_eq!(bytes[0], idx);
+            let back: Response = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(to_json(&back), to_json(&resp));
+        }
+
+        // Event indices 36..=39.
+        for (idx, ev) in [
+            (36u8, Event::ShareControlRequested(ctrl_req)),
+            (
+                37u8,
+                Event::ShareControlUpdated {
+                    share_id: share_id.clone(),
+                    peer_id: 9,
+                    interactive: true,
+                    approved_by_host: true,
+                },
+            ),
+            (
+                38u8,
+                Event::ShareRevoked {
+                    share_id,
+                    reason: "revoked by host".into(),
+                },
+            ),
+            (
+                39u8,
+                Event::PanePresence {
+                    pane: 7,
+                    peers: vec![PeerPresence {
+                        peer_id: 9,
+                        label: "guest@example.com".into(),
+                        color_index: 2,
+                        interactive: false,
+                        is_share: true,
+                        col: Some(12),
+                        row: Some(4),
+                    }],
+                },
+            ),
+        ] {
+            let bytes = postcard::to_allocvec(&ev).unwrap();
+            assert_eq!(bytes[0], idx);
+            let back: Event = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(to_json(&back), to_json(&ev));
+        }
+    }
+
+    #[test]
+    fn iroh_rpc_postcard_and_json_roundtrip() {
+        fn to_json(v: &impl Serialize) -> String {
+            serde_json::to_string(v).unwrap()
+        }
+
+        // Pin Postcard variant tags (LEB128 varint for enum indices 134, 135, 136) for wire stability.
+        let reqs = [
+            (134u32, Request::IrohStatus),
+            (
+                135u32,
+                Request::IrohAuthorizePeer {
+                    name: "iphone".into(),
+                    endpoint_id:
+                        "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+                },
+            ),
+            (
+                136u32,
+                Request::IrohRevokePeer {
+                    name: "iphone".into(),
+                },
+            ),
+        ];
+        for (expected_tag, req) in reqs {
+            let expected_tag_bytes = postcard::to_allocvec(&expected_tag).unwrap();
+            let req_bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(
+                &req_bytes[..expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice(),
+                "Request Postcard tag changed for index {expected_tag}"
+            );
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 7,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                &env_bytes[1..1 + expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice()
+            );
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), to_json(&req));
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(to_json(&parsed), json);
+        }
+
+        let resp = Response::IrohStatus(IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some(
+                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+            ),
+            relay_url: Some("https://relay.example.com".into()),
+            paired_peers: vec![IrohPeerInfo {
+                name: Some("iphone".into()),
+                endpoint_id: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                source: "paired".into(),
+            }],
+            error: None,
+        });
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(bytes[0], 54u8);
+        let back: Response = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(to_json(&back), to_json(&resp));
+
+        let revoke_resp = Response::IrohRevokeOutcome(IrohRevokeOutcome {
+            removed_paired: 1,
+            revoked_endpoint_ids: Vec::new(),
+            still_statically_allowed: vec![
+                "1111111111111111111111111111111111111111111111111111111111111111".into(),
+            ],
+            status: IrohStatus::default(),
+        });
+        let revoke_bytes = postcard::to_allocvec(&revoke_resp).unwrap();
+        assert_eq!(revoke_bytes[0], 55u8);
+        let revoke_back: Response = postcard::from_bytes(&revoke_bytes).unwrap();
+        assert_eq!(to_json(&revoke_back), to_json(&revoke_resp));
+    }
+
+    #[test]
+    fn retired_managed_chat_postcard_tags_stay_pinned() {
+        assert!(!CAPABILITIES.contains(&"managed-chat-v2"));
+        assert!(!CAPABILITIES.contains(&"agent-history-v1"));
+
+        let retired_reqs = [
+            (
+                137u32,
+                Request::RetiredManagedChat {
+                    payload: r#"{"op":"list"}"#.into(),
+                },
+            ),
+            (
+                138u32,
+                Request::RetiredAgentHistory {
+                    pane: 7,
+                    before_seq: Some(40),
+                    limit: Some(20),
+                },
+            ),
+        ];
+        for (expected_tag, req) in retired_reqs {
+            let expected_tag_bytes = postcard::to_allocvec(&expected_tag).unwrap();
+            let req_bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(
+                &req_bytes[..expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice(),
+                "Retired Request Postcard tag changed for index {expected_tag}"
+            );
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 9,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                &env_bytes[1..1 + expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice()
+            );
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back.request).unwrap(),
+                serde_json::to_string(&req).unwrap()
+            );
+        }
+
+        let retired_resps = [
+            (
+                56u8,
+                Response::RetiredManagedChat {
+                    payload: "{}".into(),
+                },
+            ),
+            (
+                57u8,
+                Response::RetiredAgentHistory {
+                    generation: 3,
+                    snapshot: AgentStreamSnapshot {
+                        pane: 7,
+                        supported: true,
+                        agent_kind: Some("codex".into()),
+                        session_id: Some("s1".into()),
+                        items: Vec::new(),
+                        has_more: false,
+                        total_items: 0,
+                    },
+                },
+            ),
+        ];
+        for (expected_tag, resp) in retired_resps {
+            let bytes = postcard::to_allocvec(&resp).unwrap();
+            assert_eq!(
+                bytes[0], expected_tag,
+                "Retired Response Postcard tag changed for index {expected_tag}"
+            );
+            let back: Response = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back).unwrap(),
+                serde_json::to_string(&resp).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn agent_launcher_postcard_tags_json_roundtrip_and_validators() {
+        assert_eq!(CAP_AGENT_LAUNCHER, "agent-launcher");
+        assert!(CAPABILITIES.contains(&CAP_AGENT_LAUNCHER));
+
+        for (mode, expected_json) in [
+            (AgentLaunchMode::Standard, "\"standard\""),
+            (AgentLaunchMode::Plan, "\"plan\""),
+            (AgentLaunchMode::FullAccess, "\"full_access\""),
+        ] {
+            let j = serde_json::to_string(&mode).unwrap();
+            assert_eq!(j, expected_json);
+            let parsed: AgentLaunchMode = serde_json::from_str(&j).unwrap();
+            assert_eq!(parsed, mode);
+        }
+
+        let launch_reqs = [
+            (139u32, Request::ListAgentLaunchOptions),
+            (
+                140u32,
+                Request::LaunchAgentPane {
+                    preset: "claude".into(),
+                    cwd: Some("/tmp/repo".into()),
+                    inherit_cwd_from: Some(4),
+                    size: PaneSize {
+                        cols: 100,
+                        rows: 32,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    model: Some("sonnet".into()),
+                    mode: AgentLaunchMode::Plan,
+                    initial_prompt: Some("Review this patch".into()),
+                    idempotency_key: Some("launch-key-1".into()),
+                },
+            ),
+        ];
+        for (expected_tag, req) in launch_reqs {
+            let expected_tag_bytes = postcard::to_allocvec(&expected_tag).unwrap();
+            let req_bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(
+                &req_bytes[..expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice(),
+                "Request Postcard tag changed for index {expected_tag}"
+            );
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 11,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                &env_bytes[1..1 + expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice()
+            );
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back.request).unwrap(),
+                serde_json::to_string(&req).unwrap()
+            );
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+
+        let resp = Response::AgentLaunchOptions(vec![AgentLaunchOption {
+            kind: "claude".into(),
+            name: "Claude Code".into(),
+            preset: "claude".into(),
+            available: true,
+            default_model: None,
+            models: vec!["sonnet".into(), "opus".into()],
+            modes: vec![AgentLaunchMode::Standard, AgentLaunchMode::Plan],
+        }]);
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(resp_bytes[0], 58u8);
+        let resp_back: Response = postcard::from_bytes(&resp_bytes).unwrap();
+        assert_eq!(
+            serde_json::to_string(&resp_back).unwrap(),
+            serde_json::to_string(&resp).unwrap()
+        );
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let resp_parsed: Response = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(serde_json::to_string(&resp_parsed).unwrap(), resp_json);
+
+        // Model validator: accepts valid model IDs, rejects flag injection, whitespace, control, non-ASCII, >128 bytes.
+        for ok in [
+            "sonnet",
+            "gpt-5.4",
+            "openai/gpt-4o",
+            "anthropic/claude-3.7:high",
+            "model_v2@2026-01",
+        ] {
+            assert_eq!(validate_agent_launch_model(ok), Ok(ok));
+        }
+        let too_long = "a".repeat(AGENT_LAUNCH_MODEL_MAX_BYTES + 1);
+        for bad in [
+            "",
+            "-m",
+            "--exec=sh",
+            "sonnet opus",
+            "sonnet\n--evil",
+            "sonnet\x00",
+            "sonnet;sh",
+            "sonnet$(id)",
+            "modél",
+            too_long.as_str(),
+        ] {
+            assert!(validate_agent_launch_model(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        // Initial prompt sanitizer.
+        assert_eq!(sanitize_agent_initial_prompt("   \t\r\n  "), Ok(None));
+        assert_eq!(
+            sanitize_agent_initial_prompt("line 1\r\nline 2\r\tindented"),
+            Ok(Some("line 1\nline 2\n\tindented".into()))
+        );
+        assert!(sanitize_agent_initial_prompt("hi\x00there").is_err());
+        assert!(sanitize_agent_initial_prompt("hi\x1b[31mred").is_err());
+        let oversized = "x".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES + 1);
+        assert!(sanitize_agent_initial_prompt(&oversized).is_err());
+        let oversized_blank = " ".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES + 1);
+        assert!(sanitize_agent_initial_prompt(&oversized_blank).is_err());
+        let exact_crlf_blank = "\r\n".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES);
+        assert_eq!(sanitize_agent_initial_prompt(&exact_crlf_blank), Ok(None));
+        let exact_crlf_text = format!(
+            "{}\r\n",
+            "a".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES - 1)
+        );
+        assert_eq!(
+            sanitize_agent_initial_prompt(&exact_crlf_text)
+                .unwrap()
+                .unwrap()
+                .len(),
+            AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES
+        );
+    }
+
+    #[test]
+    fn cap_exact_git_root_wire_contract() {
+        assert_eq!(CAP_EXACT_GIT_ROOT, "exact-git-root");
+        assert!(
+            !CAPABILITIES.contains(&CAP_EXACT_GIT_ROOT),
+            "CAP_EXACT_GIT_ROOT is daemon-advertised and intentionally omitted from shared CAPABILITIES"
+        );
+    }
+
+    #[test]
+    fn cap_acp_stop_queue_wire_contract() {
+        assert_eq!(CAP_ACP_STOP_QUEUE, "acp-stop-queue");
+        assert!(
+            !CAPABILITIES.contains(&CAP_ACP_STOP_QUEUE),
+            "CAP_ACP_STOP_QUEUE is daemon-advertised and intentionally omitted from shared CAPABILITIES"
+        );
+    }
+
+    #[test]
+    fn port_events_v2_postcard_and_json_compat() {
+        assert_eq!(CAP_PORT_EVENTS_V2, "port-events-v2");
+        assert!(!CAPABILITIES.contains(&CAP_PORT_EVENTS_V2));
+
+        let ev = Event::PortsChangedV2 {
+            pane: 9,
+            ports: vec![
+                PortEntryV2 {
+                    port: 8080,
+                    address: "::".into(),
+                    pid: 42,
+                    command: "node".into(),
+                    v6_only: Some(true),
+                },
+                PortEntryV2 {
+                    port: 8081,
+                    address: "::".into(),
+                    pid: 43,
+                    command: "python3".into(),
+                    v6_only: Some(false),
+                },
+                PortEntryV2 {
+                    port: 8082,
+                    address: "127.0.0.1".into(),
+                    pid: 44,
+                    command: "vite".into(),
+                    v6_only: None,
+                },
+            ],
+            complete: true,
+            initial: false,
+        };
+        let bytes = postcard::to_allocvec(&ev).unwrap();
+        assert_eq!(bytes[0], 40, "Event::PortsChangedV2 must append at index 40");
+        let back: Event = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ev).unwrap()
+        );
+
+        // JSON compatibility: v1 JSON without `v6_only` decodes cleanly as `None`.
+        let v1_json = r#"{"port":5173,"address":"::","pid":9,"command":"vite"}"#;
+        let parsed: PortEntryV2 = serde_json::from_str(v1_json).unwrap();
+        assert_eq!(parsed.v6_only, None);
+        let roundtrip: PortEntryV2 =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(roundtrip, parsed);
+        assert_eq!(
+            parsed.to_v1(),
+            PortEntry {
+                port: 5173,
+                address: "::".into(),
+                pid: 9,
+                command: "vite".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn upload_begin_wire_compat_and_rel_path_validation() {
+        // UploadBeginCwd round-trips over postcard and JSON, advertises CAP_TRANSFER_CWD,
+        // and keeps its Postcard enum tag pinned at 141.
+        assert!(CAPABILITIES.contains(&CAP_TRANSFER_CWD));
+        let req = Request::UploadBeginCwd {
+            pane: 1,
+            name: "proj/src/main.rs".into(),
+            size: 12,
+            batch: Some(UploadBatch {
+                id: "b1".into(),
+                index: 0,
+                count: 2,
+            }),
+            destination: UploadDestination::PaneCwd,
+            entry_kind: UploadEntryKind::File,
+            mode: Some(0o644),
+            root_index: Some(0),
+        };
+        let expected_tag = postcard::to_allocvec(&141u32).unwrap();
+        let encoded = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(
+            &encoded[..expected_tag.len()],
+            expected_tag.as_slice(),
+            "Request::UploadBeginCwd Postcard tag must stay 141"
+        );
+        let decoded: Request = postcard::from_bytes(&encoded).unwrap();
+        match decoded {
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
+                assert_eq!(pane, 1);
+                assert_eq!(name, "proj/src/main.rs");
+                assert_eq!(size, 12);
+                let batch = batch.expect("batch must round-trip over postcard");
+                assert_eq!(batch.id, "b1");
+                assert_eq!(batch.index, 0);
+                assert_eq!(batch.count, 2);
+                assert_eq!(destination, UploadDestination::PaneCwd);
+                assert_eq!(entry_kind, UploadEntryKind::File);
+                assert_eq!(mode, Some(0o644));
+                assert_eq!(root_index, Some(0));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Fixed JSON wire fixture contract.
+        let expected_json = concat!(
+            r#"{"UploadBeginCwd":{"#,
+            r#""pane":1,"#,
+            r#""name":"proj/src/main.rs","#,
+            r#""size":12,"#,
+            r#""batch":{"id":"b1","index":0,"count":2},"#,
+            r#""destination":"pane_cwd","#,
+            r#""entry_kind":"file","#,
+            r#""mode":420,"#,
+            r#""root_index":0"#,
+            r#"}}"#
+        );
+        assert_eq!(serde_json::to_string(&req).unwrap(), expected_json);
+        let from_json: Request = serde_json::from_str(expected_json).unwrap();
+        match from_json {
+            Request::UploadBeginCwd {
+                pane,
+                name,
+                size,
+                batch,
+                destination,
+                entry_kind,
+                mode,
+                root_index,
+            } => {
+                assert_eq!(pane, 1);
+                assert_eq!(name, "proj/src/main.rs");
+                assert_eq!(size, 12);
+                let batch = batch.expect("batch must round-trip over JSON");
+                assert_eq!(batch.id, "b1");
+                assert_eq!(batch.index, 0);
+                assert_eq!(batch.count, 2);
+                assert_eq!(destination, UploadDestination::PaneCwd);
+                assert_eq!(entry_kind, UploadEntryKind::File);
+                assert_eq!(mode, Some(0o644));
+                assert_eq!(root_index, Some(0));
+            }
+            other => panic!("unexpected JSON variant: {other:?}"),
+        }
+
+        // Relative path validation.
+        assert_eq!(
+            validate_upload_rel_path("dir/sub/file.txt").unwrap(),
+            vec!["dir", "sub", "file.txt"]
+        );
+        assert_eq!(validate_upload_rel_path(".env").unwrap(), vec![".env"]);
+        let max_depth = vec!["d"; MAX_UPLOAD_DEPTH].join("/");
+        assert!(validate_upload_rel_path(&max_depth).is_ok());
+        let too_deep = vec!["d"; MAX_UPLOAD_DEPTH + 1].join("/");
+        assert!(validate_upload_rel_path(&too_deep).is_err());
+        let long_seg = "a".repeat(MAX_UPLOAD_NAME_BYTES + 1);
+        for bad in [
+            "",
+            "/abs/path",
+            "trailing/",
+            "a//b",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "a/./b",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+            "a/\x1b[31mb",
+            "a/\u{202E}b",
+            "a/\u{200B}b",
+            long_seg.as_str(),
+        ] {
+            assert!(
+                validate_upload_rel_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_identity_wire_compat_and_uid_validation() {
+        assert_eq!(CAP_PANE_UID, "pane-uid");
+        assert!(
+            !CAPABILITIES.contains(&CAP_PANE_UID),
+            "CAP_PANE_UID is opt-in and must stay outside shared CAPABILITIES"
+        );
+        let info = PaneInfo {
+            id: 7,
+            title: "zsh".into(),
+            alive: true,
+            ..Default::default()
+        };
+        let ident = PaneIdentity::from_info(
+            info,
+            Some("zsh ~/code".into()),
+            "0123456789abcdef0123456789abcdef".into(),
+        );
+        let resp = Response::PaneIdentity(ident.clone());
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(
+            resp_bytes[0], 59,
+            "Response::PaneIdentity postcard wire tag must stay pinned at 59"
+        );
+        let Response::PaneIdentity(decoded) = postcard::from_bytes(&resp_bytes).unwrap() else {
+            panic!("expected Response::PaneIdentity");
+        };
+        assert_eq!(decoded.info.id, 7);
+        assert_eq!(decoded.shell_title.as_deref(), Some("zsh ~/code"));
+        assert_eq!(decoded.uid, "0123456789abcdef0123456789abcdef");
+
+        let list_resp = Response::PanesWithIdentity(vec![ident.clone()]);
+        let list_bytes = postcard::to_allocvec(&list_resp).unwrap();
+        assert_eq!(
+            list_bytes[0], 60,
+            "Response::PanesWithIdentity postcard wire tag must stay pinned at 60"
+        );
+        let Response::PanesWithIdentity(list_decoded) = postcard::from_bytes(&list_bytes).unwrap()
+        else {
+            panic!("expected Response::PanesWithIdentity");
+        };
+        assert_eq!(list_decoded.len(), 1);
+        assert_eq!(list_decoded[0].uid, "0123456789abcdef0123456789abcdef");
+
+        let undo_resp = Response::UndoRestoredWithIdentity {
+            panes: vec![ident.clone()],
+        };
+        let undo_bytes = postcard::to_allocvec(&undo_resp).unwrap();
+        assert_eq!(
+            undo_bytes[0], 61,
+            "Response::UndoRestoredWithIdentity postcard wire tag must stay pinned at 61"
+        );
+        let Response::UndoRestoredWithIdentity {
+            panes: undo_decoded,
+        } = postcard::from_bytes(&undo_bytes).unwrap()
+        else {
+            panic!("expected Response::UndoRestoredWithIdentity");
+        };
+        assert_eq!(undo_decoded.len(), 1);
+        assert_eq!(undo_decoded[0].info.id, 7);
+        assert_eq!(undo_decoded[0].shell_title.as_deref(), Some("zsh ~/code"));
+        assert_eq!(undo_decoded[0].uid, "0123456789abcdef0123456789abcdef");
+        let undo_json = serde_json::to_value(&undo_resp).unwrap();
+        assert_eq!(
+            undo_json["UndoRestoredWithIdentity"]["panes"][0]["uid"].as_str(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        let ev = Event::PaneIdentity(ident.clone());
+        let ev_bytes = postcard::to_allocvec(&ev).unwrap();
+        assert_eq!(
+            ev_bytes[0], 41,
+            "Event::PaneIdentity postcard wire tag must stay pinned at 41"
+        );
+        let Event::PaneIdentity(ev_decoded) = postcard::from_bytes(&ev_bytes).unwrap() else {
+            panic!("expected Event::PaneIdentity");
+        };
+        assert_eq!(ev_decoded.uid, "0123456789abcdef0123456789abcdef");
+
+        let json_val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            json_val["PaneIdentity"]["uid"].as_str(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        assert!(is_valid_pane_uid("0123456789abcdef0123456789abcdef"));
+        assert!(is_valid_pane_uid("pane_1-abc"));
+        assert!(!is_valid_pane_uid(""));
+        assert!(!is_valid_pane_uid("bad/uid"));
+        assert!(!is_valid_pane_uid("bad uid"));
+        assert!(!is_valid_pane_uid(&"a".repeat(MAX_PANE_UID_BYTES + 1)));
+    }
+
+    #[test]
+    fn ios_builds_wire_tags_and_roundtrip() {
+        assert_eq!(CAP_IOS_BUILDS, "ios-builds");
+        assert!(CAPABILITIES.contains(&CAP_IOS_BUILDS));
+        let app = IosApp {
+            bundle_id: "com.example.app".into(),
+            name: "Example".into(),
+            version: "1.2".into(),
+            build: "7".into(),
+            note: Some("New button".into()),
+            source: None,
+        };
+        let publish = IosBuildsRequest::Publish {
+            ipa: "/tmp/app.ipa".into(),
+            app: app.clone(),
+            pane: Some(3),
+        };
+        let bytes = postcard::to_stdvec(&Request::IosBuilds(publish.clone())).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            143,
+            "Request::IosBuilds postcard tag must stay pinned"
+        );
+        let Request::IosBuilds(back) = postcard::from_bytes(&bytes).unwrap() else {
+            panic!("expected Request::IosBuilds");
+        };
+        assert_eq!(back, publish);
+
+        let list = IosBuildList {
+            problem: None,
+            url: Some("http://localhost:1/l/x/".into()),
+            builds: vec![IosBuild {
+                app,
+                size: 9,
+                published_ms: 1,
+                url: Some("http://localhost:1/b/y/".into()),
+            }],
+        };
+        let bytes = postcard::to_stdvec(&Response::IosBuilds(list.clone())).unwrap();
+        assert_eq!(
+            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
+            65,
+            "Response::IosBuilds postcard tag must stay pinned"
+        );
+        let Response::IosBuilds(back) = postcard::from_bytes(&bytes).unwrap() else {
+            panic!("expected Response::IosBuilds");
+        };
+        assert_eq!(back, list);
+    }
+
+    #[test]
+    fn hook_decision_wire_tags_and_roundtrip() {
+        assert_eq!(CAP_HOOK_DECISION, "hook-decision");
+        assert!(CAPABILITIES.contains(&CAP_HOOK_DECISION));
+
+        let req = Request::AgentHookWithDecision {
+            pane: 7,
+            agent: "claude".into(),
+            event: "permission-prompt".into(),
+            session_id: Some("sess-1".into()),
+            message: Some("Bash: cargo test".into()),
+            transcript_path: None,
+            pgrp: Some(1234),
+            cwd: Some("/repo/app".into()),
+        };
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        let expected_tag = postcard::to_allocvec(&142u32).unwrap();
+        assert!(
+            bytes.starts_with(&expected_tag),
+            "Request::AgentHookWithDecision Postcard tag must stay pinned at 142"
+        );
+        let Request::AgentHookWithDecision {
+            pane,
+            agent,
+            event,
+            message,
+            cwd,
+            ..
+        } = postcard::from_bytes(&bytes).unwrap()
+        else {
+            panic!("expected Request::AgentHookWithDecision");
+        };
+        assert_eq!(pane, 7);
+        assert_eq!(agent, "claude");
+        assert_eq!(event, "permission-prompt");
+        assert_eq!(message.as_deref(), Some("Bash: cargo test"));
+        assert_eq!(cwd.as_deref(), Some("/repo/app"));
+
+        let allow = Response::HookDecision(HookDecision::Allow);
+        let allow_bytes = postcard::to_allocvec(&allow).unwrap();
+        assert_eq!(
+            allow_bytes[0], 62,
+            "Response::HookDecision postcard wire tag must stay pinned at 62"
+        );
+        assert!(matches!(
+            postcard::from_bytes::<Response>(&allow_bytes).unwrap(),
+            Response::HookDecision(HookDecision::Allow)
+        ));
+
+        let deny = Response::HookDecision(HookDecision::Deny {
+            message: Some("Blocked by policy".into()),
+        });
+        let deny_bytes = postcard::to_allocvec(&deny).unwrap();
+        let Response::HookDecision(HookDecision::Deny { message: reason }) =
+            postcard::from_bytes(&deny_bytes).unwrap()
+        else {
+            panic!("expected HookDecision::Deny");
+        };
+        assert_eq!(reason.as_deref(), Some("Blocked by policy"));
+    }
+
+    #[test]
+    fn pane_status_wire_compat_and_cap_name() {
+        assert_eq!(CAP_AGENT_STATUS_SINCE, "agent-status-since");
+        assert!(
+            !CAPABILITIES.contains(&CAP_AGENT_STATUS_SINCE),
+            "CAP_AGENT_STATUS_SINCE is opt-in and must stay outside shared CAPABILITIES"
+        );
+        let info = PaneInfo {
+            id: 9,
+            title: "claude".into(),
+            alive: true,
+            agent: Some(AgentState {
+                updated_at_ms: Some(1_800_000_000_500),
+                status_since_ms: Some(1_800_000_000_100),
+                name: "Claude Code".into(),
+                kind: "claude".into(),
+                status: AgentStatus::NeedsInput,
+                session_id: Some("sess-1".into()),
+                message: Some("Which option?".into()),
+                turn_ms: None,
+                turns: 2,
+                hooked: true,
+                topic: Some("Review".into()),
+                permission: None,
+            }),
+            ..Default::default()
+        };
+        let status = PaneStatus::from_info(
+            info,
+            Some("zsh ~/code".into()),
+            Some("0123456789abcdef".into()),
+        );
+        assert_eq!(status.updated_at_ms, Some(1_800_000_000_500));
+        assert_eq!(status.status_since_ms, Some(1_800_000_000_100));
+
+        let resp = Response::PaneStatus(status.clone());
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(
+            resp_bytes[0], 63,
+            "Response::PaneStatus postcard wire tag must stay pinned at 63"
+        );
+        let Response::PaneStatus(decoded) = postcard::from_bytes(&resp_bytes).unwrap() else {
+            panic!("expected Response::PaneStatus");
+        };
+        assert_eq!(decoded.info.id, 9);
+        assert_eq!(decoded.status_since_ms, Some(1_800_000_000_100));
+        assert_eq!(decoded.updated_at_ms, Some(1_800_000_000_500));
+        assert_eq!(decoded.shell_title.as_deref(), Some("zsh ~/code"));
+        assert_eq!(decoded.uid.as_deref(), Some("0123456789abcdef"));
+
+        let list_resp = Response::PanesWithStatus(vec![status.clone()]);
+        let list_bytes = postcard::to_allocvec(&list_resp).unwrap();
+        assert_eq!(
+            list_bytes[0], 64,
+            "Response::PanesWithStatus postcard wire tag must stay pinned at 64"
+        );
+        let Response::PanesWithStatus(list_decoded) = postcard::from_bytes(&list_bytes).unwrap()
+        else {
+            panic!("expected Response::PanesWithStatus");
+        };
+        assert_eq!(list_decoded.len(), 1);
+        assert_eq!(list_decoded[0].status_since_ms, Some(1_800_000_000_100));
+
+        let ev = Event::PaneStatus(status.clone());
+        let ev_bytes = postcard::to_allocvec(&ev).unwrap();
+        assert_eq!(
+            ev_bytes[0], 42,
+            "Event::PaneStatus postcard wire tag must stay pinned at 42"
+        );
+        let Event::PaneStatus(ev_decoded) = postcard::from_bytes(&ev_bytes).unwrap() else {
+            panic!("expected Event::PaneStatus");
+        };
+        assert_eq!(ev_decoded.status_since_ms, Some(1_800_000_000_100));
+
+        let json_val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            json_val["PaneStatus"]["status_since_ms"].as_u64(),
+            Some(1_800_000_000_100)
+        );
+        assert_eq!(
+            json_val["PaneStatus"]["updated_at_ms"].as_u64(),
+            Some(1_800_000_000_500)
+        );
+        assert!(
+            json_val["PaneStatus"]["info"]["agent"]
+                .get("status_since_ms")
+                .is_none()
+        );
     }
 }

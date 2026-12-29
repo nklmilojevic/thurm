@@ -20,7 +20,7 @@ const (
 	MaxLen = 64 * 1024
 )
 
-// Principal mirrors thurm_proto::tailnet::Principal.
+// Principal mirrors thurm_proto::tailnet::Principal (and IngressPreamble with optional ShareID).
 type Principal struct {
 	Kind       string   `json:"kind"`
 	Display    string   `json:"display"`
@@ -30,6 +30,8 @@ type Principal struct {
 	Tags       []string `json:"tags"`
 	RemoteAddr string   `json:"remote_addr,omitempty"`
 	Via        string   `json:"via"`
+	IsOwner    bool     `json:"is_owner,omitempty"`
+	ShareID    string   `json:"share_id,omitempty"`
 }
 
 // FromCaller describes an admitted caller; via is the listener ("node", "host" or "serve").

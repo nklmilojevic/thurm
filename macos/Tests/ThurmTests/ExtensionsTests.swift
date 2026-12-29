@@ -87,25 +87,38 @@ final class ExtensionsTests: XCTestCase {
         let requests = try XCTUnwrap(contract["requests"] as? [[String: Any]]).map { UIQuestion($0)! }
         let replies = try XCTUnwrap(contract["replies"] as? [[String: Any]])
 
-        let (toast, pick, input, confirm) = (requests[0], requests[1], requests[2], requests[3])
+        let (toast, pick, input, confirm, pickOther, openReq) = (
+            requests[0], requests[1], requests[2], requests[3], requests[4], requests[5]
+        )
         XCTAssertEqual(toast.kind, "toast")
         XCTAssertEqual(toast.text, "saved")
         XCTAssertEqual(toast.pane, 4)
         XCTAssertEqual(pick.kind, "pick")
         XCTAssertEqual(pick.title, "Branch")
+        XCTAssertFalse(pick.allowOther)
         XCTAssertEqual(pick.items.map(\.title), ["main", "dev"])
         XCTAssertEqual(pick.items.map(\.detail), ["origin", ""])
+        XCTAssertEqual(pick.items.map(\.combinedSearchText), ["main origin", "dev"])
         XCTAssertEqual(input.placeholder, "name")
         XCTAssertEqual(input.value, "x")
         XCTAssertEqual(confirm.body, "It goes.")
         XCTAssertEqual(confirm.ok, "Delete")
         XCTAssertEqual(confirm.cancel, "Cancel")
+        XCTAssertTrue(pickOther.allowOther)
+        XCTAssertEqual(pickOther.items.map(\.searchText), ["~/notes.md markdown"])
+        XCTAssertEqual(pickOther.items.map(\.combinedSearchText), ["notes.md 12% ~/notes.md markdown"])
+        XCTAssertEqual(openReq.kind, "open")
+        XCTAssertEqual(openReq.target, "https://example.com/guide")
+        XCTAssertEqual(openReq.pane, 4)
+        XCTAssertTrue(openReq.leaf)
 
         let sent: [[String: Any]] = [
             pick.reply(pick.picked(1)),
             input.reply("typed"),
             confirm.reply(true),
             input.reply(NSNull()),
+            pickOther.reply(pickOther.typed("https://example.com")),
+            openReq.reply(["opened": true]),
         ]
         for (mine, theirs) in zip(sent, replies) {
             // Through JSON, as the daemon gets them.
@@ -274,7 +287,7 @@ final class ExtensionsTests: XCTestCase {
         }
         // Every open asks for the browser: only one that is answered opens it.
         var browsed: [String] = []
-        ext.browse = { browsed.append($0.absoluteString) }
+        ext.browse = { browsed.append($0.absoluteString); return true }
         let state = Locked<(calls: [String], cancelOnCall: UInt64?, openResultJSON: String)>(([], nil, "{}"))
         ext.remoteCall = { json in
             let op = (JSON.decode(json) as? [String: Any]) ?? [:]
@@ -448,7 +461,7 @@ final class ExtensionsTests: XCTestCase {
         }
         var browsed: [String] = []
         var replies: [[String: Any]] = []
-        ext.browse = { browsed.append($0.absoluteString) }
+        ext.browse = { browsed.append($0.absoluteString); return true }
         ext.forwardReplies = { replies.append($0) }
         func open(_ id: UInt64, while state: Any) {
             let stateJSON = JSON.encode(state)
@@ -609,6 +622,722 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(jsonUInt64(replies[0]["id"]), 104)
         XCTAssertEqual(jsonBool(replies[0]["result"]), true)
     }
+
+    /// Action keywords and descriptions flow into CommandPalette searchText and rank behind title matches.
+    func testActionKeywordsAndDescriptionAreIndexedInCommandPalette() {
+        let ext = Extensions()
+        ext.load(actions: [
+            .init(name: "leaf.open", title: "Open Document", description: "Read files", category: "Leaf",
+                  source: "plugin:leaf", hidden: false, keywords: ["pdf", "epub", "markdown"]),
+            .init(name: "leaf.board", title: "Open Whiteboard", description: "Sketch diagrams", category: "Leaf",
+                  source: "plugin:leaf", hidden: false, keywords: ["excalidraw", "canvas"]),
+        ], bindings: [], appActions: [])
+        let (_, entries) = ext.menuInput(keybindings: [:], commands: [])
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries[0].keywords, ["pdf", "epub", "markdown"])
+        XCTAssertEqual(entries[0].description, "Read files")
+
+        let shell = NSMenu(title: "Shell")
+        let commandsHolder = NSMenuItem(title: "Commands", action: nil, keyEquivalent: "")
+        commandsHolder.submenu = MainMenu.commandsMenu
+        shell.addItem(commandsHolder)
+        let shellHolder = NSMenuItem(title: "Shell", action: nil, keyEquivalent: "")
+        shellHolder.submenu = shell
+        let main = NSMenu(title: "Main")
+        main.addItem(NSMenuItem(title: "App", action: nil, keyEquivalent: ""))
+        main.addItem(shellHolder)
+
+        MainMenu.applyKeys([:], commands: entries, in: main)
+        let target = CommandActionTarget()
+        for sub in MainMenu.commandsMenu.items.compactMap(\.submenu) {
+            for item in sub.items { item.target = target }
+        }
+        let items = CommandPalette.menuCommands(main)
+        let pdfHits = CommandPalette.filterItems(items, query: "epub")
+        XCTAssertEqual(pdfHits.map(\.title), ["Commands: Leaf: Open Document"])
+        let boardHits = CommandPalette.filterItems(items, query: "excalidraw")
+        XCTAssertEqual(boardHits.map(\.title), ["Commands: Leaf: Open Whiteboard"])
+        MainMenu.commandsMenu.removeAllItems()
+    }
+
+    /// `CommandPalette.filterItems` with `onSubmitText` accepts arbitrary typed values even with no matching items.
+    func testPickAllowOtherAppendsAndSubmitsTypedText() {
+        var chosen: [String] = []
+        let items = [
+            CommandPalette.Item(title: "README.md", detail: "10%", searchText: "README.md 10% docs") {
+                chosen.append("picked:README.md")
+            },
+        ]
+        let submit: (String) -> Void = { chosen.append("typed:\($0)") }
+
+        // Empty query adds no fallback row.
+        let initial = CommandPalette.filterItems(items, query: "   ", onSubmitText: submit)
+        XCTAssertEqual(initial.map(\.title), ["README.md"])
+
+        // Unmatched URL shows the fallback row first and invokes onSubmitText.
+        let urlHits = CommandPalette.filterItems(items, query: "https://example.com", onSubmitText: submit)
+        XCTAssertEqual(urlHits.map(\.title), ["https://example.com"])
+        urlHits[0].action()
+        XCTAssertEqual(chosen, ["typed:https://example.com"])
+
+        // Empty item list with allow_other still lets a path be submitted.
+        let emptyListHits = CommandPalette.filterItems([], query: "~/notes.md", onSubmitText: submit)
+        XCTAssertEqual(emptyListHits.map(\.title), ["~/notes.md"])
+        emptyListHits[0].action()
+        XCTAssertEqual(chosen, ["typed:https://example.com", "typed:~/notes.md"])
+
+        // Partial match puts matching item ahead of the typed fallback.
+        let partial = CommandPalette.filterItems(items, query: "READ", onSubmitText: submit)
+        XCTAssertEqual(partial.map(\.title), ["README.md", "READ"])
+
+        // Exact title match does not duplicate the row.
+        let exact = CommandPalette.filterItems(items, query: "README.md", onSubmitText: submit)
+        XCTAssertEqual(exact.map(\.title), ["README.md"])
+    }
+
+    /// Focusing a remote host surfaces that host's plugin actions and bindings first, suppresses
+    /// local actions from the same named plugin (so dynamic local actions like `leaf.ask` do not
+    /// leak onto a remote host), keeps unrelated local fallback actions (yielding colliding chords
+    /// to the remote host), and strips remote `Thurm.app` menu actions.
+    func testRemoteHostActionsLeadAndShadowSamePluginWhileKeepingLocalFallbacks() {
+        let ext = Extensions()
+        ext.load(host: localHost, actions: [
+            .init(name: "leaf.open", title: "Open Document", category: "Leaf", source: "plugin:leaf", hidden: false),
+            .init(name: "leaf.ask", title: "Ask Agent", category: "Leaf", source: "plugin:leaf", hidden: false),
+            .init(name: "notes.new", title: "New Note", category: "Notes", source: "plugin:notes", hidden: false),
+            .init(name: "Deploy", title: "Deploy Local", category: "Commands", source: "config", hidden: false),
+            .init(name: "split_down", title: "Split Down", category: "Shell", source: "Thurm.app", hidden: false),
+        ], bindings: [
+            .init(key: "cmd+shift+o", action: "leaf.open"),
+            .init(key: "cmd+shift+a", action: "leaf.ask"),
+            .init(key: "cmd+shift+n", action: "notes.new"),
+            .init(key: "cmd+shift+d", action: "Deploy"),
+            .init(key: "cmd+shift+j", action: "split_down"),
+        ], appActions: ["split_down"])
+
+        ext.load(host: "devbox", actions: [
+            .init(name: "leaf.open", title: "Open Document", category: "Leaf", source: "plugin:leaf", hidden: false,
+                  keywords: ["pdf"]),
+            .init(name: "leaf.diff", title: "Review Diff", category: "Leaf", source: "plugin:leaf", hidden: false),
+            .init(name: "remote_gui_action", title: "Remote Quit", category: "Thurm", source: "Thurm.app", hidden: false),
+        ], bindings: [
+            .init(key: "cmd+shift+o", action: "leaf.open"),
+            .init(key: "cmd+shift+d", action: "leaf.diff"),
+            .init(key: "cmd+q", action: "remote_gui_action"),
+        ])
+
+        ext.setActiveHost("devbox")
+        let (keys, entries) = ext.menuInput(keybindings: ["cmd+k": "new_tab"], commands: [])
+
+        // Local [keybindings] and local app action bindings stay active; remote Thurm.app actions are ignored.
+        XCTAssertEqual(keys, ["cmd+k": "new_tab", "cmd+shift+j": "split_down"])
+        XCTAssertFalse(entries.contains { $0.name == "remote_gui_action" })
+
+        // Remote leaf actions target devbox with their bindings.
+        let remoteOpen = entries.first { $0.name == "leaf.open" }
+        XCTAssertEqual(remoteOpen?.host, "devbox")
+        XCTAssertEqual(remoteOpen?.key, "cmd+shift+o")
+        let remoteDiff = entries.first { $0.name == "leaf.diff" }
+        XCTAssertEqual(remoteDiff?.host, "devbox")
+        XCTAssertEqual(remoteDiff?.key, "cmd+shift+d")
+
+        // Local plugin:leaf dynamic action (leaf.ask) is suppressed while devbox owns plugin:leaf.
+        XCTAssertFalse(entries.contains { $0.name == "leaf.ask" })
+
+        // Unrelated local plugin stays available as a local fallback.
+        let localNote = entries.first { $0.name == "notes.new" }
+        XCTAssertEqual(localNote?.host, localHost)
+        XCTAssertEqual(localNote?.key, "cmd+shift+n")
+
+        // Local Deploy stays available, but loses its colliding cmd+shift+d chord to devbox's leaf.diff.
+        let localDeploy = entries.first { $0.name == "Deploy" }
+        XCTAssertEqual(localDeploy?.host, localHost)
+        XCTAssertEqual(localDeploy?.key, "")
+
+        // MainMenu + CommandPalette annotate remote entries with host metadata and detail.
+        let shell = NSMenu(title: "Shell")
+        let commandsHolder = NSMenuItem(title: "Commands", action: nil, keyEquivalent: "")
+        commandsHolder.submenu = MainMenu.commandsMenu
+        shell.addItem(commandsHolder)
+        let shellHolder = NSMenuItem(title: "Shell", action: nil, keyEquivalent: "")
+        shellHolder.submenu = shell
+        let main = NSMenu(title: "Main")
+        main.addItem(NSMenuItem(title: "App", action: nil, keyEquivalent: ""))
+        main.addItem(shellHolder)
+
+        MainMenu.applyKeys([:], commands: entries, in: main)
+        let target = CommandActionTarget()
+        func attachTarget(_ menu: NSMenu) {
+            for item in menu.items {
+                if let sub = item.submenu { attachTarget(sub) } else { item.target = target }
+            }
+        }
+        attachTarget(MainMenu.commandsMenu)
+        let paletteItems = CommandPalette.menuCommands(main)
+        let leafPalette = paletteItems.first { $0.title == "Commands: Leaf: Open Document" }
+        XCTAssertEqual(leafPalette?.detail, "Shell · devbox")
+        let notePalette = paletteItems.first { $0.title == "Commands: Notes: New Note" }
+        XCTAssertEqual(notePalette?.detail, "Shell")
+        MainMenu.commandsMenu.removeAllItems()
+
+        // Disconnecting devbox removes its actions and falls back to local.
+        ext.disconnected(host: "devbox")
+        XCTAssertFalse(ext.isAvailable(for: "devbox"))
+        let (_, fallbackEntries) = ext.menuInput(keybindings: [:], commands: [])
+        XCTAssertTrue(fallbackEntries.contains { $0.name == "leaf.ask" })
+        XCTAssertTrue(fallbackEntries.allSatisfy { $0.host == nil })
+    }
+
+    /// UI prompts from a remote host reply back to that host, ignore `ui.cancel` from a different
+    /// host with the same request id, and dismiss cleanly when that remote host disconnects.
+    func testRemoteUiRequestRoutesReplyAndCancelPerHost() {
+        let ext = Extensions()
+        ext.isAppActive = { true }
+        var replies: [(HostId, [String: Any])] = []
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        var answer: ((NSApplication.ModalResponse) -> Void)?
+        var aborted = 0
+        var activeAlertWindow: NSWindow?
+        ext.presentAlert = { alert, _, done in
+            activeAlertWindow = alert.window
+            answer = done
+        }
+        ext.modalWindow = { activeAlertWindow }
+        ext.abortModal = { aborted += 1 }
+
+        let reqJSON = JSON.encode(["kind": "confirm", "id": 7, "title": "Run on devbox?"])
+        ext.handle(["name": "ui.request", "payload": reqJSON], host: "devbox")
+        XCTAssertNotNil(answer)
+
+        // A ui.cancel for id 7 from localHost must not cancel devbox's prompt.
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 7])], host: localHost)
+        XCTAssertEqual(aborted, 0)
+
+        // Answering sends ui.reply to devbox.
+        answer?(.alertFirstButtonReturn)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies[0].0, "devbox")
+        XCTAssertEqual(jsonUInt64(replies[0].1["id"]), 7)
+        XCTAssertEqual(jsonBool(replies[0].1["result"]), true)
+
+        // A second prompt from devbox is dismissed when devbox disconnects, with no stale reply.
+        answer = nil
+        let req2JSON = JSON.encode(["kind": "confirm", "id": 8, "title": "Still there?"])
+        ext.handle(["name": "ui.request", "payload": req2JSON], host: "devbox")
+        XCTAssertNotNil(answer)
+        ext.disconnected(host: "devbox")
+        XCTAssertEqual(aborted, 1)
+        answer?(.alertFirstButtonReturn)
+        XCTAssertEqual(replies.count, 1)
+    }
+
+    func testLeafViewerRoutesFilesAndLinksWhenLeafIsActive() throws {
+        let active: (String) -> Bool = { ["leaf.open", "leaf.board", "leaf.diff", "leaf.pr", "leaf.browser"].contains($0) }
+        let inactive: (String) -> Bool = { _ in false }
+
+        // Files route by extension: .excalidraw -> leaf.board, .diff/.patch -> leaf.diff, others -> leaf.open.
+        let md = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/README.md", hasAction: active))
+        XCTAssertEqual(md.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(md.argsJSON) as? [String: String])?["target"], "/tmp/README.md")
+
+        let pdf = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/spec.PDF", hasAction: active))
+        XCTAssertEqual(pdf.name, "leaf.open")
+
+        let board = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/arch.excalidraw", hasAction: active))
+        XCTAssertEqual(board.name, "leaf.board")
+
+        let patch = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/fix.patch", hasAction: active))
+        XCTAssertEqual(patch.name, "leaf.diff")
+        XCTAssertNil(LeafViewer.fileAction(path: "/tmp/some-dir/", hasAction: active))
+
+        // Remote file preview requests strip diagnostic :line:col suffixes.
+        let remoteReq = FilePreviewRequest(reference: .path("docs/plan.md:42:3"), cwd: "/srv/app", isRemote: true)
+        let remoteAct = try XCTUnwrap(LeafViewer.fileAction(for: remoteReq, hasAction: active))
+        XCTAssertEqual(remoteAct.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(remoteAct.argsJSON) as? [String: String])?["target"], "docs/plan.md")
+
+        // GitHub PR and issue URLs route to leaf.pr; websites prefer leaf.browser (website view)
+        // and fall back to leaf.open (reader view) when leaf.browser is unavailable.
+        let prURL = try XCTUnwrap(URL(string: "https://github.com/org/repo/pull/123/files"))
+        let prAct = try XCTUnwrap(LeafViewer.webLinkAction(url: prURL, hasAction: active))
+        XCTAssertEqual(prAct.name, "leaf.pr")
+
+        let issueURL = try XCTUnwrap(URL(string: "https://github.com/org/repo/issues/45"))
+        XCTAssertEqual(LeafViewer.webLinkAction(url: issueURL, hasAction: active)?.name, "leaf.pr")
+
+        let repoURL = try XCTUnwrap(URL(string: "https://github.com/org/repo"))
+        let webAct = try XCTUnwrap(LeafViewer.webLinkAction(url: repoURL, hasAction: active))
+        XCTAssertEqual(webAct.name, "leaf.browser")
+        XCTAssertEqual((JSON.decode(webAct.argsJSON) as? [String: String])?["url"], "https://github.com/org/repo")
+
+        let readerOnly: (String) -> Bool = { $0 == "leaf.open" }
+        let fallbackAct = try XCTUnwrap(LeafViewer.webLinkAction(url: repoURL, hasAction: readerOnly))
+        XCTAssertEqual(fallbackAct.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(fallbackAct.argsJSON) as? [String: String])?["target"], "https://github.com/org/repo")
+
+        let browserAct = try XCTUnwrap(LeafViewer.browserAction(url: repoURL, hasAction: active))
+        XCTAssertEqual(browserAct.name, "leaf.browser")
+        XCTAssertEqual((JSON.decode(browserAct.argsJSON) as? [String: String])?["url"], "https://github.com/org/repo")
+
+        let readerAct = try XCTUnwrap(LeafViewer.readerAction(url: repoURL, hasAction: active))
+        XCTAssertEqual(readerAct.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(readerAct.argsJSON) as? [String: String])?["target"], "https://github.com/org/repo")
+
+        // Non-HTTP(S) schemes never route to Leaf web viewer; inactive hosts return nil.
+        let mailto = try XCTUnwrap(URL(string: "mailto:user@example.com"))
+        XCTAssertNil(LeafViewer.webLinkAction(url: mailto, hasAction: active))
+        XCTAssertNil(LeafViewer.browserAction(url: mailto, hasAction: active))
+        XCTAssertNil(LeafViewer.readerAction(url: mailto, hasAction: active))
+        XCTAssertNil(LeafViewer.fileAction(path: "/tmp/README.md", hasAction: inactive))
+        XCTAssertNil(LeafViewer.webLinkAction(url: repoURL, hasAction: inactive))
+    }
+
+    func testUiOpenRoutesWebForwardRevealAskCopyPathLeafAndErrors() throws {
+        let ext = Extensions.shared
+        let saved = (
+            ext.remoteCall,
+            ext.browse,
+            ext.revealFile,
+            ext.openForwardedURL,
+            ext.openCallbackForwardedURL,
+            ext.runLeafLinkAction,
+            ext.hasHostAction,
+            ext.canTransferHost,
+            ext.copyRemotePath,
+            ext.uiHostReplies,
+            ext.isAppActive,
+            ext.presentAlert,
+            ext.resolveURLHandlerName,
+            SessionManager.shared.config.customURLSchemes,
+            SessionManager.shared.config.trustedURLSchemes
+        )
+        defer {
+            ext.remoteCall = saved.0
+            ext.browse = saved.1
+            ext.revealFile = saved.2
+            ext.openForwardedURL = saved.3
+            ext.openCallbackForwardedURL = saved.4
+            ext.runLeafLinkAction = saved.5
+            ext.hasHostAction = saved.6
+            ext.canTransferHost = saved.7
+            ext.copyRemotePath = saved.8
+            ext.uiHostReplies = saved.9
+            ext.isAppActive = saved.10
+            ext.presentAlert = saved.11
+            ext.resolveURLHandlerName = saved.12
+            SessionManager.shared.config.customURLSchemes = saved.13
+            SessionManager.shared.config.trustedURLSchemes = saved.14
+            ext.disconnected(host: "devbox")
+            ext.disconnected(host: localHost)
+        }
+
+        var browsed: [URL] = []
+        var revealed: [URL] = []
+        var forwarded: [(HostId, String)] = []
+        var callbackForwarded: [(HostId, Int, CallbackLoopback, String)] = []
+        var callbackResult: (Bool, String?) = (true, nil)
+        var leafActions: [(LeafViewer.Action, PaneKey)] = []
+        var copiedPaths: [String] = []
+        var replies: [(HostId, [String: Any])] = []
+        var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
+        var lastAlertTitle: String?
+
+        ext.browse = { browsed.append($0); return true }
+        ext.revealFile = { revealed.append($0) }
+        ext.openForwardedURL = { host, url, _ in forwarded.append((host, url)) }
+        ext.openCallbackForwardedURL = { host, port, at, url, _, _, done in
+            callbackForwarded.append((host, port, at, url.absoluteString))
+            done(callbackResult.0, callbackResult.1)
+        }
+        ext.runLeafLinkAction = { action, pane in leafActions.append((action, pane)) }
+        ext.hasHostAction = { name, _ in
+            ["leaf.open", "leaf.browser", "leaf.pr", "leaf.diff", "leaf.board"].contains(name)
+        }
+        ext.canTransferHost = { _ in false }
+        ext.copyRemotePath = { copiedPaths.append($0) }
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        ext.isAppActive = { true }
+        ext.presentAlert = { alert, _, done in
+            lastAlertTitle = alert.messageText
+            done(alertDecision)
+        }
+        ext.resolveURLHandlerName = { _ in "Visual Studio Code" }
+        SessionManager.shared.config.customURLSchemes = .ask
+        SessionManager.shared.config.trustedURLSchemes = []
+
+        let nextPolicy = Locked<String>(JSON.encode(["action": "open"]))
+        ext.remoteCall = { _ in nextPolicy.withLock { $0 } }
+
+        func setPolicy(_ policy: [String: Any]) {
+            let encoded = JSON.encode(policy)
+            nextPolicy.withLock { $0 = encoded }
+        }
+
+        func sendOpen(id: UInt64, host: HostId, target: String, pane: UInt64? = 7, leaf: Bool = false) {
+            var payload: [String: Any] = ["kind": "open", "id": id, "target": target]
+            if let pane { payload["pane"] = pane }
+            if leaf { payload["leaf"] = true }
+            ext.handle(["name": "ui.request", "payload": JSON.encode(payload)], host: host)
+        }
+
+        // 1. Remote HTTP(S) URL opens in local browser even when app is in background.
+        ext.isAppActive = { false }
+        setPolicy(["action": "open"])
+        sendOpen(id: 1, host: "devbox", target: "https://example.com/docs", pane: 447)
+        XCTAssertEqual(browsed.map(\.absoluteString), ["https://example.com/docs"])
+        XCTAssertEqual(replies.last?.0, "devbox")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertNil(replies.last?.1["error"])
+        ext.isAppActive = { true }
+
+        // 2. HTTP(S) with leaf: true routes GitHub PR to leaf.pr instead of browser.
+        browsed.removeAll()
+        setPolicy(["action": "open"])
+        sendOpen(id: 2, host: "devbox", target: "https://github.com/org/repo/pull/9", pane: 447, leaf: true)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.pr")
+        XCTAssertEqual(leafActions.last?.1, PaneKey("devbox", 447))
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 3. Remote localhost link routes to openForwardedURL with the remote host.
+        setPolicy(["action": "forward", "port": 5173])
+        sendOpen(id: 3, host: "devbox", target: "http://localhost:5173/app", pane: 447)
+        XCTAssertEqual(forwarded.count, 1)
+        XCTAssertEqual(forwarded.first?.0, "devbox")
+        XCTAssertEqual(forwarded.first?.1, "http://localhost:5173/app")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 4. Local file reveals in Finder.
+        setPolicy(["action": "reveal", "path": "/tmp/example.txt"])
+        sendOpen(id: 4, host: localHost, target: "file:///tmp/example.txt", pane: 3)
+        XCTAssertEqual(revealed.map(\.path), ["/tmp/example.txt"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 5. Custom scheme (.ask): Cancel is safe default (first button); second button opens.
+        browsed.removeAll()
+        setPolicy(["action": "ask"])
+        alertDecision = .alertSecondButtonReturn
+        sendOpen(id: 5, host: "devbox", target: "vscode://file/tmp/a.rs", pane: 447)
+        XCTAssertEqual(lastAlertTitle, "Open \"vscode://\" link from devbox?")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["vscode://file/tmp/a.rs"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        browsed.removeAll()
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 6, host: "devbox", target: "vscode://file/tmp/b.rs", pane: 447)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 6. Remote file (.copyPath): leaf=true opens directly in Leaf; leaf=false prompts.
+        leafActions.removeAll()
+        setPolicy(["action": "copy_path", "path": "/srv/app/README.md"])
+        sendOpen(id: 7, host: "devbox", target: "file:///srv/app/README.md", pane: 447, leaf: true)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.open")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 8, host: "devbox", target: "file:///srv/app/README.md", pane: 447, leaf: false)
+        XCTAssertEqual(lastAlertTitle, "This is a file on devbox")
+        XCTAssertEqual(copiedPaths, ["/srv/app/README.md"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 7. Policy ignore & fail-closed scheme guard return error and never call browse.
+        browsed.removeAll()
+        setPolicy(["action": "ignore"])
+        sendOpen(id: 9, host: "devbox", target: "not-a-valid-scheme", pane: 447)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+
+        // Remote mailto even if policy returned .open must fail closed.
+        setPolicy(["action": "open"])
+        sendOpen(id: 10, host: "devbox", target: "mailto:user@example.com", pane: 447)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+
+        // 8. Background .ask superseded by another prompt replies opened=false (never NSNull).
+        ext.isAppActive = { false }
+        setPolicy(["action": "ask"])
+        replies.removeAll()
+        sendOpen(id: 11, host: "devbox", target: "vscode://file/tmp/c.rs", pane: 447)
+        XCTAssertTrue(replies.isEmpty)
+        sendOpen(id: 12, host: "devbox", target: "vscode://file/tmp/d.rs", pane: 447)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies.first?.1["id"] as? UInt64, 11)
+        XCTAssertEqual((replies.first?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 9. Remote OAuth callback URL routes to openCallbackForwardedURL (even in background)
+        // with the unmutated external URL and loopback family, propagating success and errors.
+        ext.isAppActive = { false }
+        browsed.removeAll()
+        callbackForwarded.removeAll()
+        let oauthURL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback"
+        setPolicy(["action": "forward_callback", "port": 54321])
+        callbackResult = (true, nil)
+        sendOpen(id: 13, host: "devbox", target: oauthURL, pane: 447)
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertEqual(callbackForwarded.first?.0, "devbox")
+        XCTAssertEqual(callbackForwarded.first?.1, 54321)
+        XCTAssertEqual(callbackForwarded.first?.2, .any)
+        XCTAssertEqual(callbackForwarded.first?.3, oauthURL)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertNil(replies.last?.1["error"])
+
+        // Port busy error propagates to ui.open reply and does not open browser.
+        callbackResult = (false, "localhost:54321 is already in use")
+        sendOpen(id: 14, host: "devbox", target: oauthURL, pane: 447)
+        XCTAssertEqual(replies.last?.1["error"] as? String, "localhost:54321 is already in use")
+
+        // Non-web URL with forward_callback policy fails closed and never forwards.
+        callbackForwarded.removeAll()
+        sendOpen(id: 15, host: "devbox", target: "vscode://auth?redirect_uri=http://localhost:54321", pane: 447)
+        XCTAssertTrue(callbackForwarded.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 15)
+
+        // IPv6 callback loopback family (`at: "V6"`) is threaded to openCallbackForwardedURL.
+        callbackForwarded.removeAll()
+        callbackResult = (true, nil)
+        let oauthV6URL = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A54321%2Fcallback"
+        setPolicy(["action": "forward_callback", "port": 54321, "at": "V6"])
+        sendOpen(id: 16, host: "devbox", target: oauthV6URL, pane: 447)
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertEqual(callbackForwarded.first?.2, .v6)
+        XCTAssertEqual(callbackForwarded.first?.3, oauthV6URL)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // Explicit Leaf open (`leaf: true`) with Leaf available dispatches to Leaf instead of external browser.
+        callbackForwarded.removeAll()
+        leafActions.removeAll()
+        sendOpen(id: 17, host: "devbox", target: oauthURL, pane: 447, leaf: true)
+        XCTAssertTrue(callbackForwarded.isEmpty)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.browser")
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 17)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // When Leaf is unavailable, `leaf: true` falls back to openCallbackForwardedURL.
+        let savedHasHostAction = ext.hasHostAction
+        ext.hasHostAction = { _, _ in false }
+        callbackForwarded.removeAll()
+        leafActions.removeAll()
+        sendOpen(id: 18, host: "devbox", target: oauthURL, pane: 447, leaf: true)
+        ext.hasHostAction = savedHasHostAction
+        XCTAssertEqual(callbackForwarded.count, 1)
+        XCTAssertTrue(leafActions.isEmpty)
+        XCTAssertEqual(replies.last?.1["id"] as? UInt64, 18)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        ext.isAppActive = { true }
+    }
+
+    /// `ui_contract.json` browser requests (`browser_open`, `browser_wait`) and replies match the
+    /// daemon contract, dispatch directly via `Extensions.handle` even when backgrounded, and honor
+    /// `ui.cancel` without emitting stale replies.
+    func testBrowserUiContractMatchesDaemon() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("crates/thurm-proto/tests/ui_contract.json")
+        let contract = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let requests = try XCTUnwrap(contract["requests"] as? [[String: Any]])
+        let replies = try XCTUnwrap(contract["replies"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(requests.count, 8)
+        XCTAssertGreaterThanOrEqual(replies.count, 8)
+
+        let openContract = requests[6]
+        let waitContract = requests[7]
+        let openReplyContract = replies[6]
+        let waitReplyContract = replies[7]
+
+        XCTAssertEqual(jsonString(openContract["kind"]), "browser_open")
+        XCTAssertEqual(jsonUInt64(openContract["id"]), 7)
+        XCTAssertEqual(jsonString(waitContract["kind"]), "browser_wait")
+        XCTAssertEqual(jsonUInt64(waitContract["id"]), 8)
+
+        let mgr = BrowserManager.shared
+        let savedHooks = (mgr.onOpenSurface, mgr.onCloseSurface, mgr.onFocusSurface, mgr.resolvePaneHost)
+        let ext = Extensions.shared
+        let savedExt = (ext.uiHostReplies, ext.isAppActive)
+        defer {
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onCloseSurface = savedHooks.1
+            mgr.onFocusSurface = savedHooks.2
+            mgr.resolvePaneHost = savedHooks.3
+            mgr.resetAllForTesting()
+            ext.uiHostReplies = savedExt.0
+            ext.isAppActive = savedExt.1
+        }
+        mgr.resetAllForTesting()
+        mgr.onOpenSurface = { _, _ in true }
+        mgr.resolvePaneHost = { _ in localHost }
+
+        var sentReplies: [(HostId, [String: Any])] = []
+        ext.uiHostReplies = { host, payload in sentReplies.append((host, payload)) }
+        // Browser requests bypass modal background queuing (`isAppActive == false`).
+        ext.isAppActive = { false }
+
+        ext.handle(["name": "ui.request", "payload": JSON.encode(openContract)], host: localHost)
+        XCTAssertEqual(sentReplies.count, 1)
+        XCTAssertEqual(sentReplies[0].0, localHost)
+        XCTAssertEqual(jsonUInt64(sentReplies[0].1["id"]), jsonUInt64(openReplyContract["id"]))
+        XCTAssertNil(sentReplies[0].1["error"])
+
+        let openResult = try XCTUnwrap(sentReplies[0].1["result"] as? [String: Any])
+        let expectedOpenResult = try XCTUnwrap(openReplyContract["result"] as? [String: Any])
+        XCTAssertEqual(jsonString(openResult["id"]), jsonString(expectedOpenResult["id"]))
+        XCTAssertEqual(jsonString(openResult["url"]), jsonString(expectedOpenResult["url"]))
+        XCTAssertEqual(jsonString(openResult["logical_url"]), jsonString(expectedOpenResult["logical_url"]))
+        XCTAssertEqual(jsonString(openResult["mode"]), jsonString(expectedOpenResult["mode"]))
+        XCTAssertEqual(jsonBool(openResult["minimized"]), jsonBool(expectedOpenResult["minimized"]))
+
+        // Verify expected wait reply contract schema & round-trip.
+        let expectedWaitResult = try XCTUnwrap(waitReplyContract["result"] as? [String: Any])
+        XCTAssertEqual(jsonUInt64(waitReplyContract["id"]), 8)
+        XCTAssertEqual(jsonBool(expectedWaitResult["satisfied"]), true)
+        XCTAssertEqual(jsonString(expectedWaitResult["url"]), "http://localhost:5173/app")
+        XCTAssertEqual(jsonString(expectedWaitResult["title"]), "Dev App")
+
+        // Sending `browser_wait` (15s timeout) and cancelling via `ui.cancel` aborts the wait immediately
+        // and suppresses any stale `ui.reply`.
+        sentReplies.removeAll()
+        ext.handle(["name": "ui.request", "payload": JSON.encode(waitContract)], host: localHost)
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1)
+        let waitCtrl = try XCTUnwrap(mgr.controllers["preview-1"])
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 8])], host: localHost)
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertTrue(sentReplies.isEmpty, "ui.cancel must suppress ui.reply without emitting stale replies: \(sentReplies)")
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
+    }
+
+    func testUiCancelScopesBrowserWaitToOriginatingHost() throws {
+        let mgr = BrowserManager.shared
+        let ext = Extensions.shared
+        let router = TerminalURLRouter.shared
+        let savedHooks = (mgr.onOpenSurface, mgr.onCloseSurface, mgr.onFocusSurface, mgr.resolvePaneHost)
+        let savedExt = (ext.uiHostReplies, ext.isAppActive, ext.remoteCall)
+        let savedOpenURL = router.openURL
+        let savedPresenter = SessionManager.presentForwardNotice
+        defer {
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onCloseSurface = savedHooks.1
+            mgr.onFocusSurface = savedHooks.2
+            mgr.resolvePaneHost = savedHooks.3
+            mgr.resetAllForTesting()
+            ext.uiHostReplies = savedExt.0
+            ext.isAppActive = savedExt.1
+            ext.remoteCall = savedExt.2
+            router.openURL = savedOpenURL
+            SessionManager.presentForwardNotice = savedPresenter
+            ext.disconnected(host: "box-a")
+            ext.disconnected(host: "box-b")
+        }
+
+        mgr.resetAllForTesting()
+        mgr.onOpenSurface = { _, _ in true }
+        mgr.resolvePaneHost = { _ in "box-a" }
+        ext.isAppActive = { true }
+
+        // Ensure both hosts start at the same fresh connection generation.
+        ext.disconnected(host: "box-a")
+        ext.disconnected(host: "box-b")
+
+        var sentReplies: [(HostId, [String: Any])] = []
+        let waitReplied = expectation(description: "box-a browser_wait replies after box-b cancel")
+        ext.uiHostReplies = { host, payload in
+            sentReplies.append((host, payload))
+            if host == "box-a", jsonUInt64(payload["id"]) == 8 {
+                waitReplied.fulfill()
+            }
+        }
+        SessionManager.presentForwardNotice = { _, _, _ in }
+
+        // Open a browser surface owned by `box-a` and start a `browser_wait` with request id 8.
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(7),
+                "kind": "browser_open",
+                "params": ["id": "scope-test", "url": "https://example.com/"],
+            ]),
+        ], host: "box-a")
+        sentReplies.removeAll()
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(8),
+                "kind": "browser_wait",
+                "params": ["id": "scope-test", "selector": "#never-matches", "timeout_ms": 250],
+            ]),
+        ], host: "box-a")
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1)
+        let waitCtrl = try XCTUnwrap(mgr.controllers["scope-test"])
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        // Start a deferred OAuth callback `ui.request` (`open`) on `box-b` with the SAME
+        // numeric request id (8) and connection generation, then cancel it on `box-b`.
+        let openEntered = expectation(description: "box-b forward_open entered")
+        let releaseOpen = DispatchSemaphore(value: 0)
+        var openedURLs: [URL] = []
+        router.openURL = { url in
+            openedURLs.append(url)
+            return true
+        }
+        ext.remoteCall = { raw in
+            let obj = (JSON.decode(raw) as? [String: Any]) ?? [:]
+            switch jsonString(obj["op"]) {
+            case "link":
+                return JSON.encode(["action": "forward_callback", "port": 54321])
+            case "forward_open":
+                openEntered.fulfill()
+                releaseOpen.wait()
+                return JSON.encode([
+                    "id": 91, "host": "box-b", "remote_port": 54321, "local_port": 54321,
+                    "url": "http://localhost:54321/", "new": true,
+                ])
+            case "forward_close":
+                return JSON.encode(["id": 91])
+            default:
+                return nil
+            }
+        }
+
+        ext.handle([
+            "name": "ui.request",
+            "payload": JSON.encode([
+                "id": UInt64(8),
+                "kind": "open",
+                "target": "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcb",
+                "pane": UInt64(1),
+            ]),
+        ], host: "box-b")
+        wait(for: [openEntered], timeout: 5)
+
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": UInt64(8)])], host: "box-b")
+        releaseOpen.signal()
+
+        // `box-b`'s cancellation must NOT cancel `box-a`'s pending `browser_wait` with id 8.
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1, "box-b ui.cancel must not cancel box-a's browser_wait")
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        // `box-a`'s browser_wait remains live and delivers its ui.reply on completion/timeout.
+        wait(for: [waitReplied], timeout: 5)
+        XCTAssertTrue(openedURLs.isEmpty, "cancelled box-b OAuth open must not launch browser")
+        XCTAssertTrue(
+            sentReplies.contains(where: { $0.0 == "box-a" && jsonUInt64($0.1["id"]) == 8 }),
+            "expected box-a reply for id 8, got \(sentReplies)"
+        )
+        XCTAssertFalse(
+            sentReplies.contains(where: { $0.0 == "box-b" }),
+            "cancelled box-b OAuth request must not emit a reply: \(sentReplies)"
+        )
+    }
 }
 
 private final class PaneActionView: NSView {
@@ -616,7 +1345,11 @@ private final class PaneActionView: NSView {
     @objc func splitForTest(_ sender: Any?) {}
 }
 
-private final class Locked<Value: Sendable>: @unchecked Sendable {
+private final class CommandActionTarget: NSObject {
+    @objc func runUserCommand(_ sender: NSMenuItem) {}
+}
+
+final class Locked<Value: Sendable>: @unchecked Sendable {
     // Synchronizes test state read/written across MainActor test assertions and `Extensions.remoteCall` worker threads.
     private let lock = NSLock()
     private var value: Value

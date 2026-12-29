@@ -1,9 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/fstest"
+
+	"github.com/nklmilojevic/thurm/tailnet/internal/web"
 )
 
 func TestFileBuildIsTheHexSHA256(t *testing.T) {
@@ -33,5 +40,28 @@ func TestSelfBuildFingerprintsTheRunningExecutable(t *testing.T) {
 	}
 	if got := selfBuild(); got != want || got == "" {
 		t.Fatalf("selfBuild = %q, want %q", got, want)
+	}
+}
+
+func TestNodeConfigIrohConnectOriginsWireAndCSP(t *testing.T) {
+	raw := `{"id":1,"cmd":"config","node":{"enabled":true,"hostname":"box","web":true,"iroh_connect_origins":["https://relay.example.com","https://dns.iroh.link"]}}`
+	var c command
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Node == nil || len(c.Node.IrohConnectOrigins) != 2 {
+		t.Fatalf("expected 2 iroh_connect_origins, got %+v", c.Node)
+	}
+	h := web.HandlerWithOptions(fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html>")},
+	}, "https://box.tail1234.ts.net", web.Options{
+		IrohConnectOrigins: c.Node.IrohConnectOrigins,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	csp := rec.Header().Get("Content-Security-Policy")
+	want := "connect-src 'self' wss://box.tail1234.ts.net https://relay.example.com wss://relay.example.com https://dns.iroh.link wss://dns.iroh.link;"
+	if !strings.Contains(csp, want) {
+		t.Fatalf("production CSP %q missing %q", csp, want)
 	}
 }

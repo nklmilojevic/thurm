@@ -181,18 +181,58 @@ enum KeyMapping {
         return m
     }
 
+    /// ASCII programming symbols commonly composed with Option on international macOS keyboard layouts.
+    static let optionComposedProgrammingSymbols: Set<Unicode.Scalar> = [
+        "@", "#", "[", "]", "{", "}", "\\", "|", "~", "`", "^", "$",
+    ]
+
+    /// Pure decision rule for whether Option acts as Alt/Meta.
+    static func optionActsAsAlt(
+        hasOption: Bool,
+        leftOptionDown: Bool,
+        rightOptionDown: Bool,
+        hasControl: Bool,
+        isNamedKey: Bool,
+        characters: String?,
+        setting: OptionAsAlt
+    ) -> Bool {
+        guard hasOption else { return false }
+        switch setting {
+        case .none:
+            return false
+        case .both:
+            return true
+        case .left:
+            return leftOptionDown || (!leftOptionDown && !rightOptionDown)
+        case .right:
+            return rightOptionDown
+        case .automatic:
+            if isNamedKey || hasControl { return true }
+            guard let chars = characters, !chars.isEmpty else {
+                // Dead key (empty characters with Option held): let macOS compose it.
+                return false
+            }
+            if chars.unicodeScalars.contains(where: { optionComposedProgrammingSymbols.contains($0) }) {
+                return false
+            }
+            return true
+        }
+    }
+
     /// Whether Option acts as Alt for this event according to `config.window.option_as_alt`.
     static func optionActsAsAlt(_ event: NSEvent, setting: OptionAsAlt) -> Bool {
         let flags = event.modifierFlags
-        guard flags.contains(.option) else { return false }
         let raw = flags.rawValue
         let leftDown = raw & leftOptionMask != 0
         let rightDown = raw & rightOptionMask != 0
-        switch setting {
-        case .none: return false
-        case .both: return true
-        case .left: return leftDown || (!leftDown && !rightDown)
-        case .right: return rightDown
-        }
+        return optionActsAsAlt(
+            hasOption: flags.contains(.option),
+            leftOptionDown: leftDown,
+            rightOptionDown: rightDown,
+            hasControl: flags.contains(.control),
+            isNamedKey: named[event.keyCode] != nil,
+            characters: event.characters,
+            setting: setting
+        )
     }
 }

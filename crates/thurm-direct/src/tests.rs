@@ -25,6 +25,7 @@ fn direct_target(server: &TestServer, mode: Mode) -> DirectTarget {
         mosh_ports: None,
         allow_tailscale_ssh: false,
         ssh_compression: None,
+        wireguard: None,
     }
 }
 
@@ -710,6 +711,7 @@ fn race_candidates_waits_for_sibling_after_auth_error() {
                     socket: None,
                     allow_tailscale_ssh: false,
                     ssh_compression: None,
+                    wireguard: None,
                 };
                 match Session::connect_checked(&t, key.clone(), Duration::from_secs(1)) {
                     Ok(_) => unreachable!(),
@@ -1084,6 +1086,8 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             ..Default::default()
         }),
         fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
@@ -1096,6 +1100,7 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -1112,12 +1117,21 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
-        mosh_rt: Some(mosh_rt),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
     });
     let _keep = ours;
     let host_direct = Direct { inner };
@@ -1159,13 +1173,8 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
 
     // Unblock the stalled resolver so it fails; await completion cleanly.
     let _ = release_dns_tx.send(());
-    host_direct
-        .inner
-        .mosh_rt
-        .as_ref()
-        .unwrap()
-        .block_on(worker)
-        .unwrap();
+    let rt = host_direct.inner.mosh_rt.lock().as_ref().unwrap().handle().clone();
+    rt.block_on(worker).unwrap();
 
     // Unchanged DNS IP: wake() moves the socket once immediately, then the worker sees the peer
     // IP is unchanged and does not resocket a second time.
@@ -1193,14 +1202,16 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             break src;
         }
     };
-    let _ = allow_unchanged_tx.send(());
-    host_direct
+    let rt = host_direct
         .inner
         .mosh_rt
+        .lock()
         .as_ref()
         .unwrap()
-        .block_on(worker)
-        .unwrap();
+        .handle()
+        .clone();
+    let _ = allow_unchanged_tx.send(());
+    rt.block_on(worker).unwrap();
     // Next datagram arrives from the same socket (unchanged DNS did not trigger a second wake).
     let (_, after_unchanged_src) = server_udp.recv_from(&mut buf).unwrap();
     assert_eq!(after_unchanged_src, second_src);
@@ -1239,6 +1250,8 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             ..Default::default()
         }),
         fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
@@ -1251,6 +1264,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -1267,12 +1281,21 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
-        mosh_rt: Some(mosh_rt),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
     });
     let _keep = ours;
     let host_direct = Direct { inner };
@@ -1308,13 +1331,15 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             WAKE_DNS_TIMEOUT,
         )
         .expect("wake #2 must supersede without blocking behind wake #1");
-    host_direct
+    let rt = host_direct
         .inner
         .mosh_rt
+        .lock()
         .as_ref()
         .unwrap()
-        .block_on(new_waiter)
-        .unwrap();
+        .handle()
+        .clone();
+    rt.block_on(new_waiter).unwrap();
     // Wait for MoshSession driver to install the new peer IP while wake #1 is STILL blocked.
     let deadline = Instant::now() + Duration::from_secs(2);
     while peer_ip() != alt_ip {
@@ -1326,12 +1351,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // Wake #1's async waiter was aborted when wake #2 superseded it.
-    let old_res = host_direct
-        .inner
-        .mosh_rt
-        .as_ref()
-        .unwrap()
-        .block_on(old_waiter);
+    let old_res = rt.block_on(old_waiter);
     assert!(old_res.is_err(), "superseded waiter should be cancelled");
     // Now release the stalled old lookup returning `server_addr`; peer must stay on `alt_ip`.
     let _ = release_old_tx.send(());
@@ -1361,13 +1381,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
     timeout_started_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("timed lookup should start");
-    host_direct
-        .inner
-        .mosh_rt
-        .as_ref()
-        .unwrap()
-        .block_on(timeout_waiter)
-        .unwrap();
+    rt.block_on(timeout_waiter).unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
     let _ = release_timeout_tx.send(());
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1482,6 +1496,8 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             ..Default::default()
         }),
         fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
@@ -1494,6 +1510,7 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             1,
             Arc::new(Mutex::new(Pane {
                 id: 1,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -1510,12 +1527,21 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             })),
         )])),
         next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
-        mosh_rt: Some(mosh_rt),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
     });
     let _keep = ours;
     let host_direct = Arc::new(Direct { inner });
@@ -1574,7 +1600,14 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
     drop(held);
     let new_waiter = second.join().unwrap();
 
-    let rt = host_direct.inner.mosh_rt.as_ref().unwrap();
+    let rt = host_direct
+        .inner
+        .mosh_rt
+        .lock()
+        .as_ref()
+        .unwrap()
+        .handle()
+        .clone();
     rt.block_on(old_waiter).unwrap();
     if let Some(w) = new_waiter {
         rt.block_on(w).unwrap();
@@ -1621,7 +1654,7 @@ fn close_and_shutdown_skip_old_mosh_pids_after_ssh_reconnect() {
     let (_stream, direct) = super::serve(t, key).unwrap();
     let server_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_udp.local_addr().unwrap();
-    let rt = direct.inner.mosh_rt.as_ref().unwrap().handle().clone();
+    let rt = direct.inner.mosh_rt.lock().as_ref().unwrap().handle().clone();
 
     let mut old_close_child = ChildGuard::spawn();
     let mut old_shutdown_child = ChildGuard::spawn();
@@ -1644,6 +1677,7 @@ fn close_and_shutdown_skip_old_mosh_pids_after_ssh_reconnect() {
             id,
             Arc::new(Mutex::new(Pane {
                 id,
+                uid: generate_pane_uid(),
                 term: new_terminal(size(80, 24)),
                 backend: Backend::Mosh {
                     session,
@@ -2382,4 +2416,1338 @@ fn url_only_callback_never_breaks_direct_auth_or_acquires_lease() {
         Err(DirectError::KeyRejected)
     ));
     assert_eq!(url_cb.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() {
+    use std::sync::atomic::Ordering;
+    use thurm_remote::wireguard::WireGuardSpec;
+
+    let key = TestKey::new(11);
+    let server = ssh_server(&key);
+    let base = target(&server);
+    let server_port = base.port;
+
+    let (peer_a, peer_b) = thurm_wg::testing::make_peer_pair(1280);
+    let peer_a = Arc::new(peer_a);
+    let peer_b = Arc::new(peer_b);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let peer_b_srv = Arc::clone(&peer_b);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let bridge_thread = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut proxies = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok(listener) = peer_b_srv.bind_listener(2223) else {
+                break;
+            };
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            proxies.push(std::thread::spawn(move || {
+                let (mut wg_r, mut wg_w) = wg_stream.into_split();
+                let mut tcp_r = tcp.try_clone().unwrap();
+                let mut tcp_w = tcp;
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+                let _ = wg_w.shutdown();
+                let _ = up.join();
+            }));
+        }
+        for p in proxies {
+            let _ = p.join();
+        }
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("direct bridge listener ready");
+
+    let wg_target = |mode: Mode| DirectTarget {
+        host: "10.66.66.1".into(),
+        port: 2223,
+        user: base.user.clone(),
+        host_keys: base.host_keys.clone(),
+        mode,
+        mosh_server: None,
+        mosh_ports: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: Some(false),
+        wireguard: Some(WireGuardSpec {
+            profile: Some("home".into()),
+            private_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()),
+            ..Default::default()
+        }),
+    };
+
+    // Debug output on DirectTarget never leaks WireGuard secrets.
+    let dbg = format!("{:?}", wg_target(Mode::Mosh));
+    assert!(!dbg.contains("AQEBAQEBAQE"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // 1. serve_fd rejects combining FD + WireGuard fail-closed, and fd_backed stays SSH-only.
+    let (fd_end, _other_end) = UnixStream::pair().unwrap();
+    assert!(matches!(
+        super::serve_fd(fd_end.into(), wg_target(Mode::Ssh), key.clone()),
+        Err(DirectError::Failed(ref msg)) if msg.contains("fd")
+    ));
+    {
+        let fd = server.connect_socketpair();
+        let (stream, direct) =
+            super::serve_fd(fd, direct_target(&server, Mode::MoshOnly), key.clone()).unwrap();
+        let client = Client::from_stream(
+            stream,
+            "ios-fd-mosh-only",
+            false,
+            &[thurm_proto::CAP_MOBILE],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        let err = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("stream connection"), "{err}");
+        drop(client);
+        drop(direct);
+    }
+
+    // Bind a silent WG UDP socket on peer_b (simulating firewalled WG UDP) + script.
+    let silent_wg_udp = peer_b.bind_udp().expect("bind silent wg udp");
+    let silent_wg_port = silent_wg_udp.local_addr().unwrap().port();
+    let silent_script = write_temp_mosh_script("wg-silent", silent_wg_port);
+
+    // 2. Mode::MoshOnly over WgTunnel fails cleanly when WG UDP is silent (never dials OS UDP).
+    {
+        let mut t = wg_target(Mode::MoshOnly);
+        t.mosh_server = Some(silent_script.path.clone());
+        let (stream, direct) = super::serve_wg(Arc::clone(&peer_a), t, key.clone()).unwrap();
+        let client = Client::from_stream(
+            stream,
+            "ios-wg-mosh-only-silent",
+            false,
+            &[thurm_proto::CAP_MOBILE],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        let err = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no answer from mosh-server"),
+            "{err}"
+        );
+        drop(client);
+        drop(direct);
+    }
+
+    // 3. Mode::Mosh falls back to SSH over WireGuard when WG UDP is silent, handles I/O,
+    //    and reconnects transparently through WgTunnel when the SSH session drops.
+    {
+        let mut t = wg_target(Mode::Mosh);
+        t.mosh_server = Some(silent_script.path.clone());
+        let (stream, direct) = super::serve_wg(Arc::clone(&peer_a), t, key.clone()).unwrap();
+        // wake() must not trigger raw OS DNS when WireGuard is configured.
+        let wake_handle = direct.wake_with(
+            Arc::new(|_, _| panic!("OS DNS must never be called for WireGuard")),
+            WAKE_DNS_TIMEOUT,
+        );
+        if let Some(h) = wake_handle {
+            let rt = direct
+                .inner
+                .mosh_rt
+                .lock()
+                .as_ref()
+                .unwrap()
+                .handle()
+                .clone();
+            let _ = rt.block_on(h);
+        }
+
+        let (tx, events) = mpsc::channel();
+        let client = Client::from_stream(
+            stream,
+            "ios-wg-mosh-fallback",
+            false,
+            &[thurm_proto::CAP_MOBILE],
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        let Response::PaneCreated { pane } = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        let info = match client.request(Request::ListPanes).unwrap() {
+            Response::Panes(p) => p.into_iter().find(|p| p.id == pane).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(info.program.unwrap().id, "ssh");
+        let _ = client.request(Request::Subscribe { pane }).unwrap();
+        client
+            .request(Request::Input {
+                pane,
+                data: b"echo WG_DIRECT_OK\n".to_vec(),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_output = false;
+        let mut collected = String::new();
+        while Instant::now() < deadline {
+            if let Ok(ev) = events.recv_timeout(Duration::from_millis(100))
+                && let Event::Output { data, .. } = ev
+            {
+                collected.push_str(&String::from_utf8_lossy(&data));
+                if collected.contains("WG_DIRECT_OK") {
+                    saw_output = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_output, "expected shell output over WG; got {collected:?}");
+
+        // Drop the underlying SSH session and verify Inner::session() reconnects over peer_a.
+        let prev_id = direct.inner.session.lock().session_id;
+        if let Some(old) = direct.inner.session.lock().current.take() {
+            old.disconnect();
+        }
+        let Response::PaneCreated { pane: pane2 } = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap()
+        else {
+            panic!("expected second PaneCreated after WG reconnect");
+        };
+        assert_ne!(pane2, pane);
+        assert!(direct.inner.session.lock().session_id > prev_id);
+
+        let wg_cancel = direct.inner.wake_dns.lock().wg_cancel.clone();
+        drop(client);
+        drop(direct);
+        assert!(wg_cancel.is_cancelled());
+    }
+
+    drop(silent_wg_udp);
+    drop(silent_script);
+
+    // 4. Mode::MoshOnly succeeds over WgTunnel UDP with live SSP traffic and survives Direct::wake().
+    {
+        let mock_udp = peer_b.bind_udp().expect("bind mock wg mosh udp");
+        let mock_port = mock_udp.local_addr().unwrap().port();
+        let mock_handle = spawn_mock_wg_mosh_server(mock_udp, [0u8; 16]);
+        let live_script = write_temp_mosh_script("wg-live", mock_port);
+
+        let mut t = wg_target(Mode::MoshOnly);
+        t.mosh_server = Some(live_script.path.clone());
+        let (stream, direct) = super::serve_wg(Arc::clone(&peer_a), t, key.clone()).unwrap();
+        let (tx, events) = mpsc::channel();
+        let client = Client::from_stream(
+            stream,
+            "ios-wg-mosh-live",
+            false,
+            &[thurm_proto::CAP_MOBILE],
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        let app = App {
+            client,
+            events,
+            _direct: direct,
+        };
+        let pane = app.create();
+        let info = app.panes().into_iter().find(|p| p.id == pane).unwrap();
+        assert_eq!(info.program.unwrap().id, "mosh");
+        app.client.request(Request::Subscribe { pane }).unwrap();
+        app.wait_output(pane, "WG_MOSH_HELLO");
+
+        app.client
+            .request(Request::Input {
+                pane,
+                data: b"PING1".to_vec(),
+            })
+            .unwrap();
+        app.wait_output(pane, "PONG1");
+
+        // Rebind outer WG UDP + resocket inner WgUdpSocket via wake_with off the 1-worker runtime.
+        let prev_outer = peer_a.local_udp_addr();
+        let wake_handle = app
+            ._direct
+            .wake_with(
+                Arc::new(|_, _| panic!("OS DNS must never run for WireGuard wake")),
+                WAKE_DNS_TIMEOUT,
+            )
+            .expect("serve_wg wake should spawn WgRebind task");
+        let rt = app
+            ._direct
+            .inner
+            .mosh_rt
+            .lock()
+            .as_ref()
+            .unwrap()
+            .handle()
+            .clone();
+        rt.block_on(wake_handle).unwrap();
+        assert_ne!(
+            peer_a.local_udp_addr(),
+            prev_outer,
+            "Direct::wake() should rebind peer_a outer UDP port"
+        );
+
+        app.client
+            .request(Request::Input {
+                pane,
+                data: b"PING2".to_vec(),
+            })
+            .unwrap();
+        app.wait_output(pane, "PONG2");
+
+        app.client
+            .request(Request::Input {
+                pane,
+                data: b"EXIT".to_vec(),
+            })
+            .unwrap();
+        app.wait("close", |ev| {
+            matches!(ev, Event::PaneClosed { pane: p } if p == pane).then_some(())
+        });
+
+        drop(app);
+        mock_handle.stop();
+        drop(live_script);
+    }
+
+    stop.store(true, Ordering::Release);
+    peer_b.shutdown();
+    drop(peer_a);
+    drop(peer_b);
+    let _ = bridge_thread.join();
+}
+
+#[test]
+fn probe_host_key_returns_fingerprint_without_auth() {
+    let key = TestKey::new(71);
+    let server = ssh_server(&key);
+    let mut t = direct_target(&server, Mode::Ssh);
+    let expected = t.host_keys[0].clone();
+    t.host_keys.clear();
+
+    let probe = probe_host_key(&t, None).expect("probe_host_key should succeed without credentials");
+    assert_eq!(probe.algorithm, "ssh-ed25519");
+    assert_eq!(probe.fingerprint, expected);
+}
+
+#[test]
+fn shutdown_and_wait_bounds_creating_teardown() {
+    let key = TestKey::new(72);
+    let server = ssh_server(&key);
+    let app = open(&server, key, Mode::Ssh);
+
+    // Hold a simulated slow `creating` worker and verify `shutdown_and_wait` returns within
+    // the requested bounded timeout while marking the server closed.
+    *app._direct.inner.creating.lock() = 1;
+    let t0 = Instant::now();
+    app._direct.shutdown_and_wait(Duration::from_millis(120));
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(1),
+        "shutdown_and_wait took unexpected time: {elapsed:?}"
+    );
+    assert!(app._direct.inner.closed.load(Ordering::SeqCst));
+    *app._direct.inner.creating.lock() = 0;
+    app._direct.inner.created.notify_all();
+}
+
+#[test]
+fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
+    let key = TestKey::new(73);
+    let server = ssh_server(&key);
+    let app = open(&server, key, Mode::Ssh);
+
+    // Put a live SSH session and a Mosh pane with a remote PID onto `inner`, and leave
+    // `shutdown_deadline` as `None` (the Drop / default shutdown() path).
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mosh_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mosh_session =
+        MoshSession::start(mosh_rt.handle(), udp.local_addr().unwrap(), [9u8; 16], (80, 24), |_| {})
+            .unwrap();
+    let inner = Arc::new(Inner {
+        target: direct_target(&server, Mode::Ssh),
+        auth: DirectAuth::from(AuthOptions {
+            device_key: Some(TestKey::new(73)),
+            ..Default::default()
+        }),
+        fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
+        session: Mutex::new(SessionSlot {
+            current: app._direct.inner.session.lock().current.clone(),
+            session_id: 1,
+            ip: None,
+            connecting: false,
+        }),
+        next_session_id: AtomicU64::new(2),
+        session_ready: Condvar::new(),
+        panes: Mutex::new(HashMap::from([(
+            1,
+            Arc::new(Mutex::new(Pane {
+                id: 1,
+                uid: generate_pane_uid(),
+                term: new_terminal(size(80, 24)),
+                backend: Backend::Mosh {
+                    session: mosh_session,
+                    pid: Some(4242),
+                    origin_session_id: 1,
+                    current: 0,
+                    snapshots: BTreeMap::new(),
+                    status: Status::Connected,
+                },
+                subscribed: false,
+                alive: true,
+                exit_code: None,
+                held_replies: Vec::new(),
+            })),
+        )])),
+        next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        creating: Mutex::new(1),
+        created: Condvar::new(),
+        out: Mutex::new(theirs),
+        wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
+    });
+    let _keep = ours;
+
+    // Force the `creating` wait to time out against a short default creating timeout.
+    // Even after `creating` times out, remote kill must still receive full EXEC_TIMEOUT.
+    let mut observed: Option<(Vec<u32>, Duration)> = None;
+    inner.shutdown_with(Duration::from_millis(25), |_session, pids, timeout| {
+        observed = Some((pids.to_vec(), timeout));
+    });
+    let (pids, timeout) = observed.expect("kill_fn must be invoked even when creating timed out");
+    assert_eq!(pids, vec![4242]);
+    assert_eq!(
+        timeout, EXEC_TIMEOUT,
+        "default shutdown(None) must give remote kill full EXEC_TIMEOUT after creating wait"
+    );
+
+    // Conversely, when `shutdown_deadline` is Some(dl) and already expired waiting for `creating`,
+    // the shared deadline is honored and kill timeout is clamped to zero.
+    let (ours2, theirs2) = UnixStream::pair().unwrap();
+    let mosh_rt2 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mosh_session2 =
+        MoshSession::start(mosh_rt2.handle(), udp.local_addr().unwrap(), [8u8; 16], (80, 24), |_| {})
+            .unwrap();
+    let inner2 = Arc::new(Inner {
+        target: direct_target(&server, Mode::Ssh),
+        auth: DirectAuth::from(AuthOptions {
+            device_key: Some(TestKey::new(73)),
+            ..Default::default()
+        }),
+        fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
+        session: Mutex::new(SessionSlot {
+            current: app._direct.inner.session.lock().current.clone(),
+            session_id: 1,
+            ip: None,
+            connecting: false,
+        }),
+        next_session_id: AtomicU64::new(2),
+        session_ready: Condvar::new(),
+        panes: Mutex::new(HashMap::from([(
+            1,
+            Arc::new(Mutex::new(Pane {
+                id: 1,
+                uid: generate_pane_uid(),
+                term: new_terminal(size(80, 24)),
+                backend: Backend::Mosh {
+                    session: mosh_session2,
+                    pid: Some(4343),
+                    origin_session_id: 1,
+                    current: 0,
+                    snapshots: BTreeMap::new(),
+                    status: Status::Connected,
+                },
+                subscribed: false,
+                alive: true,
+                exit_code: None,
+                held_replies: Vec::new(),
+            })),
+        )])),
+        next_pane: AtomicU64::new(2),
+        pane_uid: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        creating: Mutex::new(1),
+        created: Condvar::new(),
+        out: Mutex::new(theirs2),
+        wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(Some(Instant::now() + Duration::from_millis(20))),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt2)),
+    });
+    let _keep2 = ours2;
+    let mut observed2: Option<(Vec<u32>, Duration)> = None;
+    inner2.shutdown_with(CREATING_TIMEOUT, |_session, pids, timeout| {
+        observed2 = Some((pids.to_vec(), timeout));
+    });
+    let (pids2, timeout2) = observed2.expect("kill_fn must be invoked");
+    assert_eq!(pids2, vec![4343]);
+    assert_eq!(
+        timeout2,
+        Duration::ZERO,
+        "shutdown_and_wait with expired shared deadline must clamp kill_timeout to zero"
+    );
+}
+
+struct TempScript {
+    path: String,
+}
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn write_temp_mosh_script(name: &str, port: u16) -> TempScript {
+    let dir = std::env::temp_dir();
+    let path = dir
+        .join(format!("thurm-direct-{name}-{}.sh", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\necho 'MOSH CONNECT {port} AAAAAAAAAAAAAAAAAAAAAA'\n"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    TempScript { path }
+}
+
+struct MockWgMoshHandle {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockWgMoshHandle {
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for MockWgMoshHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn mock_host_instruction(old_num: u64, new_num: u64, ack_num: u64, diff: &[u8]) -> thurm_mosh::wire::Instruction {
+    let mut host_bytes = Vec::new();
+    if !diff.is_empty() {
+        assert!(diff.len() < 120);
+        let inner_len = 2 + diff.len() as u8;
+        let outer_len = 2 + inner_len;
+        host_bytes.extend_from_slice(&[
+            0x0a,
+            outer_len,
+            0x12,
+            inner_len,
+            0x22,
+            diff.len() as u8,
+        ]);
+        host_bytes.extend_from_slice(diff);
+    }
+    thurm_mosh::wire::Instruction {
+        protocol_version: thurm_mosh::wire::PROTOCOL_VERSION,
+        old_num,
+        new_num,
+        ack_num,
+        throwaway_num: 0,
+        diff: host_bytes,
+    }
+}
+
+fn spawn_mock_wg_mosh_server(
+    udp: thurm_wg::WgUdpSocket,
+    key: [u8; 16],
+) -> MockWgMoshHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let join = std::thread::Builder::new()
+        .name("mock-wg-mosh".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let crypto = thurm_mosh::crypto::Crypto::new(&key);
+            let mut assembly = thurm_mosh::fragment::Assembly::default();
+            let mut client_ack = 0u64;
+            let mut host_state = 0u64;
+            let mut srv_seq = 1u64;
+            let mut buf = [0u8; 4096];
+
+            rt.block_on(async {
+                let mut send_inst = async |peer: SocketAddr, inst: &thurm_mosh::wire::Instruction| {
+                    let frag = thurm_mosh::fragment::split(
+                        srv_seq,
+                        &thurm_mosh::wire::compress(&inst.encode()),
+                    )
+                    .remove(0);
+                    let dgram = crypto.seal(
+                        thurm_mosh::crypto::TO_CLIENT,
+                        &thurm_mosh::crypto::Packet {
+                            seq: srv_seq,
+                            timestamp: 1000u16.wrapping_add(srv_seq as u16),
+                            timestamp_reply: thurm_mosh::crypto::NO_TIMESTAMP,
+                            payload: frag,
+                        },
+                    );
+                    srv_seq += 1;
+                    let _ = udp.send_to(&dgram, peer).await;
+                };
+
+                while !stop_bg.load(Ordering::Acquire) {
+                    let Ok(Ok((n, src))) =
+                        tokio::time::timeout(Duration::from_millis(50), udp.recv_from(&mut buf))
+                            .await
+                    else {
+                        continue;
+                    };
+                    let Ok(pkt) = crypto.open(0, &buf[..n]) else {
+                        continue;
+                    };
+                    let Ok(Some(whole)) = assembly.add(&pkt.payload) else {
+                        continue;
+                    };
+                    let Ok(raw) = thurm_mosh::wire::decompress(&whole) else {
+                        continue;
+                    };
+                    let Ok(inst) = thurm_mosh::wire::Instruction::decode(&raw) else {
+                        continue;
+                    };
+                    client_ack = client_ack.max(inst.new_num);
+                    if inst.new_num == thurm_mosh::ssp::SHUTDOWN {
+                        send_inst(
+                            src,
+                            &mock_host_instruction(
+                                host_state,
+                                host_state,
+                                thurm_mosh::ssp::SHUTDOWN,
+                                b"",
+                            ),
+                        )
+                        .await;
+                        break;
+                    }
+                    if host_state == 0 {
+                        host_state = 1;
+                        send_inst(
+                            src,
+                            &mock_host_instruction(0, 1, client_ack, b"WG_MOSH_HELLO\r\n"),
+                        )
+                        .await;
+                        continue;
+                    }
+                    if inst.diff.windows(4).any(|w| w == b"EXIT") {
+                        send_inst(
+                            src,
+                            &mock_host_instruction(
+                                host_state,
+                                thurm_mosh::ssp::SHUTDOWN,
+                                client_ack,
+                                b"",
+                            ),
+                        )
+                        .await;
+                    } else if inst.diff.windows(5).any(|w| w == b"PING1") {
+                        let next = host_state + 1;
+                        send_inst(
+                            src,
+                            &mock_host_instruction(host_state, next, client_ack, b"PONG1\r\n"),
+                        )
+                        .await;
+                        host_state = next;
+                    } else if inst.diff.windows(5).any(|w| w == b"PING2") {
+                        let next = host_state + 1;
+                        send_inst(
+                            src,
+                            &mock_host_instruction(host_state, next, client_ack, b"PONG2\r\n"),
+                        )
+                        .await;
+                        host_state = next;
+                    } else {
+                        send_inst(
+                            src,
+                            &mock_host_instruction(host_state, host_state, client_ack, b""),
+                        )
+                        .await;
+                    }
+                }
+            });
+        })
+        .unwrap();
+    MockWgMoshHandle {
+        stop,
+        join: Some(join),
+    }
+}
+
+#[test]
+fn resolve_wg_target_ip_validates_literals_families_and_allowed_ips() {
+    use thurm_wg::{IpCidr, SecretKey, WgConfig, WgEndpoint, WgListenConfig, WgListenPeerConfig, WgPeerConfig, WgServer, WgTunnel};
+
+    let srv_key = SecretKey::generate();
+    let srv_pub = srv_key.public_key();
+    let cli_key = SecretKey::generate();
+    let cli_pub = cli_key.public_key();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let listen_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let _srv = WgServer::listen(WgListenConfig {
+        private_key: srv_key,
+        addresses: vec!["10.66.66.1/24".parse::<IpCidr>().unwrap()],
+        listen_addr,
+        mtu: 1280,
+        peers: vec![WgListenPeerConfig {
+            name: Some("cli".into()),
+            public_key: cli_pub,
+            preshared_key: None,
+            allowed_ips: vec!["10.66.66.2/32".parse::<IpCidr>().unwrap()],
+        }],
+    })
+    .unwrap();
+
+    // IPv4-only interface with AllowedIPs covering 10.66.66.1/32 and fd00:66::1/128.
+    let tunnel = WgTunnel::connect(WgConfig {
+        private_key: cli_key,
+        addresses: vec!["10.66.66.2/24".parse::<IpCidr>().unwrap()],
+        mtu: 1280,
+        dns: vec![],
+        peer: WgPeerConfig {
+            public_key: srv_pub,
+            preshared_key: None,
+            endpoint: WgEndpoint::Ip(listen_addr),
+            allowed_ips: vec![
+                "10.66.66.1/32".parse::<IpCidr>().unwrap(),
+                "fd00:66::1/128".parse::<IpCidr>().unwrap(),
+            ],
+            persistent_keepalive: None,
+        },
+    })
+    .unwrap();
+
+    assert_eq!(
+        resolve_wg_target_ip(&tunnel, "10.66.66.1").unwrap(),
+        "10.66.66.1".parse::<IpAddr>().unwrap()
+    );
+    // IPv4-mapped IPv6 normalizes to IPv4.
+    assert_eq!(
+        resolve_wg_target_ip(&tunnel, "[::ffff:10.66.66.1]").unwrap(),
+        "10.66.66.1".parse::<IpAddr>().unwrap()
+    );
+    // Hostnames must be rejected without OS DNS.
+    assert!(resolve_wg_target_ip(&tunnel, "localhost").is_err());
+    assert!(resolve_wg_target_ip(&tunnel, "mosh.example").is_err());
+    // Disallowed IP outside AllowedIPs.
+    assert!(resolve_wg_target_ip(&tunnel, "8.8.8.8").is_err());
+    // IPv6 address without an IPv6 local interface address fails closed.
+    assert!(resolve_wg_target_ip(&tunnel, "[fd00:66::1]").is_err());
+    // Special IPs fail closed.
+    assert!(resolve_wg_target_ip(&tunnel, "0.0.0.0").is_err());
+    assert!(resolve_wg_target_ip(&tunnel, "224.0.0.1").is_err());
+    assert!(resolve_wg_target_ip(&tunnel, "255.255.255.255").is_err());
+}
+
+fn b64_encode(input: &[u8], pad: bool) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn direct_target_wireguard_runs_mosh_over_wg_pool_and_roams_on_wake() {
+    use std::sync::atomic::Ordering;
+    use thurm_remote::wireguard::{WgPool, WireGuardSpec};
+    use thurm_wg::{IpCidr, SecretKey, WgListenConfig, WgListenPeerConfig, WgServer};
+
+    let key = TestKey::new(12);
+    let server = ssh_server(&key);
+    let base = target(&server);
+    let server_port = base.port;
+
+    let srv_key = SecretKey::generate();
+    let srv_pub = srv_key.public_key();
+    let cli_key = SecretKey::generate();
+    let cli_pub = cli_key.public_key();
+    let psk = SecretKey::generate();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wg_listen_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let wg_server = Arc::new(
+        WgServer::listen(WgListenConfig {
+            private_key: srv_key,
+            addresses: vec!["10.66.77.1/24".parse::<IpCidr>().unwrap()],
+            listen_addr: wg_listen_addr,
+            mtu: 1280,
+            peers: vec![WgListenPeerConfig {
+                name: Some("direct-pool-peer".into()),
+                public_key: cli_pub,
+                preshared_key: Some(psk.clone()),
+                allowed_ips: vec!["10.66.77.2/32".parse::<IpCidr>().unwrap()],
+            }],
+        })
+        .expect("start WgServer"),
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let wg_srv_bridge = Arc::clone(&wg_server);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let bridge_thread = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut proxies = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok(listener) = wg_srv_bridge.bind_listener(2224) else {
+                break;
+            };
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            proxies.push(std::thread::spawn(move || {
+                let (mut wg_r, mut wg_w) = wg_stream.into_split();
+                let mut tcp_r = tcp.try_clone().unwrap();
+                let mut tcp_w = tcp;
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+                let _ = wg_w.shutdown();
+                let _ = up.join();
+            }));
+        }
+        for p in proxies {
+            let _ = p.join();
+        }
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("wg server bridge ready");
+
+    let profile_name = format!("direct-m2-pool-{}", std::process::id());
+    let spec = WireGuardSpec {
+        profile: Some(profile_name.clone()),
+        endpoint: Some(wg_listen_addr.to_string()),
+        server_public_key: Some(srv_pub.to_base64()),
+        private_key: Some(thurm_config::RedactedSecret::new(b64_encode(
+            cli_key.as_bytes(),
+            true,
+        ))),
+        preshared_key: Some(thurm_config::RedactedSecret::new(b64_encode(
+            psk.as_bytes(),
+            true,
+        ))),
+        address: Some("10.66.77.2/24".into()),
+        mtu: Some(1280),
+        persistent_keepalive_secs: Some(0),
+        allowed_ips: Some(vec!["10.66.77.1/32".into()]),
+        ..Default::default()
+    };
+    let pool_key = spec.pool_key(&spec.resolve().unwrap());
+
+    // Hostname in target.host must fail closed without OS DNS.
+    let bad_target = DirectTarget {
+        host: "not-an-ip.example".into(),
+        port: 2224,
+        user: base.user.clone(),
+        host_keys: base.host_keys.clone(),
+        mode: Mode::MoshOnly,
+        mosh_server: None,
+        mosh_ports: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: Some(false),
+        wireguard: Some(spec.clone()),
+    };
+    assert!(super::serve(bad_target, key.clone()).is_err());
+
+    // Live Mosh over DirectTarget.wireguard (WgPool) + wake() roaming to a replacement WgTunnel.
+    let mock_udp = wg_server.bind_udp().expect("bind mock wg server udp");
+    let mock_port = mock_udp.local_addr().unwrap().port();
+    let mock_handle = spawn_mock_wg_mosh_server(mock_udp, [0u8; 16]);
+    let live_script = write_temp_mosh_script("wg-pool-live", mock_port);
+
+    let t = DirectTarget {
+        host: "10.66.77.1".into(),
+        port: 2224,
+        user: base.user.clone(),
+        host_keys: base.host_keys.clone(),
+        mode: Mode::MoshOnly,
+        mosh_server: Some(live_script.path.clone()),
+        mosh_ports: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: Some(false),
+        wireguard: Some(spec),
+    };
+    let (stream, direct) = super::serve(t, key).unwrap();
+    let (tx, events) = mpsc::channel();
+    let client = Client::from_stream(
+        stream,
+        "ios-wg-pool-mosh",
+        false,
+        &[thurm_proto::CAP_MOBILE],
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    let app = App {
+        client,
+        events,
+        _direct: direct,
+    };
+    let pane = app.create();
+    let info = app.panes().into_iter().find(|p| p.id == pane).unwrap();
+    assert_eq!(info.program.unwrap().id, "mosh");
+    app.client.request(Request::Subscribe { pane }).unwrap();
+    app.wait_output(pane, "WG_MOSH_HELLO");
+
+    app.client
+        .request(Request::Input {
+            pane,
+            data: b"PING1".to_vec(),
+        })
+        .unwrap();
+    app.wait_output(pane, "PONG1");
+
+    let old_tunnel = app
+        ._direct
+        .inner
+        .wg_tunnel
+        .lock()
+        .clone()
+        .expect("initial wg_tunnel installed");
+
+    // Trigger wake_with: must NEVER invoke OS DNS resolver, must NEVER prematurely clear
+    // wg_tunnel to None before replacement connects, and must swap to a fresh WgTunnel via wake_wg.
+    let wake_handle = app
+        ._direct
+        .wake_with(
+            Arc::new(|_, _| panic!("OS DNS must never be called for DirectTarget.wireguard")),
+            WAKE_DNS_TIMEOUT,
+        )
+        .expect("DirectTarget.wireguard wake should spawn WgReconnect task");
+    assert!(
+        app._direct.inner.wg_tunnel.lock().is_some(),
+        "wg_tunnel must not be prematurely cleared to None while reconnecting"
+    );
+    let rt = app
+        ._direct
+        .inner
+        .mosh_rt
+        .lock()
+        .as_ref()
+        .unwrap()
+        .handle()
+        .clone();
+    rt.block_on(wake_handle).unwrap();
+
+    let new_tunnel = app
+        ._direct
+        .inner
+        .wg_tunnel
+        .lock()
+        .clone()
+        .expect("replacement wg_tunnel installed");
+    assert!(
+        !Arc::ptr_eq(&old_tunnel, &new_tunnel),
+        "Direct::wake() should swap to a replacement pooled WgTunnel"
+    );
+
+    app.client
+        .request(Request::Input {
+            pane,
+            data: b"PING2".to_vec(),
+        })
+        .unwrap();
+    app.wait_output(pane, "PONG2");
+
+    app.client
+        .request(Request::Input {
+            pane,
+            data: b"EXIT".to_vec(),
+        })
+        .unwrap();
+    app.wait("close", |ev| {
+        matches!(ev, Event::PaneClosed { pane: p } if p == pane).then_some(())
+    });
+
+    drop(app);
+    drop(old_tunnel);
+    drop(new_tunnel);
+    WgPool::shared().invalidate(&pool_key);
+    mock_handle.stop();
+    drop(live_script);
+
+    stop.store(true, Ordering::Release);
+    wg_server.shutdown();
+    drop(wg_server);
+    let _ = bridge_thread.join();
+}
+
+#[test]
+fn direct_serve_wg_talks_to_real_mosh_server_when_installed() {
+    use std::process::Command;
+
+    let Ok(out) = Command::new("mosh-server")
+        .args([
+            "new",
+            "-i",
+            "127.0.0.1",
+            "-c",
+            "256",
+            "-l",
+            "LANG=en_US.UTF-8",
+            "--",
+            "/bin/sh",
+        ])
+        .env("LANG", "en_US.UTF-8")
+        .output()
+    else {
+        eprintln!("no mosh-server here; skipped");
+        return;
+    };
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let connect = thurm_mosh::bootstrap::parse_connect(&text)
+        .unwrap_or_else(|| panic!("no MOSH CONNECT in: {text}"))
+        .unwrap();
+    let real_port = connect.port;
+    let key_b64 = b64_encode(&connect.key, false);
+    struct PidKillGuard(Option<u32>);
+    impl Drop for PidKillGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+        }
+    }
+    let _mosh_pid_guard = PidKillGuard(connect.pid);
+
+    let key = TestKey::new(13);
+    let server = ssh_server(&key);
+    let base = target(&server);
+    let server_port = base.port;
+
+    let (peer_a, peer_b) = thurm_wg::testing::make_peer_pair(1280);
+    let peer_a = Arc::new(peer_a);
+    let peer_b = Arc::new(peer_b);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let peer_b_srv = Arc::clone(&peer_b);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let bridge_thread = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut proxies = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok(listener) = peer_b_srv.bind_listener(2225) else {
+                break;
+            };
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            proxies.push(std::thread::spawn(move || {
+                let (mut wg_r, mut wg_w) = wg_stream.into_split();
+                let mut tcp_r = tcp.try_clone().unwrap();
+                let mut tcp_w = tcp;
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+                let _ = wg_w.shutdown();
+                let _ = up.join();
+            }));
+        }
+        for p in proxies {
+            let _ = p.join();
+        }
+    });
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Bridge peer_b WgUdpSocket <-> real mosh-server on 127.0.0.1:real_port.
+    let wg_udp = peer_b.bind_udp().unwrap();
+    let wg_udp_port = wg_udp.local_addr().unwrap().port();
+    let stop_udp = Arc::clone(&stop);
+    let udp_bridge = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let real_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            real_udp
+                .connect(("127.0.0.1", real_port))
+                .await
+                .unwrap();
+            let mut wg_buf = [0u8; 4096];
+            let mut os_buf = [0u8; 4096];
+            let mut client_wg_addr: Option<SocketAddr> = None;
+            while !stop_udp.load(Ordering::Acquire) {
+                tokio::select! {
+                    r = wg_udp.recv_from(&mut wg_buf) => match r {
+                        Ok((n, src)) => {
+                            client_wg_addr = Some(src);
+                            let _ = real_udp.send(&wg_buf[..n]).await;
+                        }
+                        Err(_) => break,
+                    },
+                    r = real_udp.recv(&mut os_buf) => match r {
+                        Ok(n) => {
+                            if let Some(dst) = client_wg_addr {
+                                let _ = wg_udp.send_to(&os_buf[..n], dst).await;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        });
+    });
+
+    let dir = std::env::temp_dir();
+    let script_path = dir
+        .join(format!("thurm-direct-wg-real-{}.sh", std::process::id()))
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(
+        &script_path,
+        format!("#!/bin/sh\necho 'MOSH CONNECT {wg_udp_port} {key_b64}'\n"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _script_cleanup = TempScript {
+        path: script_path.clone(),
+    };
+
+    let t = DirectTarget {
+        host: "10.66.66.1".into(),
+        port: 2225,
+        user: base.user,
+        host_keys: base.host_keys,
+        mode: Mode::MoshOnly,
+        mosh_server: Some(script_path),
+        mosh_ports: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: Some(false),
+        wireguard: None,
+    };
+    let (stream, direct) = super::serve_wg(Arc::clone(&peer_a), t, key).unwrap();
+    let (tx, events) = mpsc::channel();
+    let client = Client::from_stream(
+        stream,
+        "ios-wg-real-mosh",
+        false,
+        &[thurm_proto::CAP_MOBILE],
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    let app = App {
+        client,
+        events,
+        _direct: direct,
+    };
+    let pane = app.create();
+    let info = app.panes().into_iter().find(|p| p.id == pane).unwrap();
+    assert_eq!(info.program.unwrap().id, "mosh");
+    app.client.request(Request::Subscribe { pane }).unwrap();
+    app.client
+        .request(Request::Input {
+            pane,
+            data: b"printf 'wg-real-%d\\n' 42\r".to_vec(),
+        })
+        .unwrap();
+    app.wait_output(pane, "wg-real-42");
+
+    let wake_handle = app
+        ._direct
+        .wake_with(
+            Arc::new(|_, _| panic!("OS DNS must never run")),
+            WAKE_DNS_TIMEOUT,
+        )
+        .unwrap();
+    let rt = app
+        ._direct
+        .inner
+        .mosh_rt
+        .lock()
+        .as_ref()
+        .unwrap()
+        .handle()
+        .clone();
+    rt.block_on(wake_handle).unwrap();
+    app.client
+        .request(Request::Input {
+            pane,
+            data: b"echo wg-after-wake\r".to_vec(),
+        })
+        .unwrap();
+    app.wait_output(pane, "wg-after-wake");
+
+    app.client
+        .request(Request::Input {
+            pane,
+            data: b"exit\r".to_vec(),
+        })
+        .unwrap();
+    app.wait("close", |ev| {
+        matches!(ev, Event::PaneClosed { pane: p } if p == pane).then_some(())
+    });
+
+    drop(app);
+    stop.store(true, Ordering::Release);
+    peer_b.shutdown();
+    drop(peer_a);
+    drop(peer_b);
+    let _ = udp_bridge.join();
+    let _ = bridge_thread.join();
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn direct_socket_sets_so_nosigpipe() {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd;
+
+    const SOL_SOCKET: c_int = 0xffff;
+    const SO_NOSIGPIPE: c_int = 0x1022;
+    unsafe extern "C" {
+        fn getsockopt(
+            socket: c_int,
+            level: c_int,
+            option_name: c_int,
+            option_value: *mut c_void,
+            option_len: *mut u32,
+        ) -> c_int;
+    }
+
+    let key = TestKey::new(1);
+    let server = ssh_server(&key);
+    let (stream, _direct) = super::serve(direct_target(&server, Mode::Ssh), key).unwrap();
+
+    let mut val: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            (&mut val as *mut c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "getsockopt(SO_NOSIGPIPE) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_ne!(val, 0, "direct transport socket must set SO_NOSIGPIPE");
 }

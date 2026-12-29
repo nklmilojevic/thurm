@@ -201,9 +201,12 @@ final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
         let matches = Self.matching(sm.workspacesByRecency, query: search.stringValue)
         for (ws, shortcut) in matches {
+            let badge = (shortcut.isEmpty && ws.isRemote && Core.shared.isDirectHost(ws.host))
+                ? "direct"
+                : shortcut
             row(ws.name,
                 symbol: ws.id == current ? "checkmark" : ws.isRemote ? sm.config.hostSymbol(for: ws.host) : "rectangle.stack",
-                shortcut: shortcut, current: ws.id == current) { [weak targetWindow] in
+                shortcut: badge, current: ws.id == current) { [weak targetWindow] in
                 guard let workspace = sm.workspace(ws.id) else { return }
                 if let c = targetWindow?.windowController as? TerminalWindowController, !c.isClosed {
                     sm.switchWorkspace(in: c, to: workspace)
@@ -211,7 +214,12 @@ final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                     sm.openWorkspaceInNewWindow(workspace)
                 }
             }
-            rows.last?.toolTip = ws.isRemote ? "\(ws.name) · \(ws.host)" : ws.name
+            if ws.isRemote {
+                let kind = Core.shared.isDirectHost(ws.host) ? "direct · \(Remotes.shared.phaseLabel(ws.host))" : Remotes.shared.phaseLabel(ws.host)
+                rows.last?.toolTip = "\(ws.name) · \(ws.host) (\(kind))"
+            } else {
+                rows.last?.toolTip = ws.name
+            }
         }
         if matches.isEmpty {
             let empty = NSTextField(labelWithString: "No matching workspaces")
@@ -229,6 +237,25 @@ final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         row("Add Remote Host…", symbol: "globe") {
             RemoteHosts.shared.show()
             RemoteHosts.shared.sheet = .add
+        }
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matchingRemoteHosts = sm.config.remoteNames.filter { host in
+            query.isEmpty || host.localizedCaseInsensitiveContains(query)
+                || (Core.shared.isDirectHost(host) && "direct".localizedCaseInsensitiveContains(query))
+        }
+        if !matchingRemoteHosts.isEmpty {
+            separator()
+            for host in matchingRemoteHosts {
+                let phase = Remotes.shared.phaseLabel(host)
+                let isDirect = Core.shared.isDirectHost(host)
+                let badge = isDirect ? "direct · \(phase)" : phase
+                row("New Workspace on \(host)",
+                    symbol: sm.config.hostSymbol(for: host),
+                    shortcut: badge) {
+                    sm.newWorkspace(host: host)
+                }
+                rows.last?.toolTip = isDirect ? "\(host) (Direct SSH/Mosh · \(phase))" : "\(host) (\(phase))"
+            }
         }
         if let id = current, let ws = sm.workspace(id) {
             separator()

@@ -232,6 +232,26 @@ final class GlyphCache: MacOSMainActor {
     private let makeColorAtlas: (MTLDevice) -> GlyphAtlas?
     private let makeContext: ContextFactory
 
+    /// Fraction of font pixel size used as the outline stroke width on non-macOS Apple platforms
+    /// (iOS/iPadOS), where CoreGraphics ignores `setShouldSmoothFonts` on `alphaOnly` bitmaps.
+    ///
+    /// At `strength = 0.5` (`0.018 × em`), a 12 pt @ 3× glyph (36 px) gets a ~0.65 px stroke,
+    /// closely matching macOS CoreText's default full font smoothing coverage. Spans `0.8%` (`0`)
+    /// to `2.8%` (`1`) so thickening can be dialed lighter or heavier.
+    nonisolated static func strokeWidthFraction(forThicken strength: CGFloat) -> CGFloat {
+        let finite = strength.isNaN ? 0 : strength
+        let clamped = min(1, max(0, finite))
+        return 0.008 + 0.020 * clamped
+    }
+
+    /// Outline stroke width in device pixels for iOS geometric thickening (`0` when off).
+    nonisolated static func strokeWidthPixels(for font: CTFont, thicken: CGFloat?) -> CGFloat {
+        guard let thicken, !thicken.isNaN else { return 0 }
+        let pixelSize = CTFontGetSize(font)
+        guard pixelSize.isFinite, pixelSize > 0 else { return 0 }
+        return pixelSize * strokeWidthFraction(forThicken: thicken)
+    }
+
     convenience init?(device: MTLDevice, thicken: CGFloat?) {
         guard let g = GlyphAtlas(device: device, pixelFormat: .r8Unorm, bytesPerPixel: 1) else {
             return nil
@@ -346,8 +366,14 @@ final class GlyphCache: MacOSMainActor {
             let y = cellBottom + (CGFloat(box.height) - h) / 2
             target = CGRect(x: x, y: y, width: w, height: h)
         }
+        #if os(macOS)
         // Smoothing can grow a glyph by a pixel on every side.
         let pad = thicken != nil && !isColor ? 2 : 1
+        #else
+        let strokePx = !isColor ? Self.strokeWidthPixels(for: font, thicken: thicken) : 0
+        // Outline stroke expands outward by half its width on every side.
+        let pad = strokePx > 0 ? max(2, Int(ceil(strokePx * 0.5)) + 1) : 1
+        #endif
         let left = Int(floor(target.minX)) - pad
         let bottom = Int(floor(target.minY)) - pad
         let w = Int(ceil(target.maxX)) - left + pad
@@ -376,10 +402,25 @@ final class GlyphCache: MacOSMainActor {
             ctx.setAllowsFontSubpixelPositioning(false)
             ctx.setShouldSubpixelPositionFonts(false)
             if !isColor {
+                #if os(macOS)
                 // "Thicken": CoreText font smoothing; the fill gray sets its strength.
                 ctx.setAllowsFontSmoothing(thicken != nil)
                 ctx.setShouldSmoothFonts(thicken != nil)
                 ctx.setFillColor(gray: thicken ?? 1, alpha: 1)
+                #else
+                // iOS CoreGraphics ignores font smoothing on alpha-only bitmaps; thicken by
+                // stroking the glyph outline slightly in device-pixel space.
+                ctx.setAllowsFontSmoothing(false)
+                ctx.setShouldSmoothFonts(false)
+                ctx.setFillColor(gray: 1, alpha: 1)
+                if strokePx > 0, scale.isFinite, scale > 1e-4 {
+                    ctx.setTextDrawingMode(.fillStroke)
+                    ctx.setStrokeColor(gray: 1, alpha: 1)
+                    ctx.setLineWidth(strokePx / scale)
+                    ctx.setLineJoin(.round)
+                    ctx.setLineCap(.round)
+                }
+                #endif
             }
             // Map the glyph's own bounds onto the target rectangle.
             ctx.translateBy(x: target.minX - CGFloat(left), y: target.minY - CGFloat(bottom))

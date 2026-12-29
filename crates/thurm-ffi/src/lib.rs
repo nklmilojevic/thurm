@@ -2,10 +2,12 @@
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
+mod iroh;
 #[cfg(feature = "mobile")]
 mod mobile;
 #[cfg(feature = "mobile")]
 mod mobile_forwards;
+mod pair;
 #[cfg(feature = "desktop")]
 mod remote;
 mod transfer;
@@ -20,12 +22,16 @@ use std::time::{Duration, Instant};
 use ::thurm_client::{Client, ClientError, ConnectOptions};
 use parking_lot::{ArcMutexGuard, Condvar, Mutex, RawMutex};
 use thurm_proto::{
-    Event, Frame, ImagePlacement, Key, KeyAction, KeyEvent, MouseButton, MouseEvent, MouseKind,
-    NamedKey, PaneId, PaneSize, Request, Response,
+    Event, Frame, GitDiffScope, ImagePlacement, Key, KeyAction, KeyEvent, MouseButton, MouseEvent,
+    MouseKind, NamedKey, PaneId, PaneSize, PermissionAction, Request, Response,
 };
 use thurm_term::keys::{StandaloneKeyEncoder, key_mode};
 use thurm_term::vt::CompressOutcome;
-use thurm_term::{ClientView, EngineConfig, MouseOutcome, TermEvent, Terminal};
+use thurm_term::{
+    BlockFailureContext, BlockPhase, ClientView, CommandBlockView, CopyModeSnapshot, CopyOutcome,
+    CopySelectionKind, EngineConfig, MAX_BLOCK_EXTRACT_BYTES, MouseOutcome, PendingKey, TermEvent,
+    Terminal,
+};
 
 pub type thurm_event_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
 pub type thurm_frame_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, pane: u64)>;
@@ -39,6 +45,17 @@ pub type thurm_clipboard_chunk_cb = Option<
         len: usize,
         eof: bool,
         err: *const c_char,
+    ),
+>;
+pub type thurm_agent_media_chunk_cb = Option<
+    unsafe extern "C" fn(
+        mime: *const c_char,
+        data: *const u8,
+        data_len: usize,
+        total_len: u64,
+        eof: bool,
+        err: *const c_char,
+        ctx: *mut c_void,
     ),
 >;
 
@@ -84,6 +101,7 @@ pub struct thurm_grid_info {
     pub scroll_hint_left: u16,
     pub scroll_hint_right: u16,
     pub scroll_hint_delta: i16,
+    pub blocks_generation: u64,
 }
 
 #[repr(C)]
@@ -130,6 +148,27 @@ pub struct thurm_mouse_event {
     pub y: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublishedTermState {
+    local_id: u64,
+    term_gen: u64,
+    term_blocks_gen: u64,
+    display_offset: usize,
+    alt_screen: bool,
+}
+
+impl PublishedTermState {
+    fn capture(local_id: u64, term: &Terminal) -> Self {
+        Self {
+            local_id,
+            term_gen: term.generation(),
+            term_blocks_gen: term.blocks_generation(),
+            display_offset: term.display_offset(),
+            alt_screen: term.is_alt_screen(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Grid {
     info: thurm_grid_info,
@@ -143,6 +182,14 @@ struct Grid {
     /// History line above the viewport (smooth scrolling); empty when there is none.
     peek: Vec<thurm_cell>,
     peek_clusters: HashMap<u16, CString>,
+    /// Terminal state identity matching the currently published grid snapshot.
+    last_published_term_state: Option<PublishedTermState>,
+    /// Last `(local_entry_id, term_blocks_generation)` observed while `!in_sync()`.
+    last_blocks_source: Option<(u64, u64)>,
+    /// Last `(local_entry_id, term_blocks_generation, display_offset, alt_screen)` whose
+    /// paired command-block JSON was captured alongside a published grid snapshot.
+    last_captured_blocks_key: Option<(u64, u64, usize, bool)>,
+    last_captured_flow_key: Option<(u64, u64, usize, bool)>,
 }
 
 /// Moves the rows of a `cols`×`rows` grid down by `shift` (up when negative), in place.
@@ -338,6 +385,7 @@ struct ImageSlot {
 }
 
 static IMAGE_SERIAL: AtomicU64 = AtomicU64::new(1);
+static LOCAL_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 type ImageKey = (PaneId, u32);
 
@@ -440,6 +488,7 @@ fn try_reserve_warm_bytes(counter: &AtomicUsize, add: usize, max_total: usize) -
 /// Per-pane local state with atomic keystroke mode cache and standalone encoder so `thurm_key`
 /// never contends with output parsing or snapshot locks in steady state.
 struct LocalEntry {
+    id: u64,
     key_state: AtomicU32,
     key_enc: Mutex<StandaloneKeyEncoder>,
     pane: Mutex<Option<LocalPane>>,
@@ -454,6 +503,7 @@ impl LocalEntry {
         let state = local.term.key_state_bits();
         let activity = local.term.compression_activity();
         Arc::new(Self {
+            id: LOCAL_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
             key_state: AtomicU32::new(state),
             key_enc: Mutex::new(StandaloneKeyEncoder::new()),
             pane: Mutex::new(Some(local)),
@@ -662,7 +712,14 @@ impl Subscriptions {
             let was_subscribed = self.subscribed.remove(&old);
             shared.pending_replays.lock().remove(&old);
             shared.pending_replays_cv.notify_all();
-            if let Some(old_entry) = shared.locals.lock().remove(&old) {
+            let old_entry = {
+                let mut locals = shared.locals.lock();
+                let removed = locals.remove(&old);
+                shared.published_blocks.lock().remove(&old);
+                shared.published_flow.lock().remove(&old);
+                removed
+            };
+            if let Some(old_entry) = old_entry {
                 old_entry.cancel_warm(&shared.warm_queued_bytes);
             }
             shared.retained_pending.lock().remove(&old);
@@ -715,9 +772,107 @@ struct PendingReplay {
     overflowed: bool,
 }
 
+#[derive(Clone, Debug)]
+enum PublishedBlocksPayload {
+    Static(Arc<String>),
+    /// Pre-serialized JSON array split around the running block's `"duration_ms":` value
+    /// (`prefix + duration_ms + suffix`) so both key-change warm-resubscribes and 1 Hz elapsed
+    /// refreshes splice a fresh live duration in O(1) without re-collecting or re-serializing
+    /// the entire block list. `last_served_duration_ms` ratchets monotonically so returning to a
+    /// warm pane during a synchronized-update hold never jumps the timer backward.
+    WithRunning {
+        prefix: Arc<String>,
+        suffix: Arc<String>,
+        block_id: u64,
+        last_served_duration_ms: Arc<AtomicU64>,
+    },
+}
+
+impl PublishedBlocksPayload {
+    fn from_blocks(blocks: &[CommandBlockView]) -> Self {
+        if let Some((last, init)) = blocks.split_last()
+            && last.phase == BlockPhase::Running
+            && let Some(captured_duration_ms) = last.duration_ms
+            && let serde_json::Value::Object(mut obj) = command_block_view_json(last)
+        {
+            obj.remove("duration_ms");
+            let mut last_without_dur = serde_json::Value::Object(obj).to_string();
+            if last_without_dur.pop() == Some('}') {
+                let mut prefix = String::from("[");
+                for (i, b) in init.iter().enumerate() {
+                    if i > 0 {
+                        prefix.push(',');
+                    }
+                    prefix.push_str(&command_block_view_json(b).to_string());
+                }
+                if !init.is_empty() {
+                    prefix.push(',');
+                }
+                prefix.push_str(&last_without_dur);
+                prefix.push_str(",\"duration_ms\":");
+                return Self::WithRunning {
+                    prefix: Arc::new(prefix),
+                    suffix: Arc::new("}]".to_owned()),
+                    block_id: last.id,
+                    last_served_duration_ms: Arc::new(AtomicU64::new(captured_duration_ms)),
+                };
+            }
+        }
+        let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
+        Self::Static(Arc::new(serde_json::Value::Array(arr).to_string()))
+    }
+
+    fn render(&self, live_running: Option<(u64, u64)>) -> String {
+        match self {
+            Self::Static(json) => json.as_str().to_owned(),
+            Self::WithRunning {
+                prefix,
+                suffix,
+                block_id,
+                last_served_duration_ms,
+            } => {
+                let dur = match live_running {
+                    Some((live_id, live_dur)) if live_id == *block_id => {
+                        let prev = last_served_duration_ms.fetch_max(live_dur, Ordering::AcqRel);
+                        prev.max(live_dur)
+                    }
+                    _ => last_served_duration_ms.load(Ordering::Acquire),
+                };
+                format!("{prefix}{dur}{suffix}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PublishedBlocksState {
+    local_id: u64,
+    term_blocks_gen: u64,
+    display_offset: usize,
+    grid_blocks_gen: u64,
+    alt_screen: bool,
+    sync_held: bool,
+    payload: Option<PublishedBlocksPayload>,
+}
+
+#[derive(Clone, Debug)]
+struct PublishedFlowState {
+    token: u64,
+    local_id: u64,
+    term_flow_gen: u64,
+    display_offset: usize,
+    alt_screen: bool,
+    json: Option<Arc<str>>,
+}
+
 struct Shared {
     pub(crate) id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
+    published_blocks: Mutex<HashMap<PaneId, PublishedBlocksState>>,
+    blocks_capture_toggle_mu: Mutex<()>,
+    blocks_capture_enabled: AtomicBool,
+    published_flow: Mutex<HashMap<PaneId, PublishedFlowState>>,
+    next_flow_token: AtomicU64,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
@@ -743,6 +898,11 @@ impl Default for Shared {
         Self {
             id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             grids: Default::default(),
+            published_blocks: Default::default(),
+            blocks_capture_toggle_mu: Mutex::new(()),
+            blocks_capture_enabled: AtomicBool::new(true),
+            published_flow: Default::default(),
+            next_flow_token: AtomicU64::new(1),
             locked: Default::default(),
             images: Default::default(),
             locked_images: Default::default(),
@@ -804,7 +964,13 @@ impl Shared {
     /// `RETAINED_PANES` across `Shared`/`LocalEntry` locks, and is a no-op when no panes were
     /// attached (preserving Happy-Eyeballs loser disconnects).
     fn stash_retained(&self) {
-        let mut entries: Vec<(PaneId, Arc<LocalEntry>)> = self.locals.lock().drain().collect();
+        let mut entries: Vec<(PaneId, Arc<LocalEntry>)> = {
+            let mut locals = self.locals.lock();
+            let drained = locals.drain().collect();
+            self.published_blocks.lock().clear();
+            self.published_flow.lock().clear();
+            drained
+        };
         entries.extend(self.retained_pending.lock().drain());
         if entries.is_empty() {
             return;
@@ -908,8 +1074,10 @@ pub struct thurm_client {
     ctx: Arc<CallbackCtx>,
     /// Transport-agnostic opener for secondary streams (`StreamOpen` / transfers / forwards).
     opener: Option<Arc<dyn ::thurm_client::stream::StreamOpener>>,
-    /// What carries the connection when it is not a plain socket (the iOS app's ssh session);
-    /// dropped after `client`.
+    #[cfg(feature = "desktop")]
+    direct_host_name: Option<String>,
+    /// What carries the connection when it is not a plain socket (the SSH/Mosh `Direct` server
+    /// or iOS SSH/tailnet session); dropped after `client`.
     _transport: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -919,6 +1087,10 @@ impl Drop for thurm_client {
         self.shared.stash_retained();
         warm_worker().cancel_client(self.shared.id);
         sync_timer_worker().cancel_client(self.shared.id);
+        #[cfg(feature = "desktop")]
+        if let Some(name) = self.direct_host_name.take() {
+            remote::direct_disconnected(&name, self.shared.id);
+        }
     }
 }
 
@@ -987,8 +1159,95 @@ pub(crate) fn into_c(s: String) -> *mut c_char {
         .into_raw()
 }
 
+pub(crate) fn direct_failure_json(
+    kind: &str,
+    message: impl std::fmt::Display,
+    fingerprint: Option<&str>,
+    url: Option<&str>,
+) -> String {
+    let mut obj = serde_json::json!({
+        "kind": kind,
+        "message": message.to_string(),
+        "fingerprint": fingerprint,
+    });
+    if let Some(u) = url {
+        obj["url"] = serde_json::Value::String(u.to_owned());
+    }
+    obj.to_string()
+}
+
+pub(crate) fn map_direct_connect_error(e: &thurm_direct::DirectError) -> String {
+    let (kind, fingerprint, url) = match e {
+        thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k.as_str()), None),
+        thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k.as_str()), None),
+        thurm_direct::DirectError::UnsupportedHostCertificate
+        | thurm_direct::DirectError::UnsupportedHostKey(_) => ("unsupported_host_key", None, None),
+        thurm_direct::DirectError::KeyRejected => ("key_rejected", None, None),
+        thurm_direct::DirectError::PasswordRejected => ("password_rejected", None, None),
+        thurm_direct::DirectError::ImportedKeyRejected => ("imported_key_rejected", None, None),
+        thurm_direct::DirectError::PassphraseRequired => ("passphrase_required", None, None),
+        thurm_direct::DirectError::BadPassphrase => ("bad_passphrase", None, None),
+        thurm_direct::DirectError::UnsupportedKey(_) => ("unsupported_key", None, None),
+        thurm_direct::DirectError::InvalidKey(_) => ("invalid_key", None, None),
+        thurm_direct::DirectError::UnsafeAgentSocket(_) => ("unsafe_agent_socket", None, None),
+        thurm_direct::DirectError::AgentUnavailable(_) => ("agent_unavailable", None, None),
+        thurm_direct::DirectError::AuthCancelled => ("auth_cancelled", None, None),
+        thurm_direct::DirectError::AuthFailed(_) => ("auth_failed", None, None),
+        thurm_direct::DirectError::Failed(_) => ("failed", None, None),
+        thurm_direct::DirectError::TailscaleCheckRequired(u) => {
+            ("tailscale_check_required", None, Some(u.as_str()))
+        }
+    };
+    direct_failure_json(kind, e, fingerprint, url)
+}
+
 pub(crate) fn error_json(e: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": e.to_string() }).to_string()
+}
+
+/// Ignores `SIGPIPE` once per process when its disposition is still `SIG_DFL`, so broken
+/// pipes/sockets return `EPIPE` instead of killing host processes (like `Thurm.app` on macOS
+/// or iOS) without overriding an explicit handler installed by an embedding host.
+pub(crate) fn ignore_sigpipe() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `sigaction` with a null `act` pointer only queries the current disposition;
+            // installing `SIG_IGN` when it is `SIG_DFL` matches Rust's standard runtime default
+            // while preserving any host-installed handler.
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == libc::SIG_DFL
+                {
+                    libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                }
+            }
+        });
+    }
+}
+
+/// Opt-in flag for `thurm_connect_with_flags` and `thurm_connect_socket_with_flags`: advertises
+/// [`thurm_proto::CAP_PANE_UID`] so pane snapshots and undo replies carry non-reused pane UIDs.
+pub const THURM_CONNECT_FLAG_PANE_UID: u64 = 1 << 0;
+
+/// Opt-in flag for `thurm_connect_with_flags`, `thurm_connect_socket_with_flags`, and
+/// `thurm_direct_connect_host_with_flags`: advertises [`thurm_proto::CAP_AGENT_STATUS_SINCE`] so
+/// pane snapshots carry `status_since_ms`.
+pub const THURM_CONNECT_FLAG_AGENT_STATUS_SINCE: u64 = 1 << 1;
+
+pub(crate) const KNOWN_CONNECT_FLAGS: u64 =
+    THURM_CONNECT_FLAG_PANE_UID | THURM_CONNECT_FLAG_AGENT_STATUS_SINCE;
+
+fn validate_connect_flags(flags: u64, err: *mut *mut c_char) -> bool {
+    if flags & !KNOWN_CONNECT_FLAGS != 0 {
+        if !err.is_null() {
+            unsafe { *err = into_c(format!("unknown connect flags: {flags:#x}")) };
+        }
+        return false;
+    }
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -1000,11 +1259,42 @@ pub unsafe extern "C" fn thurm_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_connect_with_flags(daemon_path, client_name, 0, on_event, on_frame, ctx, err)
+    }
+}
+
+/// Like `thurm_connect`, with optional capability opt-in flags (`THURM_CONNECT_FLAG_*`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_connect_with_flags(
+    daemon_path: *const c_char,
+    client_name: *const c_char,
+    flags: u64,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    crate::ignore_sigpipe();
+    if !validate_connect_flags(flags, err) {
+        return std::ptr::null_mut();
+    }
     let socket = thurm_config::socket_path();
+    #[cfg(feature = "desktop")]
+    let caps: &[&str] = &[
+        thurm_proto::CAP_EXT_UI,
+        thurm_proto::CAP_EXT_FORWARDS,
+        thurm_proto::CAP_BROWSER,
+        thurm_proto::CAP_EXT_OPEN_APP,
+        thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+    ];
+    #[cfg(not(feature = "desktop"))]
+    let caps: &[&str] = &[thurm_proto::CAP_EXT_UI, thurm_proto::CAP_EXT_FORWARDS];
     unsafe {
         // This Mac's daemon only: what a remote host's plugins ask goes to its own users.
         connect_to(
-            &[thurm_proto::CAP_EXT_UI, thurm_proto::CAP_EXT_FORWARDS],
+            caps,
+            flags,
             socket,
             daemon_path,
             client_name,
@@ -1029,6 +1319,36 @@ pub unsafe extern "C" fn thurm_connect_socket(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_connect_socket_with_flags(
+            socket,
+            daemon_path,
+            client_name,
+            0,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like `thurm_connect_socket`, with optional capability opt-in flags (`THURM_CONNECT_FLAG_*`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_connect_socket_with_flags(
+    socket: *const c_char,
+    daemon_path: *const c_char,
+    client_name: *const c_char,
+    flags: u64,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    crate::ignore_sigpipe();
+    if !validate_connect_flags(flags, err) {
+        return std::ptr::null_mut();
+    }
     let Some(socket) = (unsafe { opt_str(socket) }) else {
         if !err.is_null() {
             unsafe { *err = into_c("no socket".into()) };
@@ -1039,6 +1359,7 @@ pub unsafe extern "C" fn thurm_connect_socket(
     unsafe {
         connect_to(
             remote_capabilities(),
+            flags,
             socket,
             daemon_path,
             client_name,
@@ -1054,9 +1375,10 @@ pub unsafe extern "C" fn thurm_connect_socket(
 
 /// What a remote connection says in `Hello` besides the build's capabilities. Both tailnet
 /// relays and desktop ssh tunnels (`-o Compression=no`) leave compression to the inner protocol
-/// (`CAP_DEFLATE`), the desktop app hears a remote host's ports to forward them, and
+/// (`CAP_DEFLATE`), the desktop app hears a remote host's ports to forward them,
 /// [`CAP_PASSIVE_UI`] marks the tunnel as a passive monitor that does not own layouts on the
-/// remote daemon.
+/// remote daemon, and [`CAP_REMOTE_EXT_UI`] opts in to running remote plugin actions and
+/// answering their UI prompts locally.
 fn remote_capabilities() -> &'static [&'static str] {
     #[cfg(feature = "desktop")]
     {
@@ -1064,7 +1386,12 @@ fn remote_capabilities() -> &'static [&'static str] {
             thurm_proto::CAP_DEFLATE,
             thurm_proto::CAP_DEFLATE_V2,
             thurm_proto::CAP_PORT_EVENTS,
+            thurm_proto::CAP_PORT_EVENTS_V2,
             thurm_proto::CAP_PASSIVE_UI,
+            thurm_proto::CAP_REMOTE_EXT_UI,
+            thurm_proto::CAP_BROWSER,
+            thurm_proto::CAP_EXT_OPEN_APP,
+            thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
         ]
     }
     #[cfg(not(feature = "desktop"))]
@@ -1076,6 +1403,7 @@ fn remote_capabilities() -> &'static [&'static str] {
 #[allow(clippy::too_many_arguments)]
 unsafe fn connect_to(
     capabilities: &[&str],
+    flags: u64,
     socket: std::path::PathBuf,
     daemon_path: *const c_char,
     client_name: *const c_char,
@@ -1092,6 +1420,12 @@ unsafe fn connect_to(
         .to_owned();
     let mut capabilities = capabilities.to_vec();
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
+    if flags & THURM_CONNECT_FLAG_PANE_UID != 0 {
+        capabilities.push(thurm_proto::CAP_PANE_UID);
+    }
+    if flags & THURM_CONNECT_FLAG_AGENT_STATUS_SINCE != 0 {
+        capabilities.push(thurm_proto::CAP_AGENT_STATUS_SINCE);
+    }
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
     capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
     let streams_on = socket.clone();
@@ -1153,6 +1487,95 @@ fn new_connection(
         Box<dyn FnOnce() + Send>,
     ) -> Result<(Arc<Client>, Transport), String>,
 ) -> Result<*mut thurm_client, String> {
+    new_connection_impl(on_event, on_frame, ctx, None, connect)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn new_direct_host_connection(
+    host_name: String,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    connect: impl FnOnce(
+        u64,
+        Box<dyn Fn(Event) + Send>,
+        Box<dyn FnOnce() + Send>,
+    ) -> Result<(Arc<Client>, Transport), String>,
+) -> Result<*mut thurm_client, String> {
+    let shared = Arc::new(Shared::default());
+    let conn_id = shared.id;
+    let ctx = CallbackCtx::new(ctx);
+    let events_shared = shared.clone();
+    let ev_ctx = ctx.clone();
+    let on_ev = move |ev: Event| {
+        let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_event(&events_shared, ev, on_event, on_frame, &ev_ctx)
+        }));
+        if handled.is_err() {
+            log::error!("an event from the daemon panicked the app's handler");
+        }
+    };
+    let disc_shared = shared.clone();
+    let disc_ctx = ctx.clone();
+    let disc_host = host_name.clone();
+    let on_disc = move || {
+        disc_shared.warm_cancelled.store(true, Ordering::Release);
+        disc_shared.subs.lock().clear();
+        disc_shared.pending_replays.lock().clear();
+        disc_shared.pending_replays_cv.notify_all();
+        disc_shared.pending_attach_chunks.lock().clear();
+        disc_shared.stash_retained();
+        warm_worker().cancel_client(disc_shared.id);
+        sync_timer_worker().cancel_client(disc_shared.id);
+        remote::direct_disconnected(&disc_host, disc_shared.id);
+        emit_json(on_event, &disc_ctx, "\"Disconnected\"");
+    };
+    let (client, transport) = match connect(conn_id, Box::new(on_ev), Box::new(on_disc)) {
+        Ok(pair) => pair,
+        Err(e) => {
+            ctx.detach();
+            return Err(e);
+        }
+    };
+    let _ = shared.client.set(Arc::downgrade(&client));
+    shared.delta_attach.store(
+        client.has_capability(thurm_proto::CAP_DELTA_ATTACH),
+        Ordering::Release,
+    );
+    let daemon_pid = client
+        .hello
+        .lock()
+        .as_ref()
+        .and_then(|r| match r {
+            Response::Hello { daemon_pid, .. } => Some(*daemon_pid),
+            _ => None,
+        })
+        .unwrap_or(0);
+    shared.daemon_pid.store(daemon_pid, Ordering::Release);
+    Ok(Box::into_raw(Box::new(thurm_client {
+        client,
+        shared,
+        on_event,
+        on_frame,
+        ctx,
+        opener: None,
+        direct_host_name: Some(host_name),
+        _transport: transport,
+    })))
+}
+
+fn new_connection_impl(
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    direct_host_name: Option<String>,
+    connect: impl FnOnce(
+        Box<dyn Fn(Event) + Send>,
+        Box<dyn FnOnce() + Send>,
+    ) -> Result<(Arc<Client>, Transport), String>,
+) -> Result<*mut thurm_client, String> {
+    #[cfg(not(feature = "desktop"))]
+    let _ = direct_host_name;
     let shared = Arc::new(Shared::default());
     let ctx = CallbackCtx::new(ctx);
     let events_shared = shared.clone();
@@ -1208,6 +1631,8 @@ fn new_connection(
         on_frame,
         ctx,
         opener: None,
+        #[cfg(feature = "desktop")]
+        direct_host_name,
         _transport: transport,
     })))
 }
@@ -1416,6 +1841,11 @@ fn clipboard_read_pool() -> &'static BoundedPool {
     POOL.get_or_init(|| BoundedPool::new("thurm-clip-read", 4, 64))
 }
 
+fn agent_media_read_pool() -> &'static BoundedPool {
+    static POOL: OnceLock<BoundedPool> = OnceLock::new();
+    POOL.get_or_init(|| BoundedPool::new("thurm-media-read", 4, 64))
+}
+
 fn request_async_pool() -> &'static BoundedPool {
     static POOL: OnceLock<BoundedPool> = OnceLock::new();
     POOL.get_or_init(|| BoundedPool::new("thurm-request", 16, 256))
@@ -1489,6 +1919,105 @@ pub unsafe extern "C" fn thurm_clipboard_read_chunk_async(
     }
 }
 
+const AGENT_MEDIA_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Asynchronously reads a raw byte chunk of an [`thurm_proto::AgentMediaRef`] attachment for
+/// `pane` by its 64-char SHA-256 hex `id`. `max_bytes == 0` defaults to
+/// [`thurm_proto::AGENT_MEDIA_CHUNK_DEFAULT`] (256 KiB) and clamps to
+/// [`thurm_proto::AGENT_MEDIA_CHUNK_MAX`] (960 KiB). Guarantees `cb` is invoked on every exit
+/// path (when `cb` is non-NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_read_agent_media_async(
+    client: *mut thurm_client,
+    pane: u64,
+    id: *const c_char,
+    offset: u64,
+    max_bytes: u32,
+    cb: thurm_agent_media_chunk_cb,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let reply_err = move |ctx: Ctx, msg: &str| {
+        let cstr = CString::new(msg.replace('\0', " "))
+            .unwrap_or_else(|_| CString::new("agent media read failed").expect("static"));
+        unsafe {
+            cb(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                false,
+                cstr.as_ptr(),
+                ctx.0,
+            )
+        };
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply_err(ctx, "not connected");
+    };
+    let Some(id) = (unsafe { opt_str(id) }).filter(|s| !s.is_empty()) else {
+        return reply_err(ctx, "invalid media id");
+    };
+    let id = id.to_owned();
+    if !c.client.has_capability(thurm_proto::CAP_AGENT_MEDIA) {
+        return reply_err(ctx, "daemon does not support agent-media");
+    }
+    let conn = c.client.clone();
+    let direct = direct_host(c);
+    let max_bytes = if max_bytes == 0 {
+        thurm_proto::AGENT_MEDIA_CHUNK_DEFAULT
+    } else {
+        max_bytes.min(thurm_proto::AGENT_MEDIA_CHUNK_MAX)
+    };
+    if let Err(e) = agent_media_read_pool().try_submit(move || {
+        if direct {
+            return reply_err(ctx, "not available on a host without Thurm");
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conn.request_timeout(
+                Request::ReadAgentMedia {
+                    pane,
+                    id,
+                    offset,
+                    max_bytes,
+                },
+                Some(AGENT_MEDIA_READ_TIMEOUT),
+            )
+        }));
+        match res {
+            Ok(Ok(Response::AgentMediaChunk(chunk))) => {
+                let Ok(c_mime) = CString::new(chunk.mime.replace('\0', " ")) else {
+                    return reply_err(ctx, "invalid media mime");
+                };
+                let ptr = if chunk.data.is_empty() {
+                    (&[] as &[u8]).as_ptr()
+                } else {
+                    chunk.data.as_ptr()
+                };
+                unsafe {
+                    cb(
+                        c_mime.as_ptr(),
+                        ptr,
+                        chunk.data.len(),
+                        chunk.total_bytes,
+                        chunk.eof,
+                        std::ptr::null(),
+                        ctx.0,
+                    )
+                };
+            }
+            Ok(Ok(other)) => reply_err(ctx, &format!("unexpected response {other:?}")),
+            Ok(Err(e)) => reply_err(ctx, &e.to_string()),
+            Err(_) => reply_err(ctx, "internal error reading agent media"),
+        }
+    }) {
+        reply_err(ctx, &e);
+    }
+}
+
 /// Asynchronous variant of [`thurm_write_temp_file`]: copies `name` and `data` synchronously
 /// before queuing so caller buffers can be freed on return, writes on a bounded worker pool,
 /// and invokes `cb` with `{"Text":"/path/..."}` or `{"error":"..."}` (or `timeout_ms` == 0
@@ -1522,10 +2051,12 @@ pub unsafe extern "C" fn thurm_write_temp_file_async(
     } else {
         timeout_ms
     };
+    let shared = c.shared.clone();
     let conn = c.client.clone();
     let direct = direct_host(c);
     if let Err(e) = write_temp_pool().try_submit(move || {
         let out = daemon_request(
+            &shared,
             &conn,
             Request::WriteTempFile { name, data },
             effective_timeout_ms,
@@ -2251,7 +2782,10 @@ fn evict_warm_overflow(shared: &Arc<Shared>, pane: PaneId, entry: &Arc<LocalEntr
     let removed = {
         let mut locals = shared.locals.lock();
         if locals.get(&pane).is_some_and(|cur| Arc::ptr_eq(cur, entry)) {
-            locals.remove(&pane)
+            let old = locals.remove(&pane);
+            shared.published_blocks.lock().remove(&pane);
+            shared.published_flow.lock().remove(&pane);
+            old
         } else {
             None
         }
@@ -2520,6 +3054,7 @@ fn apply_attach_inline(
     term.set_reads_media(false);
     term.replay(&state);
     let _ = term.drain_events();
+    let sync = term.sync_deadline();
     let local = LocalEntry::new(LocalPane {
         term,
         view: ClientView::new(),
@@ -2546,8 +3081,15 @@ fn apply_attach_inline(
         !is_warm
     };
     schedule_idle_compress(shared, pane, &local);
-    if should_fire {
-        fire_frame(on_frame, ctx, pane);
+    match sync {
+        Some(deadline) => {
+            schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone());
+        }
+        None => {
+            if should_fire {
+                fire_frame(on_frame, ctx, pane);
+            }
+        }
     }
 }
 
@@ -3051,35 +3593,68 @@ fn handle_event(
             sound,
             request,
         } => {
-            let mut obj = serde_json::json!({
-                "pane": pane,
-                "title": title,
-                "body": body,
-                "permission": permission,
-                "sound": sound,
+            emit_notify_json(
+                on_event,
+                ctx,
+                pane,
+                title,
+                body,
+                permission,
+                sound,
+                request,
+                false,
+                None,
+            );
+        }
+        Event::NotifyPromptV2 {
+            pane,
+            title,
+            body,
+            permission,
+            sound,
+            request,
+            escalated,
+            policy_rule,
+        } => {
+            emit_notify_json(
+                on_event,
+                ctx,
+                pane,
+                title,
+                body,
+                permission,
+                sound,
+                request,
+                escalated,
+                policy_rule,
+            );
+        }
+        Event::PortsChangedV2 {
+            pane,
+            ports,
+            complete,
+            initial,
+        } => {
+            let payload = serde_json::json!({
+                "PortsChanged": {
+                    "pane": pane,
+                    "ports": ports,
+                    "complete": complete,
+                    "initial": initial,
+                }
             });
-            if let Some(req) = request {
-                obj["request"] = serde_json::Value::String(req);
+            emit_json(on_event, ctx, &payload.to_string());
+        }
+        Event::EventDropped { count } => {
+            log::warn!("daemon dropped {count} outbound event(s)");
+            match serde_json::to_string(&Event::EventDropped { count }) {
+                Ok(json) => emit_json(on_event, ctx, &json),
+                Err(e) => log::warn!("cannot encode event: {e}"),
             }
-            let json = serde_json::json!({ "Notify": obj }).to_string();
-            emit_json(on_event, ctx, &json);
         }
         other => {
             if let Event::PaneClosed { pane } = &other {
-                shared.subs.lock().remove_pane(*pane);
-                shared.pending_replays.lock().remove(pane);
-                shared.pending_replays_cv.notify_all();
-                shared.pending_attach_chunks.lock().remove(pane);
-                shared.retained_pending.lock().remove(pane);
-                shared.grids.lock().remove(pane);
-                if let Some(old) = shared.locals.lock().remove(pane) {
-                    old.cancel_warm(&shared.warm_queued_bytes);
-                }
-                shared.images.lock().retain(|(p, _), _| p != pane);
-                sync_timer_worker().cancel_pane(shared.id, *pane);
-                let key = shared.retention_key.lock().clone();
-                let pid = shared.daemon_pid.load(Ordering::Acquire);
-                remove_retained_pane(key.as_deref(), pid, *pane);
+                evict_local_pane_cache(shared, *pane);
             }
             let reloaded =
                 matches!(other, Event::ConfigReloaded).then(|| shared.reload_engine(true));
@@ -3096,10 +3671,81 @@ fn handle_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_notify_json(
+    on_event: thurm_event_cb,
+    ctx: &CallbackCtx,
+    pane: PaneId,
+    title: String,
+    body: String,
+    permission: Option<u64>,
+    sound: Option<String>,
+    request: Option<String>,
+    escalated: bool,
+    policy_rule: Option<String>,
+) {
+    let mut obj = serde_json::json!({
+        "pane": pane,
+        "title": title,
+        "body": body,
+        "permission": permission,
+        "sound": sound,
+        "escalated": escalated,
+        "policy_rule": policy_rule,
+    });
+    if let Some(req) = request {
+        obj["request"] = serde_json::Value::String(req);
+    }
+    let json = serde_json::json!({ "Notify": obj }).to_string();
+    emit_json(on_event, ctx, &json);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_disconnect(client: *mut thurm_client) {
     if !client.is_null() {
         drop(unsafe { Box::from_raw(client) });
+    }
+}
+
+/// Disconnects `client` and, when backed by an in-process `Direct` host server, waits up to
+/// `timeout_ms` (clamped to 5000 ms) for creating panes, remote `kill`, SSH disconnect, and Mosh
+/// close datagrams to finish. Do not call from `@MainActor`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_disconnect_and_wait(client: *mut thurm_client, timeout_ms: u64) {
+    if client.is_null() {
+        return;
+    }
+    let mut boxed = unsafe { Box::from_raw(client) };
+    let transport = boxed._transport.take();
+    drop(boxed);
+    if let Some(direct) = transport
+        .as_ref()
+        .and_then(|t| t.downcast_ref::<thurm_direct::Direct>())
+    {
+        direct.shutdown_and_wait(Duration::from_millis(timeout_ms.min(5_000)));
+    }
+}
+
+/// Returns `true` when `client` is backed by an in-process `Direct` host (`thurm_direct_connect`
+/// or `thurm_direct_connect_host`), `false` otherwise (including when `client` is NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_is_direct_host(client: *const thurm_client) -> bool {
+    unsafe { client.as_ref() }.is_some_and(direct_host)
+}
+
+/// The network changed or the app came back to the foreground: a client backed by
+/// `thurm-direct` moves its mosh sessions to new sockets at once. Does nothing for other clients.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_direct_wake(client: *mut thurm_client) {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    if let Some(direct) = c
+        ._transport
+        .as_ref()
+        .and_then(|t| t.downcast_ref::<thurm_direct::Direct>())
+    {
+        direct.wake();
     }
 }
 
@@ -3138,18 +3784,15 @@ pub unsafe extern "C" fn thurm_request(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return into_c(error_json("null client"));
     };
-    let Some(json) = (unsafe { opt_str(json) }) else {
-        return into_c(error_json("invalid string"));
-    };
-    let req: Request = match serde_json::from_str(json) {
+    let req = match unsafe { parse_request(json, RequestCaps::from_client(&c.client)) } {
         Ok(r) => r,
-        Err(e) => return into_c(error_json(format!("bad request: {e}"))),
+        Err(e) => return into_c(e),
     };
     let req = match c.local_request(req) {
         Ok(resp) => return into_c(serde_json::to_string(&resp).unwrap_or_else(error_json)),
         Err(req) => req,
     };
-    let out = match c.client.request(req) {
+    let out = match execute_daemon_request(&c.shared, &c.client, req, None, direct_host(c)) {
         Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
         Err(e) => error_json(e),
     };
@@ -3166,7 +3809,7 @@ pub unsafe extern "C" fn thurm_request_timeout(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return into_c(error_json("null client"));
     };
-    let req = match unsafe { parse_request(json) } {
+    let req = match unsafe { parse_request(json, RequestCaps::from_client(&c.client)) } {
         Ok(r) => r,
         Err(e) => return into_c(e),
     };
@@ -3174,7 +3817,13 @@ pub unsafe extern "C" fn thurm_request_timeout(
         Ok(resp) => return into_c(serde_json::to_string(&resp).unwrap_or_else(error_json)),
         Err(req) => req,
     };
-    into_c(daemon_request(&c.client, req, timeout_ms, direct_host(c)))
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        req,
+        timeout_ms,
+        direct_host(c),
+    ))
 }
 
 /// Callback of [`thurm_request_async`]: the response JSON (freed with `thurm_string_free` by
@@ -3201,7 +3850,7 @@ pub unsafe extern "C" fn thurm_request_async(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return reply(ctx, error_json("null client"));
     };
-    let req = match unsafe { parse_request(json) } {
+    let req = match unsafe { parse_request(json, RequestCaps::from_client(&c.client)) } {
         Ok(r) => r,
         Err(e) => return reply(ctx, e),
     };
@@ -3210,9 +3859,34 @@ pub unsafe extern "C" fn thurm_request_async(
         Err(req) => req,
     };
     // The Arc keeps the connection alive for the request, whatever the caller does.
+    dispatch_daemon_request_async(c, req, timeout_ms, cb, ctx);
+}
+
+const DEFAULT_GIT_DIFF_TIMEOUT_MS: u64 = 12_000;
+
+fn dispatch_daemon_request_async(
+    c: &thurm_client,
+    req: Request,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: Ctx,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let shared = c.shared.clone();
     let conn = c.client.clone();
     let direct = direct_host(c);
-    let task = move || reply(ctx, daemon_request(&conn, req, timeout_ms, direct));
+    let task = move || {
+        let timeout = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
+        let out = match execute_daemon_request(&shared, &conn, req, timeout, direct) {
+            Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
+            Err(e) => error_json(e),
+        };
+        reply(ctx, out);
+    };
     // Unbounded requests (`timeout_ms == 0`) never pin a shared pool slot, and bounded requests
     // only take an immediately available pool worker (overflowing to a dedicated thread if all
     // pool workers are busy on a hung host) so slow peers can never starve healthy RPCs.
@@ -3236,31 +3910,569 @@ pub unsafe extern "C" fn thurm_request_async(
     }
 }
 
-unsafe fn parse_request(json: *const c_char) -> Result<Request, String> {
-    let json = unsafe { opt_str(json) }.ok_or_else(|| error_json("invalid string"))?;
-    serde_json::from_str(json).map_err(|e| error_json(format!("bad request: {e}")))
+struct SendPtr(*mut c_char);
+unsafe impl Send for SendPtr {}
+
+fn sync_from_async(launch: impl FnOnce(thurm_response_cb, *mut c_void)) -> *mut c_char {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<SendPtr>(1);
+    unsafe extern "C" fn sync_cb(ctx: *mut c_void, json: *mut c_char) {
+        let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::SyncSender<SendPtr>) };
+        let _ = tx.send(SendPtr(json));
+    }
+    let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+    launch(Some(sync_cb), ctx);
+    match rx.recv() {
+        Ok(SendPtr(ptr)) => ptr,
+        Err(_) => into_c(error_json("async request cancelled")),
+    }
 }
 
-/// Whether `c` is a host without Thurm (`thurm_direct_connect`), whose daemon is in the app.
-#[cfg(feature = "mobile")]
+#[derive(Clone, Copy, Default)]
+struct RequestCaps {
+    idempotency: bool,
+    undo_close: bool,
+    pending_prompt: bool,
+    permission_actions: bool,
+    agent_interrupt: bool,
+    git_diff: bool,
+    git_diff_scopes: bool,
+    agent_policy: bool,
+    nvim_open: bool,
+    #[cfg(feature = "desktop")]
+    program_resume_v2: bool,
+    tailnet_discover: bool,
+    host_book_sync: bool,
+    replay: bool,
+    share: bool,
+    presence: bool,
+    agent_launcher: bool,
+}
+
+impl RequestCaps {
+    fn from_client(client: &Client) -> Self {
+        Self {
+            idempotency: client.has_capability(thurm_proto::CAP_IDEMPOTENCY),
+            undo_close: client.has_capability(thurm_proto::CAP_UNDO_CLOSE),
+            pending_prompt: client.has_capability(thurm_proto::CAP_PENDING_PROMPT),
+            permission_actions: client.has_capability(thurm_proto::CAP_PERMISSION_ACTIONS),
+            agent_interrupt: client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT),
+            git_diff: client.has_capability(thurm_proto::CAP_GIT_DIFF),
+            git_diff_scopes: client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES),
+            agent_policy: client.has_capability(thurm_proto::CAP_AGENT_POLICY),
+            nvim_open: client.has_capability(thurm_proto::CAP_NVIM_OPEN),
+            #[cfg(feature = "desktop")]
+            program_resume_v2: client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2),
+            tailnet_discover: client.has_capability(thurm_proto::CAP_TAILNET_DISCOVER),
+            host_book_sync: client.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC),
+            replay: client.has_capability(thurm_proto::CAP_REPLAY),
+            share: client.has_capability(thurm_proto::CAP_SHARE),
+            presence: client.has_capability(thurm_proto::CAP_PRESENCE),
+            agent_launcher: client.has_capability(thurm_proto::CAP_AGENT_LAUNCHER),
+        }
+    }
+}
+
+fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
+    let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
+    match req {
+        Request::CreatePane(pane) => {
+            if let Ok(serde_json::Value::Object(mut root)) =
+                serde_json::from_str::<serde_json::Value>(json)
+                && let Some(serde_json::Value::Object(mut inner)) = root.remove("CreatePane")
+                && let Some(key_val) = inner.remove("idempotency_key")
+            {
+                return match key_val {
+                    serde_json::Value::Null => Ok(Request::CreatePane(pane)),
+                    serde_json::Value::String(key) => {
+                        thurm_proto::validate_idempotency_key(&key)
+                            .map_err(|e| format!("bad request: {e}"))?;
+                        if caps.idempotency {
+                            Ok(Request::CreatePaneIdempotent {
+                                pane,
+                                idempotency_key: Some(key),
+                            })
+                        } else {
+                            Ok(Request::CreatePane(pane))
+                        }
+                    }
+                    _ => Err(
+                        "bad request: CreatePane.idempotency_key must be a string or null".into(),
+                    ),
+                };
+            }
+            Ok(Request::CreatePane(pane))
+        }
+        Request::CreatePaneIdempotent {
+            pane,
+            idempotency_key,
+        } => {
+            if let Some(ref key) = idempotency_key {
+                thurm_proto::validate_idempotency_key(key)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            if caps.idempotency {
+                Ok(Request::CreatePaneIdempotent {
+                    pane,
+                    idempotency_key,
+                })
+            } else {
+                Ok(Request::CreatePane(pane))
+            }
+        }
+        Request::ClosePaneUndoable {
+            pane,
+            undoable_for_secs,
+        } => {
+            if caps.undo_close {
+                Ok(Request::ClosePaneUndoable {
+                    pane,
+                    undoable_for_secs,
+                })
+            } else {
+                Ok(Request::ClosePane { pane })
+            }
+        }
+        Request::ClosePanesUndoable {
+            panes,
+            undoable_for_secs,
+        } => {
+            if caps.undo_close {
+                Ok(Request::ClosePanesUndoable {
+                    panes,
+                    undoable_for_secs,
+                })
+            } else {
+                Err("this daemon does not support undo_close".into())
+            }
+        }
+        Request::UndoClose => {
+            if caps.undo_close {
+                Ok(Request::UndoClose)
+            } else {
+                Err("this daemon does not support undo_close".into())
+            }
+        }
+        Request::GetPendingPrompt { pane } => {
+            if caps.pending_prompt {
+                Ok(Request::GetPendingPrompt { pane })
+            } else {
+                Err("this daemon does not support pending-prompt inspection".into())
+            }
+        }
+        Request::AnswerPermissionWith {
+            pane,
+            prompt,
+            action,
+        } => {
+            if !caps.permission_actions {
+                return Err("this daemon does not support extended permission actions".into());
+            }
+            let action = match action {
+                PermissionAction::DenyWithReason { reason } => PermissionAction::DenyWithReason {
+                    reason: thurm_proto::sanitize_denial_reason(&reason)
+                        .map_err(|e| format!("bad request: {e}"))?,
+                },
+                other => other,
+            };
+            Ok(Request::AnswerPermissionWith {
+                pane,
+                prompt,
+                action,
+            })
+        }
+        Request::InterruptAgent { pane } => {
+            if caps.agent_interrupt {
+                Ok(Request::InterruptAgent { pane })
+            } else {
+                Err("this daemon does not support agent interrupt".into())
+            }
+        }
+        Request::GitDiff { pane } => {
+            if caps.git_diff {
+                Ok(Request::GitDiff { pane })
+            } else {
+                Err("this daemon does not support git-diff".into())
+            }
+        }
+        Request::GitDiffScoped { pane, scope } => {
+            if !caps.git_diff_scopes {
+                return Err("this daemon does not support scoped git diffs".into());
+            }
+            let scope = match scope {
+                GitDiffScope::Commit { rev } => GitDiffScope::Commit {
+                    rev: rev
+                        .as_deref()
+                        .map(thurm_proto::validate_commit_ref)
+                        .transpose()
+                        .map_err(str::to_owned)?
+                        .flatten(),
+                },
+                other => other,
+            };
+            Ok(Request::GitDiffScoped { pane, scope })
+        }
+        Request::GitCommits { pane, limit } => {
+            if caps.git_diff_scopes {
+                Ok(Request::GitCommits { pane, limit })
+            } else {
+                Err("this daemon does not support git commit history".into())
+            }
+        }
+        Request::GetPolicyAudit(query) => {
+            if caps.agent_policy {
+                Ok(Request::GetPolicyAudit(query))
+            } else {
+                Err("this daemon does not support agent policy auditing".into())
+            }
+        }
+        Request::ClearPolicyAudit => {
+            if caps.agent_policy {
+                Ok(Request::ClearPolicyAudit)
+            } else {
+                Err("this daemon does not support agent policy auditing".into())
+            }
+        }
+        Request::GetPendingPromptV2 { pane } => {
+            if caps.agent_policy {
+                Ok(Request::GetPendingPromptV2 { pane })
+            } else {
+                Err("this daemon does not support agent policy inspection".into())
+            }
+        }
+        Request::NvimSplit { pane, dir } => {
+            if caps.nvim_open {
+                Ok(Request::NvimSplit { pane, dir })
+            } else {
+                Err("this daemon does not support nvim-open".into())
+            }
+        }
+        Request::NvimOpen {
+            pane,
+            path,
+            line,
+            dir,
+            cwd,
+        } => {
+            if !caps.nvim_open {
+                return Err("this daemon does not support nvim-open".into());
+            }
+            thurm_proto::validate_nvim_open_path(&path).map_err(|e| format!("bad request: {e}"))?;
+            if line == Some(0) {
+                return Err("bad request: line must be >= 1".into());
+            }
+            if let Some(ref cwd) = cwd {
+                thurm_proto::validate_nvim_open_cwd(cwd)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            Ok(Request::NvimOpen {
+                pane,
+                path,
+                line,
+                dir,
+                cwd,
+            })
+        }
+        #[cfg(not(feature = "desktop"))]
+        Request::ResumeRecords { .. } | Request::ResumeRecordsV2 { .. } => {
+            Err("program resume inspection is only available on desktop".into())
+        }
+        #[cfg(feature = "desktop")]
+        Request::ResumeRecordsV2 { pane } => {
+            if caps.program_resume_v2 {
+                Ok(Request::ResumeRecordsV2 { pane })
+            } else {
+                Err("this daemon does not support program-resume-v2".into())
+            }
+        }
+        Request::TailnetDiscover(opts) => {
+            if caps.tailnet_discover {
+                Ok(Request::TailnetDiscover(opts))
+            } else {
+                Err("this daemon does not support tailnet peer discovery".into())
+            }
+        }
+        Request::HostBookGet => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookGet)
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookSyncPush(patch) => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookSyncPush(patch))
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookTrustWriter { writer } => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookTrustWriter { writer })
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookUntrustWriter { pubkey } => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookUntrustWriter { pubkey })
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookListWriters => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookListWriters)
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::ExportReplay { pane } => {
+            if caps.replay {
+                Ok(Request::ExportReplay { pane })
+            } else {
+                Err("this daemon does not support session replay export".into())
+            }
+        }
+        Request::RetiredManagedChat { .. } | Request::RetiredAgentHistory { .. } => {
+            Err("bad request: retired request".into())
+        }
+        Request::ListAgentLaunchOptions => {
+            if caps.agent_launcher {
+                Ok(Request::ListAgentLaunchOptions)
+            } else {
+                Err("this daemon does not support agent-launcher".into())
+            }
+        }
+        Request::LaunchAgentPane {
+            preset,
+            cwd,
+            inherit_cwd_from,
+            size,
+            model,
+            mode,
+            initial_prompt,
+            idempotency_key,
+        } => {
+            if !caps.agent_launcher {
+                return Err("this daemon does not support agent-launcher".into());
+            }
+            if let Some(ref m) = model {
+                thurm_proto::validate_agent_launch_model(m)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            let initial_prompt = match initial_prompt.as_deref() {
+                Some(p) => thurm_proto::sanitize_agent_initial_prompt(p)
+                    .map_err(|e| format!("bad request: {e}"))?,
+                None => None,
+            };
+            if let Some(ref key) = idempotency_key {
+                thurm_proto::validate_idempotency_key(key)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            Ok(Request::LaunchAgentPane {
+                preset,
+                cwd,
+                inherit_cwd_from,
+                size,
+                model,
+                mode,
+                initial_prompt,
+                idempotency_key,
+            })
+        }
+        Request::CreateShare {
+            scope,
+            mode,
+            ttl_secs,
+            label,
+        } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            let ttl_secs =
+                thurm_proto::validate_share_ttl(ttl_secs).map_err(|e| format!("bad request: {e}"))?;
+            let label = label
+                .as_deref()
+                .map(thurm_proto::validate_share_label)
+                .transpose()
+                .map_err(|e| format!("bad request: {e}"))?;
+            Ok(Request::CreateShare {
+                scope,
+                mode,
+                ttl_secs,
+                label,
+            })
+        }
+        Request::ListShares => {
+            if caps.share {
+                Ok(Request::ListShares)
+            } else {
+                Err("this daemon does not support pane sharing".into())
+            }
+        }
+        Request::RevokeShare { share_id } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            if let Some(ref id) = share_id {
+                thurm_proto::validate_share_id(id).map_err(|e| format!("bad request: {e}"))?;
+            }
+            Ok(Request::RevokeShare { share_id })
+        }
+        Request::AuthenticateShare { share_id, secret } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            thurm_proto::validate_share_id(&share_id).map_err(|e| format!("bad request: {e}"))?;
+            thurm_proto::validate_share_secret(&secret)
+                .map_err(|e| format!("bad request: {e}"))?;
+            Ok(Request::AuthenticateShare { share_id, secret })
+        }
+        Request::RequestShareControl { reason } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            let reason = reason
+                .as_deref()
+                .map(thurm_proto::validate_control_reason)
+                .transpose()
+                .map_err(|e| format!("bad request: {e}"))?;
+            Ok(Request::RequestShareControl { reason })
+        }
+        Request::AnswerShareControl { request_id, allow } => {
+            if caps.share {
+                Ok(Request::AnswerShareControl { request_id, allow })
+            } else {
+                Err("this daemon does not support pane sharing".into())
+            }
+        }
+        Request::ShareStatus => {
+            if caps.share {
+                Ok(Request::ShareStatus)
+            } else {
+                Err("this daemon does not support pane sharing".into())
+            }
+        }
+        Request::UpdatePresence { pane, col, row } => {
+            if caps.presence {
+                Ok(Request::UpdatePresence { pane, col, row })
+            } else {
+                Err("this daemon does not support presence cursors".into())
+            }
+        }
+        other => Ok(other),
+    }
+}
+
+unsafe fn parse_request(json: *const c_char, caps: RequestCaps) -> Result<Request, String> {
+    let json = unsafe { opt_str(json) }.ok_or_else(|| error_json("invalid string"))?;
+    parse_request_str(json, caps).map_err(error_json)
+}
+
+/// Whether `c` is a host without Thurm (`thurm_direct_connect` / `thurm_direct_connect_host`),
+/// whose daemon is in the app.
 fn direct_host(c: &thurm_client) -> bool {
     c._transport
         .as_ref()
         .is_some_and(|t| t.is::<thurm_direct::Direct>())
 }
 
-#[cfg(not(feature = "mobile"))]
-fn direct_host(_: &thurm_client) -> bool {
-    false
+fn evict_local_pane_cache(shared: &Shared, pane: PaneId) {
+    shared.subs.lock().remove_pane(pane);
+    shared.pending_replays.lock().remove(&pane);
+    shared.pending_replays_cv.notify_all();
+    shared.pending_attach_chunks.lock().remove(&pane);
+    shared.retained_pending.lock().remove(&pane);
+    shared.grids.lock().remove(&pane);
+    let old = {
+        let mut locals = shared.locals.lock();
+        let removed = locals.remove(&pane);
+        shared.published_blocks.lock().remove(&pane);
+        shared.published_flow.lock().remove(&pane);
+        removed
+    };
+    if let Some(old) = old {
+        old.cancel_warm(&shared.warm_queued_bytes);
+    }
+    shared.images.lock().retain(|(p, _), _| *p != pane);
+    sync_timer_worker().cancel_pane(shared.id, pane);
+    let key = shared.retention_key.lock().clone();
+    let pid = shared.daemon_pid.load(Ordering::Acquire);
+    remove_retained_pane(key.as_deref(), pid, pane);
 }
 
-fn daemon_request(client: &Client, req: Request, timeout_ms: u64, direct: bool) -> String {
-    let timeout = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
+fn undoable_panes_for_request(req: &Request) -> Vec<PaneId> {
+    match req {
+        Request::ClosePaneUndoable {
+            pane,
+            undoable_for_secs,
+        } if *undoable_for_secs > 0 => vec![*pane],
+        Request::ClosePanesUndoable {
+            panes,
+            undoable_for_secs,
+        } if *undoable_for_secs > 0 => panes.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn evict_undoable_close_caches(shared: &Shared, panes: &[PaneId]) {
+    for &pane in panes {
+        evict_local_pane_cache(shared, pane);
+    }
+}
+
+fn evict_restored_pane_caches(shared: &Shared, panes: &[thurm_proto::PaneInfo]) {
+    for info in panes {
+        evict_local_pane_cache(shared, info.id);
+    }
+}
+
+fn execute_daemon_request(
+    shared: &Shared,
+    client: &Client,
+    req: Request,
+    timeout: Option<std::time::Duration>,
+    direct: bool,
+) -> Result<Response, String> {
+    let doomed_undoable = undoable_panes_for_request(&req);
     match client.request_timeout(req, timeout) {
-        Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
-        Err(::thurm_client::ClientError::Timeout) if direct => {
-            error_json("the host did not answer in time")
+        Ok(resp) => {
+            if matches!(resp, Response::Ok) && !doomed_undoable.is_empty() {
+                evict_undoable_close_caches(shared, &doomed_undoable);
+            }
+            match &resp {
+                Response::UndoRestored { panes } => {
+                    evict_restored_pane_caches(shared, panes);
+                }
+                Response::UndoRestoredWithIdentity { panes } => {
+                    for ident in panes {
+                        evict_local_pane_cache(shared, ident.info.id);
+                    }
+                }
+                _ => {}
+            }
+            Ok(resp)
         }
+        Err(e) => {
+            if matches!(e, ::thurm_client::ClientError::Timeout) && direct {
+                Err("the host did not answer in time".into())
+            } else {
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
+fn daemon_request(
+    shared: &Shared,
+    client: &Client,
+    req: Request,
+    timeout_ms: u64,
+    direct: bool,
+) -> String {
+    let timeout = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
+    match execute_daemon_request(shared, client, req, timeout, direct) {
+        Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
         Err(e) => error_json(e),
     }
 }
@@ -3273,14 +4485,534 @@ pub unsafe extern "C" fn thurm_send(client: *mut thurm_client, json: *const c_ch
     let Some(json) = (unsafe { opt_str(json) }) else {
         return;
     };
-    match serde_json::from_str::<Request>(json) {
+    match parse_request_str(json, RequestCaps::from_client(&c.client)) {
         Ok(req) => {
             if let Err(req) = c.local_request(req) {
-                send_checked(&c.client, req);
+                let _ = send_checked(&c.client, req);
             }
         }
-        Err(e) => log::warn!("thurm_send: bad request: {e}"),
+        Err(e) => log::warn!("thurm_send: {e}"),
     }
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_UNDO_CLOSE`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_undo_close(client: *mut thurm_client) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    c.client.has_capability(thurm_proto::CAP_UNDO_CLOSE)
+}
+
+/// Closes `pane` undoably for up to `undoable_for_secs` seconds (clamped to
+/// [`thurm_proto::MAX_UNDOABLE_FOR_SECS`]), falling back to `ClosePane` when
+/// `undoable_for_secs == 0` or the daemon lacks `undo_close`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_close_pane_undoable(
+    client: *mut thurm_client,
+    pane: u64,
+    undoable_for_secs: u32,
+) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    let req = if undoable_for_secs > 0 && c.client.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
+        Request::ClosePaneUndoable {
+            pane,
+            undoable_for_secs: undoable_for_secs.min(thurm_proto::MAX_UNDOABLE_FOR_SECS),
+        }
+    } else {
+        Request::ClosePane { pane }
+    };
+    matches!(
+        execute_daemon_request(
+            &c.shared,
+            &c.client,
+            req,
+            Some(std::time::Duration::from_secs(10)),
+            direct_host(c),
+        ),
+        Ok(Response::Ok)
+    )
+}
+
+/// Atomically closes `count` panes (`1..=MAX_UNDO_GROUP_PANES`) undoably for up to
+/// `undoable_for_secs` seconds (clamped to `MAX_UNDOABLE_FOR_SECS`), falling back to
+/// individual `ClosePane` requests when `undoable_for_secs == 0` or the daemon lacks
+/// `undo_close`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_close_panes_undoable(
+    client: *mut thurm_client,
+    panes: *const u64,
+    count: usize,
+    undoable_for_secs: u32,
+) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    if count == 0 || count > thurm_proto::MAX_UNDO_GROUP_PANES || panes.is_null() {
+        return false;
+    }
+    let pane_ids = unsafe { std::slice::from_raw_parts(panes, count) }.to_vec();
+    let mut seen = std::collections::HashSet::with_capacity(pane_ids.len());
+    if !pane_ids.iter().all(|id| seen.insert(*id)) {
+        return false;
+    }
+    if undoable_for_secs > 0 && c.client.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
+        let secs = undoable_for_secs.min(thurm_proto::MAX_UNDOABLE_FOR_SECS);
+        matches!(
+            execute_daemon_request(
+                &c.shared,
+                &c.client,
+                Request::ClosePanesUndoable {
+                    panes: pane_ids,
+                    undoable_for_secs: secs,
+                },
+                Some(std::time::Duration::from_secs(10)),
+                direct_host(c),
+            ),
+            Ok(Response::Ok)
+        )
+    } else {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut all_ok = true;
+        for pane in pane_ids {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                all_ok = false;
+                break;
+            }
+            match c
+                .client
+                .request_timeout(Request::ClosePane { pane }, Some(remaining))
+            {
+                Ok(Response::Ok) => {}
+                Err(::thurm_client::ClientError::Timeout | ::thurm_client::ClientError::Disconnected) => {
+                    all_ok = false;
+                    break;
+                }
+                Ok(_) | Err(_) => {
+                    all_ok = false;
+                }
+            }
+        }
+        all_ok
+    }
+}
+
+/// Restores the most recent undoable close for this caller, returning a JSON array of
+/// restored [`thurm_proto::PaneInfo`] objects (freed with `thurm_string_free`) or `NULL`
+/// on empty/error/unsupported.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_undo_close(client: *mut thurm_client) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if !c.client.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
+        return std::ptr::null_mut();
+    }
+    match execute_daemon_request(
+        &c.shared,
+        &c.client,
+        Request::UndoClose,
+        Some(std::time::Duration::from_secs(10)),
+        direct_host(c),
+    ) {
+        Ok(Response::UndoRestored { panes }) if !panes.is_empty() => serde_json::to_string(&panes)
+            .ok()
+            .map(into_c)
+            .unwrap_or(std::ptr::null_mut()),
+        Ok(Response::UndoRestoredWithIdentity { panes }) if !panes.is_empty() => {
+            let infos: Vec<thurm_proto::PaneInfo> = panes.into_iter().map(|p| p.info).collect();
+            serde_json::to_string(&infos)
+                .ok()
+                .map(into_c)
+                .unwrap_or(std::ptr::null_mut())
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_PENDING_PROMPT`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_pending_prompt(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_PENDING_PROMPT))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_PERMISSION_ACTIONS`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_permission_actions(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_PERMISSION_ACTIONS))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_AGENT_INTERRUPT`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_agent_interrupt(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT))
+}
+
+/// Fetches pending permission prompt metadata (including verbatim request when available) for
+/// `pane`. Synchronous helper waiting up to 10s; returns heap-allocated JSON or `NULL` on NULL
+/// `client`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_get_pending_prompt(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if !c.client.has_capability(thurm_proto::CAP_PENDING_PROMPT) {
+        return into_c(error_json(
+            "this daemon does not support pending-prompt inspection",
+        ));
+    }
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        Request::GetPendingPrompt { pane },
+        10_000,
+        direct_host(c),
+    ))
+}
+
+/// Answers permission `prompt` in `pane` with `action` (`"allow_once"`, `"allow_for_session"`,
+/// `"deny"`, or `"deny_with_reason"`). Synchronous helper waiting up to 10s; returns
+/// heap-allocated JSON or `NULL` on NULL `client`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_answer_permission_with(
+    client: *mut thurm_client,
+    pane: u64,
+    prompt: u64,
+    action: *const c_char,
+    reason: *const c_char,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let parsed_action = match unsafe { opt_str(action) } {
+        Some("allow_once") => PermissionAction::AllowOnce,
+        Some("allow_for_session") => PermissionAction::AllowForSession,
+        Some("deny") => PermissionAction::Deny,
+        Some("deny_with_reason") => {
+            let Some(raw) = (unsafe { opt_str(reason) }) else {
+                return into_c(error_json("invalid denial reason"));
+            };
+            match thurm_proto::sanitize_denial_reason(raw) {
+                Ok(clean) => PermissionAction::DenyWithReason { reason: clean },
+                Err(e) => return into_c(error_json(e)),
+            }
+        }
+        _ => return into_c(error_json("unknown permission action")),
+    };
+    let req = if c
+        .client
+        .has_capability(thurm_proto::CAP_PERMISSION_ACTIONS)
+    {
+        Request::AnswerPermissionWith {
+            pane,
+            prompt,
+            action: parsed_action,
+        }
+    } else {
+        match parsed_action {
+            PermissionAction::AllowOnce => Request::AnswerPermission {
+                pane,
+                prompt,
+                allow: true,
+            },
+            PermissionAction::Deny => Request::AnswerPermission {
+                pane,
+                prompt,
+                allow: false,
+            },
+            PermissionAction::AllowForSession | PermissionAction::DenyWithReason { .. } => {
+                return into_c(error_json(
+                    "this daemon does not support extended permission actions",
+                ));
+            }
+        }
+    };
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        req,
+        10_000,
+        direct_host(c),
+    ))
+}
+
+/// Interrupts a working agent in `pane`. Synchronous helper waiting up to 10s; returns
+/// heap-allocated JSON or `NULL` on NULL `client`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_interrupt_agent(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if !c.client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT) {
+        return into_c(error_json("this daemon does not support agent interrupt"));
+    }
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        Request::InterruptAgent { pane },
+        10_000,
+        direct_host(c),
+    ))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_GIT_DIFF`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_git_diff(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_GIT_DIFF))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_GIT_DIFF_SCOPES`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_git_diff_scopes(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES))
+}
+
+/// Asynchronously fetches a scoped git diff for `pane`.
+///
+/// `scope_json` may be NULL (defaults to `"working"`), or a JSON-encoded [`GitDiffScope`].
+/// `timeout_ms == 0` defaults to `12000` ms. Falls back to [`Request::GitDiff`] only when
+/// `scope` is [`GitDiffScope::Working`] and the daemon lacks `git-diff-scopes` while
+/// advertising `git-diff`. Guarantees `cb` is invoked on every exit path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_diff_scoped_async(
+    client: *mut thurm_client,
+    pane: u64,
+    scope_json: *const c_char,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("null client"));
+    };
+    if direct_host(c) {
+        return reply(ctx, error_json("git diff requires a paired host running Thurm"));
+    }
+    let scope = if scope_json.is_null() {
+        GitDiffScope::Working
+    } else {
+        let Some(raw) = (unsafe { opt_str(scope_json) }) else {
+            return reply(ctx, error_json("invalid scope string"));
+        };
+        let parsed: GitDiffScope = match serde_json::from_str(raw) {
+            Ok(s) => s,
+            Err(e) => return reply(ctx, error_json(format!("invalid git diff scope: {e}"))),
+        };
+        match parsed {
+            GitDiffScope::Commit { rev } => match rev
+                .as_deref()
+                .map(thurm_proto::validate_commit_ref)
+                .transpose()
+            {
+                Ok(normalized) => GitDiffScope::Commit {
+                    rev: normalized.flatten(),
+                },
+                Err(e) => return reply(ctx, error_json(e)),
+            },
+            other => other,
+        }
+    };
+    let req = if c.client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES) {
+        Request::GitDiffScoped { pane, scope }
+    } else if matches!(scope, GitDiffScope::Working) {
+        if c.client.has_capability(thurm_proto::CAP_GIT_DIFF) {
+            Request::GitDiff { pane }
+        } else {
+            return reply(ctx, error_json("this daemon does not support git-diff"));
+        }
+    } else {
+        return reply(
+            ctx,
+            error_json("this daemon does not support scoped git diffs"),
+        );
+    };
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_GIT_DIFF_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
+    dispatch_daemon_request_async(c, req, effective_timeout_ms, cb, ctx);
+}
+
+/// Synchronous convenience wrapper over [`thurm_git_diff_scoped_async`] (12 s default timeout).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_diff_scoped(
+    client: *mut thurm_client,
+    pane: u64,
+    scope_json: *const c_char,
+) -> *mut c_char {
+    sync_from_async(|cb, ctx| unsafe {
+        thurm_git_diff_scoped_async(client, pane, scope_json, 0, cb, ctx);
+    })
+}
+
+/// Asynchronously fetches recent commits for `pane`'s repository. Requires `git-diff-scopes`.
+///
+/// `limit == 0` sends `limit: None` (daemon default: 20); non-zero values are clamped to
+/// `1..=50`. `timeout_ms == 0` defaults to `12000` ms. Guarantees `cb` is invoked on every exit
+/// path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_commits_async(
+    client: *mut thurm_client,
+    pane: u64,
+    limit: u32,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("null client"));
+    };
+    if direct_host(c) {
+        return reply(ctx, error_json("git diff requires a paired host running Thurm"));
+    }
+    if !c.client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES) {
+        return reply(
+            ctx,
+            error_json("this daemon does not support git commit history"),
+        );
+    }
+    let req_limit = (limit > 0).then(|| limit.clamp(1, 50));
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_GIT_DIFF_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
+    dispatch_daemon_request_async(
+        c,
+        Request::GitCommits {
+            pane,
+            limit: req_limit,
+        },
+        effective_timeout_ms,
+        cb,
+        ctx,
+    );
+}
+
+/// Synchronous convenience wrapper over [`thurm_git_commits_async`] (12 s default timeout).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_commits(
+    client: *mut thurm_client,
+    pane: u64,
+    limit: u32,
+) -> *mut c_char {
+    sync_from_async(|cb, ctx| unsafe {
+        thurm_git_commits_async(client, pane, limit, 0, cb, ctx);
+    })
+}
+
+#[cfg(feature = "desktop")]
+const DEFAULT_PROGRAM_RESUME_TIMEOUT_MS: u64 = 10_000;
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_PROGRAM_RESUME_V2`].
+/// Desktop-only (`desktop` feature).
+#[cfg(feature = "desktop")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_program_resume_v2(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2))
+}
+
+/// Asynchronously fetches Program Resume v2 records (`Response::ResumeRecordsV2`) for one pane
+/// (`!all_panes`) or all panes (`all_panes == true`). Desktop-only (`desktop` feature).
+///
+/// When `timeout_ms == 0`, defaults to `10_000` ms. Invokes `cb(ctx, json)` on every exit path
+/// (including NULL `client`, unsupported daemon, or spawn failure). Free `json` with
+/// `thurm_string_free()`.
+#[cfg(feature = "desktop")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_resume_records_v2_async(
+    client: *mut thurm_client,
+    all_panes: bool,
+    pane: u64,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("null client"));
+    };
+    if !c
+        .client
+        .has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2)
+    {
+        return reply(
+            ctx,
+            error_json("this daemon does not support program-resume-v2"),
+        );
+    }
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_PROGRAM_RESUME_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
+    dispatch_daemon_request_async(
+        c,
+        Request::ResumeRecordsV2 {
+            pane: (!all_panes).then_some(pane),
+        },
+        effective_timeout_ms,
+        cb,
+        ctx,
+    );
+}
+
+/// Synchronous convenience wrapper over [`thurm_resume_records_v2_async`] (10 s timeout).
+/// Desktop-only (`desktop` feature). Returns heap-allocated JSON (`{"ResumeRecordsV2":[...]}` or
+/// `{"error":"..."}`), or `NULL` if `client` is NULL. Free with `thurm_string_free()`.
+#[cfg(feature = "desktop")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_resume_records_v2(
+    client: *mut thurm_client,
+    all_panes: bool,
+    pane: u64,
+) -> *mut c_char {
+    if unsafe { client_ref(client) }.is_none() {
+        return std::ptr::null_mut();
+    }
+    sync_from_async(|cb, ctx| unsafe {
+        thurm_resume_records_v2_async(
+            client,
+            all_panes,
+            pane,
+            DEFAULT_PROGRAM_RESUME_TIMEOUT_MS,
+            cb,
+            ctx,
+        );
+    })
 }
 
 impl thurm_client {
@@ -3589,7 +5321,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        let old = {
+            let mut locals = c.shared.locals.lock();
+            let removed = locals.remove(&pane);
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            removed
+        };
+        if let Some(old) = old {
             old.cancel_warm(&c.shared.warm_queued_bytes);
         }
         c.shared.retained_pending.lock().remove(&pane);
@@ -3602,7 +5341,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
     } else {
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        let old = {
+            let mut locals = c.shared.locals.lock();
+            let removed = locals.remove(&pane);
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            removed
+        };
+        if let Some(old) = old {
             old.cancel_warm(&c.shared.warm_queued_bytes);
         }
         c.shared.retained_pending.lock().remove(&pane);
@@ -3631,7 +5377,14 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     let was_subscribed = subs.subscribed.remove(&pane);
     c.shared.pending_replays.lock().remove(&pane);
     c.shared.pending_replays_cv.notify_all();
-    if let Some(old) = c.shared.locals.lock().remove(&pane) {
+    let old = {
+        let mut locals = c.shared.locals.lock();
+        let removed = locals.remove(&pane);
+        c.shared.published_blocks.lock().remove(&pane);
+        c.shared.published_flow.lock().remove(&pane);
+        removed
+    };
+    if let Some(old) = old {
         old.cancel_warm(&c.shared.warm_queued_bytes);
     }
     c.shared.retained_pending.lock().remove(&pane);
@@ -3926,6 +5679,16 @@ pub unsafe extern "C" fn thurm_key(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_has_selection(client: *mut thurm_client, pane: u64) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    c.shared
+        .local_entry(pane)
+        .is_some_and(|e| (e.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION) != 0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_mouse(
     client: *mut thurm_client,
     pane: u64,
@@ -3972,15 +5735,19 @@ pub unsafe extern "C" fn thurm_mouse(
             send_checked(&c.client, Request::Mouse { pane, event });
             return;
         };
-        let had = l.term.has_selection();
-        let (outcome, bytes) = l.term.mouse(&event);
-        let copy = outcome == MouseOutcome::SelectionDone
-            && c.shared.engine.lock().cfg.terminal.copy_on_select;
-        let cleared = had && !l.term.has_selection();
-        let should_fire =
-            cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
-        local.sync_key_state(&mut l.term);
-        (should_fire, copy.then(|| l.term.selection_text()), bytes)
+        if l.term.is_copy_mode() {
+            (false, None, Vec::new())
+        } else {
+            let had = l.term.has_selection();
+            let (outcome, bytes) = l.term.mouse(&event);
+            let copy = outcome == MouseOutcome::SelectionDone
+                && c.shared.engine.lock().cfg.terminal.copy_on_select;
+            let cleared = had && !l.term.has_selection();
+            let should_fire =
+                cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
+            local.sync_key_state(&mut l.term);
+            (should_fire, copy.then(|| l.term.selection_text()), bytes)
+        }
     };
     if should_fire {
         fire_frame(c.on_frame, &c.ctx, pane);
@@ -4027,7 +5794,12 @@ pub unsafe extern "C" fn thurm_wheel(
                     );
                     return;
                 };
-                let bytes = l.term.wheel(lines, col, row, mods);
+                let bytes = if l.term.is_copy_mode() {
+                    l.term.scroll(thurm_proto::ScrollCmd::Lines(lines));
+                    Vec::new()
+                } else {
+                    l.term.wheel(lines, col, row, mods)
+                };
                 local.sync_key_state(&mut l.term);
                 bytes
             };
@@ -4068,13 +5840,97 @@ unsafe fn grid_lock_inner(
     };
     let slot = c.shared.grids.lock().entry(pane).or_default().clone();
     let mut guard = slot.lock_arc();
-    if let Some(local) = c.shared.local_entry(pane) {
-        let snap = {
+    enum BlocksSourceState {
+        Live {
+            term_state: PublishedTermState,
+            term_flow_gen: u64,
+            captured_blocks: Option<Option<Vec<thurm_term::CommandBlockView>>>,
+            captured_flow: Option<Option<Vec<thurm_term::FlowCardView>>>,
+        },
+        Held,
+        Missing,
+    }
+
+    let capture_blocks = c.shared.blocks_capture_enabled.load(Ordering::Acquire);
+    let prev_captured_key = capture_blocks
+        .then(|| {
+            c.shared
+                .published_blocks
+                .lock()
+                .contains_key(&pane)
+                .then_some(guard.last_captured_blocks_key)
+                .flatten()
+        })
+        .flatten();
+    let prev_flow_key = c
+        .shared
+        .published_flow
+        .lock()
+        .contains_key(&pane)
+        .then_some(guard.last_captured_flow_key)
+        .flatten();
+    let grid_had_frame = guard.has_frame;
+
+    let (had_snap, blocks_source) = if let Some(local) = c.shared.local_entry(pane) {
+        let local_id = local.id;
+        let (snap, blocks_source) = {
             let mut guard = local.pane.lock();
-            guard
-                .as_mut()
-                .and_then(|l| l.term.snapshot(pane, &mut l.view))
+            match guard.as_mut() {
+                Some(l) => {
+                    let snap = l.term.snapshot(pane, &mut l.view);
+                    let blocks_source = if snap.is_none() && l.term.in_sync() {
+                        BlocksSourceState::Held
+                    } else {
+                        let term_state = PublishedTermState::capture(local_id, &l.term);
+                        let term_flow_gen = l.term.flow_generation();
+                        let key = (
+                            term_state.local_id,
+                            term_state.term_blocks_gen,
+                            term_state.display_offset,
+                            term_state.alt_screen,
+                        );
+                        let captured_blocks = if capture_blocks
+                            && (snap.is_some() || grid_had_frame)
+                            && prev_captured_key != Some(key)
+                        {
+                            Some(if term_state.alt_screen {
+                                None
+                            } else {
+                                Some(l.term.command_blocks())
+                            })
+                        } else {
+                            None
+                        };
+                        let flow_key = (
+                            term_state.local_id,
+                            term_flow_gen,
+                            term_state.display_offset,
+                            term_state.alt_screen,
+                        );
+                        let captured_flow = if (snap.is_some() || grid_had_frame)
+                            && prev_flow_key != Some(flow_key)
+                        {
+                            Some(if term_state.alt_screen {
+                                None
+                            } else {
+                                Some(l.term.flow_cards())
+                            })
+                        } else {
+                            None
+                        };
+                        BlocksSourceState::Live {
+                            term_state,
+                            term_flow_gen,
+                            captured_blocks,
+                            captured_flow,
+                        }
+                    };
+                    (snap, blocks_source)
+                }
+                None => (None, BlocksSourceState::Missing),
+            }
         };
+        let had_snap = snap.is_some();
         if let Some(snap) = snap {
             let mut images = c.shared.images.lock();
             for img in snap.new_images {
@@ -4092,6 +5948,211 @@ unsafe fn grid_lock_inner(
             let had_unconsumed = guard.has_frame && guard.last_consumed_gen < guard.info.generation;
             guard.apply(snap.frame);
             guard.apply_scroll_hint(snap.scroll_hint, had_unconsumed);
+        }
+        (had_snap, blocks_source)
+    } else {
+        (false, BlocksSourceState::Missing)
+    };
+
+    match blocks_source {
+        BlocksSourceState::Live {
+            term_state,
+            term_flow_gen,
+            captured_blocks,
+            captured_flow,
+        } => {
+            let PublishedTermState {
+                local_id,
+                term_blocks_gen,
+                display_offset,
+                alt_screen,
+                ..
+            } = term_state;
+            let source = (local_id, term_blocks_gen);
+            let blocks_changed = match guard.last_blocks_source {
+                None => {
+                    guard.last_blocks_source = Some(source);
+                    if term_blocks_gen > 0 {
+                        guard.info.blocks_generation =
+                            guard.info.blocks_generation.saturating_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(prev) if prev != source => {
+                    guard.last_blocks_source = Some(source);
+                    guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
+                    true
+                }
+                Some(_) => false,
+            };
+            if blocks_changed && !had_snap && guard.has_frame {
+                guard.info.generation = guard.info.generation.saturating_add(1);
+            }
+            if guard.has_frame {
+                let serialized = if capture_blocks {
+                    captured_blocks
+                        .map(|opt| opt.map(|blocks| PublishedBlocksPayload::from_blocks(&blocks)))
+                } else {
+                    None
+                };
+                let serialized_flow: Option<Option<Arc<str>>> = captured_flow.map(|opt| {
+                    opt.map(|cards| {
+                        let arr: Vec<serde_json::Value> =
+                            cards.iter().map(flow_card_view_json).collect();
+                        Arc::from(serde_json::Value::Array(arr).to_string())
+                    })
+                });
+                // Coordinate with `locals` so a concurrent eviction (`evict_warm_overflow`,
+                // `evict_excess`, `stash_retained`, `thurm_evict_pane`) cannot be overwritten by
+                // an in-flight grid lock for the evicted `LocalEntry`.
+                let locals = c.shared.locals.lock();
+                if locals.get(&pane).is_some_and(|cur| cur.id == local_id) {
+                    guard.last_published_term_state = Some(term_state);
+                    {
+                        // Re-check the flag under `published_blocks` so a concurrent disable
+                        // cannot be repopulated by an in-flight grid lock.
+                        let mut published = c.shared.published_blocks.lock();
+                        if capture_blocks && c.shared.blocks_capture_enabled.load(Ordering::Acquire)
+                        {
+                            let key = (local_id, term_blocks_gen, display_offset, alt_screen);
+                            match serialized {
+                                Some(fresh) => {
+                                    // If a deferred re-enable skipped this pane while it was busy,
+                                    // advance both reader-visible generations on the first valid
+                                    // snapshot published after the gap without marking rows dirty.
+                                    if !blocks_changed
+                                        && grid_had_frame
+                                        && !published.contains_key(&pane)
+                                    {
+                                        guard.info.blocks_generation =
+                                            guard.info.blocks_generation.saturating_add(1);
+                                        if !had_snap && guard.has_frame {
+                                            guard.info.generation =
+                                                guard.info.generation.saturating_add(1);
+                                        }
+                                    }
+                                    guard.last_captured_blocks_key = Some(key);
+                                    published.insert(
+                                        pane,
+                                        PublishedBlocksState {
+                                            local_id,
+                                            term_blocks_gen,
+                                            display_offset,
+                                            grid_blocks_gen: guard.info.blocks_generation,
+                                            alt_screen,
+                                            sync_held: false,
+                                            payload: fresh,
+                                        },
+                                    );
+                                }
+                                None => {
+                                    let matching_payload = published
+                                        .get(&pane)
+                                        .filter(|prev| {
+                                            prev.local_id == local_id
+                                                && prev.term_blocks_gen == term_blocks_gen
+                                                && prev.display_offset == display_offset
+                                                && prev.alt_screen == alt_screen
+                                                && (prev.alt_screen || prev.payload.is_some())
+                                        })
+                                        .map(|prev| prev.payload.clone());
+                                    if let Some(payload) = matching_payload {
+                                        published.insert(
+                                            pane,
+                                            PublishedBlocksState {
+                                                local_id,
+                                                term_blocks_gen,
+                                                display_offset,
+                                                grid_blocks_gen: guard.info.blocks_generation,
+                                                alt_screen,
+                                                sync_held: false,
+                                                payload,
+                                            },
+                                        );
+                                    } else {
+                                        // An overlapping toggle cleared the cache between the
+                                        // capture-key check and publication. Clear the key and
+                                        // leave no placeholder so the next lock captures fresh.
+                                        published.remove(&pane);
+                                        guard.last_captured_blocks_key = None;
+                                    }
+                                }
+                            }
+                        } else {
+                            guard.last_captured_blocks_key = None;
+                        }
+                    }
+
+                    let mut published_flow = c.shared.published_flow.lock();
+                    let next_token = || {
+                        let t = c.shared.next_flow_token.fetch_add(1, Ordering::Relaxed);
+                        if t == 0 {
+                            c.shared.next_flow_token.fetch_add(1, Ordering::Relaxed)
+                        } else {
+                            t
+                        }
+                    };
+                    let prev_matching_flow = published_flow.get(&pane).filter(|prev| {
+                        prev.local_id == local_id
+                            && prev.term_flow_gen == term_flow_gen
+                            && prev.display_offset == display_offset
+                            && prev.alt_screen == alt_screen
+                    });
+                    let (token, flow_json) = match (serialized_flow, prev_matching_flow) {
+                        (Some(fresh), Some(prev)) => {
+                            guard.last_captured_flow_key =
+                                Some((local_id, term_flow_gen, display_offset, alt_screen));
+                            (prev.token, fresh)
+                        }
+                        (Some(fresh), None) => {
+                            guard.last_captured_flow_key =
+                                Some((local_id, term_flow_gen, display_offset, alt_screen));
+                            (next_token(), fresh)
+                        }
+                        (None, Some(prev)) => (prev.token, prev.json.clone()),
+                        (None, None) => (next_token(), None),
+                    };
+                    published_flow.insert(
+                        pane,
+                        PublishedFlowState {
+                            token,
+                            local_id,
+                            term_flow_gen,
+                            display_offset,
+                            alt_screen,
+                            json: flow_json,
+                        },
+                    );
+                } else {
+                    guard.last_published_term_state = None;
+                    guard.last_captured_blocks_key = None;
+                    guard.last_captured_flow_key = None;
+                }
+            } else {
+                guard.last_published_term_state = None;
+            }
+        }
+        BlocksSourceState::Missing => {
+            guard.last_published_term_state = None;
+            guard.last_captured_blocks_key = None;
+            guard.last_captured_flow_key = None;
+            c.shared.published_blocks.lock().remove(&pane);
+            c.shared.published_flow.lock().remove(&pane);
+            if guard.last_blocks_source.take().is_some() {
+                guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
+                if !had_snap && guard.has_frame {
+                    guard.info.generation = guard.info.generation.saturating_add(1);
+                }
+            }
+        }
+        BlocksSourceState::Held => {
+            if capture_blocks
+                && let Some(published) = c.shared.published_blocks.lock().get_mut(&pane)
+            {
+                published.sync_held = true;
+            }
         }
     }
     if !guard.has_frame {
@@ -4396,6 +6457,683 @@ pub unsafe extern "C" fn thurm_image_unlock(client: *mut thurm_client, pane: u64
 }
 
 // ---------------------------------------------------------------------------------------------
+// Keyboard Copy Mode
+// ---------------------------------------------------------------------------------------------
+
+fn copy_mode_snapshot_json(snap: &CopyModeSnapshot) -> serde_json::Value {
+    let selection_kind = snap.selection_kind.map(|k| match k {
+        CopySelectionKind::Char => "char",
+        CopySelectionKind::Line => "line",
+        CopySelectionKind::Block => "block",
+    });
+    let pending = match snap.pending {
+        PendingKey::None => "none",
+        PendingKey::G => "g",
+        PendingKey::Find {
+            forward: true,
+            till: false,
+        } => "f",
+        PendingKey::Find {
+            forward: false,
+            till: false,
+        } => "F",
+        PendingKey::Find {
+            forward: true,
+            till: true,
+        } => "t",
+        PendingKey::Find {
+            forward: false,
+            till: true,
+        } => "T",
+        PendingKey::Search { forward: true } => "search_forward",
+        PendingKey::Search { forward: false } => "search_backward",
+    };
+    serde_json::json!({
+        "active": true,
+        "selection_kind": selection_kind,
+        "pending": pending,
+        "count": snap.count,
+        "search_query": snap.search_query,
+        "search_forward": snap.search_forward,
+        "match_count": snap.match_count,
+        "focused_match_index": snap.focused_match_index,
+        "cursor_row": snap.cursor.row,
+        "cursor_col": snap.cursor.col,
+        "total_rows": snap.total_rows,
+        "viewport_top_row": snap.viewport_top_row,
+        "viewport_rows": snap.viewport_rows,
+        "cols": snap.cols,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct CopyModeKeyInput {
+    key: Key,
+    #[serde(default)]
+    mods: u8,
+    #[serde(default)]
+    action: KeyAction,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    shifted: Option<char>,
+    #[serde(default)]
+    base_layout: Option<char>,
+}
+
+impl CopyModeKeyInput {
+    fn into_key_event(self) -> KeyEvent {
+        KeyEvent {
+            key: self.key,
+            mods: self.mods,
+            action: self.action,
+            text: self.text,
+            shifted: self.shifted,
+            base_layout: self.base_layout,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_enter(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let snap = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return std::ptr::null_mut();
+        };
+        let snap = l.term.enter_copy_mode();
+        local.sync_key_state(&mut l.term);
+        snap
+    };
+    fire_frame(c.on_frame, &c.ctx, pane);
+    into_c(copy_mode_snapshot_json(&snap).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_exit(client: *mut thurm_client, pane: u64) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return false;
+    };
+    let exited = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return false;
+        };
+        let exited = l.term.exit_copy_mode();
+        if exited {
+            local.sync_key_state(&mut l.term);
+        }
+        exited
+    };
+    if exited {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    exited
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_state(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let snap = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        l.term.copy_mode_snapshot()
+    };
+    match snap {
+        Some(s) => into_c(copy_mode_snapshot_json(&s).to_string()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+const MAX_COPY_MODE_KEY_JSON_BYTES: usize = 4096;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_key(
+    client: *mut thurm_client,
+    pane: u64,
+    key_json: *const c_char,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if key_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw_bytes = unsafe { CStr::from_ptr(key_json) }.to_bytes();
+    if raw_bytes.len() > MAX_COPY_MODE_KEY_JSON_BYTES {
+        return std::ptr::null_mut();
+    }
+    let Ok(raw) = std::str::from_utf8(raw_bytes) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(input) = serde_json::from_str::<CopyModeKeyInput>(raw) else {
+        return std::ptr::null_mut();
+    };
+    let ev = input.into_key_event();
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let (outcome, snap) = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return std::ptr::null_mut();
+        };
+        let outcome = l.term.copy_mode_key_event(&ev);
+        let snap = match &outcome {
+            CopyOutcome::Handled | CopyOutcome::Ignored => l.term.copy_mode_snapshot(),
+            CopyOutcome::Exit | CopyOutcome::Yank(_) => None,
+        };
+        if !matches!(outcome, CopyOutcome::Ignored) {
+            local.sync_key_state(&mut l.term);
+        }
+        (outcome, snap)
+    };
+    if !matches!(outcome, CopyOutcome::Ignored) {
+        schedule_idle_compress(&c.shared, pane, &local);
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    let json = match outcome {
+        CopyOutcome::Ignored => {
+            let mut obj = serde_json::json!({ "outcome": "ignored" });
+            if let Some(s) = &snap {
+                obj["snapshot"] = copy_mode_snapshot_json(s);
+            }
+            obj
+        }
+        CopyOutcome::Handled => {
+            let mut obj = serde_json::json!({ "outcome": "handled" });
+            if let Some(s) = &snap {
+                obj["snapshot"] = copy_mode_snapshot_json(s);
+            }
+            obj
+        }
+        CopyOutcome::Exit => serde_json::json!({ "outcome": "exit" }),
+        CopyOutcome::Yank(text) => serde_json::json!({
+            "outcome": "yank",
+            "yanked": text,
+        }),
+    };
+    into_c(json.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Semantic Command Blocks
+// ---------------------------------------------------------------------------------------------
+
+fn command_block_view_json(b: &CommandBlockView) -> serde_json::Value {
+    let phase = match b.phase {
+        BlockPhase::Prompt => "prompt",
+        BlockPhase::Running => "running",
+        BlockPhase::Finished => "finished",
+    };
+    serde_json::json!({
+        "id": b.id,
+        "daemon_id": b.daemon_id,
+        "phase": phase,
+        "command": b.command,
+        "exit_code": b.exit_code,
+        "duration_ms": b.duration_ms,
+        "folded": b.folded,
+        "total_output_lines": b.total_output_lines,
+        "hidden_output_lines": b.hidden_output_lines,
+        "prompt_abs_row": b.prompt_abs_row,
+        "command_abs_row": b.command_abs_row,
+        "output_abs_row": b.output_abs_row,
+        "end_abs_row": b.end_abs_row,
+        "viewport_prompt_row": b.viewport_prompt_row,
+        "viewport_end_row": b.viewport_end_row,
+    })
+}
+
+fn block_failure_context_json(ctx: &BlockFailureContext) -> serde_json::Value {
+    serde_json::json!({
+        "id": ctx.id,
+        "command": ctx.command,
+        "exit_code": ctx.exit_code,
+        "duration_ms": ctx.duration_ms,
+        "cwd": ctx.cwd,
+        "output_tail": ctx.output_tail,
+        "truncated": ctx.truncated,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_blocks_json(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let blocks = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        if l.term.is_alt_screen() {
+            return std::ptr::null_mut();
+        }
+        l.term.command_blocks()
+    };
+    let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
+    into_c(serde_json::Value::Array(arr).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_set_blocks_capture_enabled(
+    client: *mut thurm_client,
+    enabled: bool,
+) {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    let _toggle_guard = c.shared.blocks_capture_toggle_mu.lock();
+
+    if !enabled {
+        // Flip the flag and clear cached payloads under `published_blocks` so concurrent
+        // `grid_lock_inner` / `thurm_pane_blocks_json_sync` calls linearize cleanly without
+        // acquiring any grid locks (callers may already hold `thurm_grid_lock`).
+        let mut published = c.shared.published_blocks.lock();
+        c.shared
+            .blocks_capture_enabled
+            .store(false, Ordering::Release);
+        published.clear();
+        return;
+    }
+
+    if c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+        return;
+    }
+
+    {
+        let _published = c.shared.published_blocks.lock();
+        c.shared
+            .blocks_capture_enabled
+            .store(true, Ordering::Release);
+    }
+
+    // Transitioned false -> true: backfill idle framed panes whose live terminal state still
+    // matches the published grid. Use `try_lock_arc` so callers holding `thurm_grid_lock` never
+    // self-deadlock; busy or advanced panes are captured on the next grid publication.
+    let slots: Vec<(PaneId, Arc<Mutex<Grid>>)> = c
+        .shared
+        .grids
+        .lock()
+        .iter()
+        .map(|(&pane, slot)| (pane, Arc::clone(slot)))
+        .collect();
+    for (pane, slot) in slots {
+        let Some(mut guard) = slot.try_lock_arc() else {
+            continue;
+        };
+        guard.last_captured_blocks_key = None;
+        if !guard.has_frame {
+            continue;
+        }
+        let Some(expected_state) = guard.last_published_term_state else {
+            continue;
+        };
+        let Some(local) = c.shared.local_entry(pane) else {
+            continue;
+        };
+        if local.id != expected_state.local_id {
+            continue;
+        }
+        let local_id = local.id;
+        let captured = {
+            let pane_guard = local.pane.lock();
+            match pane_guard.as_ref() {
+                Some(l) if !l.term.in_sync() => {
+                    let cur_state = PublishedTermState::capture(local_id, &l.term);
+                    if cur_state != expected_state {
+                        None
+                    } else {
+                        let blocks = if cur_state.alt_screen {
+                            None
+                        } else {
+                            Some(l.term.command_blocks())
+                        };
+                        Some((cur_state, blocks))
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some((cur_state, blocks)) = captured else {
+            continue;
+        };
+        let payload = blocks.map(|b| PublishedBlocksPayload::from_blocks(&b));
+        let locals = c.shared.locals.lock();
+        if locals.get(&pane).is_some_and(|cur| cur.id == local_id) {
+            let mut published = c.shared.published_blocks.lock();
+            if !c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+                continue;
+            }
+            guard.last_blocks_source = Some((local_id, cur_state.term_blocks_gen));
+            guard.info.blocks_generation = guard.info.blocks_generation.saturating_add(1);
+            // Bump `generation` without marking `dirty_rows` so generation-based readers observe
+            // the newly available blocks metadata on an otherwise unchanged frame.
+            guard.info.generation = guard.info.generation.saturating_add(1);
+            guard.last_captured_blocks_key = Some((
+                local_id,
+                cur_state.term_blocks_gen,
+                cur_state.display_offset,
+                cur_state.alt_screen,
+            ));
+            published.insert(
+                pane,
+                PublishedBlocksState {
+                    local_id,
+                    term_blocks_gen: cur_state.term_blocks_gen,
+                    display_offset: cur_state.display_offset,
+                    grid_blocks_gen: guard.info.blocks_generation,
+                    alt_screen: cur_state.alt_screen,
+                    sync_held: false,
+                    payload,
+                },
+            );
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_blocks_json_sync(
+    client: *mut thurm_client,
+    pane: u64,
+    expected_blocks_generation: u64,
+    allow_cached_snapshot: bool,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return 0;
+    }
+    unsafe { *out_json = std::ptr::null_mut() };
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return 0;
+    };
+    if !c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Some(local) = c.shared.local_entry(pane) else {
+        return 0;
+    };
+    let Some(published) = ({
+        let published_map = c.shared.published_blocks.lock();
+        if !c.shared.blocks_capture_enabled.load(Ordering::Acquire) {
+            return 0;
+        }
+        published_map.get(&pane).cloned()
+    }) else {
+        return -1;
+    };
+    if published.grid_blocks_gen != expected_blocks_generation {
+        return -1;
+    }
+    if allow_cached_snapshot {
+        if published.alt_screen {
+            return 0;
+        }
+        let Some(payload) = published.payload else {
+            return -1;
+        };
+        let live_running = match &payload {
+            PublishedBlocksPayload::Static(_) => None,
+            PublishedBlocksPayload::WithRunning { .. } => {
+                let guard = local.pane.lock();
+                let Some(l) = guard.as_ref() else {
+                    return 0;
+                };
+                let live_matches = !published.sync_held
+                    && !l.term.in_sync()
+                    && published.local_id == local.id
+                    && published.term_blocks_gen == l.term.blocks_generation()
+                    && published.display_offset == l.term.display_offset()
+                    && published.alt_screen == l.term.is_alt_screen();
+                if live_matches {
+                    l.term.running_block_duration_ms()
+                } else {
+                    None
+                }
+            }
+        };
+        let ptr = into_c(payload.render(live_running));
+        if ptr.is_null() {
+            return 0;
+        }
+        unsafe { *out_json = ptr };
+        return 1;
+    }
+
+    let live_running = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return 0;
+        };
+        let live_matches = !published.sync_held
+            && !l.term.in_sync()
+            && published.local_id == local.id
+            && published.term_blocks_gen == l.term.blocks_generation()
+            && published.display_offset == l.term.display_offset()
+            && published.alt_screen == l.term.is_alt_screen();
+        if !live_matches {
+            return -1;
+        }
+        if l.term.is_alt_screen() {
+            return 0;
+        }
+        l.term.running_block_duration_ms()
+    };
+    let Some(payload) = published.payload else {
+        return -1;
+    };
+    let ptr = into_c(payload.render(live_running));
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { *out_json = ptr };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_toggle_fold(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+) -> i32 {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return -1;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return -1;
+    };
+    let result = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return -1;
+        };
+        l.term.toggle_block_fold(block_id)
+    };
+    let Some(folded) = result else {
+        return -1;
+    };
+    fire_frame(c.on_frame, &c.ctx, pane);
+    if folded { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_set_folded(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+    folded: bool,
+) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return false;
+    };
+    let changed = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return false;
+        };
+        l.term.set_block_folded(block_id, folded)
+    };
+    if changed {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    changed
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_output_text(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+    max_bytes: usize,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let capped_max = if max_bytes == 0 {
+        MAX_BLOCK_EXTRACT_BYTES
+    } else {
+        max_bytes.min(MAX_BLOCK_EXTRACT_BYTES)
+    };
+    let text = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        l.term.block_output_text(block_id, capped_max)
+    };
+    match text {
+        Some(t) => into_c(t),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_failure_context_json(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let ctx = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        l.term.block_failure_context(block_id)
+    };
+    match ctx {
+        Some(ctx) => into_c(block_failure_context_json(&ctx).to_string()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-Band Rich Flow Output Cards
+// ---------------------------------------------------------------------------------------------
+
+fn flow_card_view_json(card: &thurm_term::FlowCardView) -> serde_json::Value {
+    let nodes: serde_json::Value =
+        serde_json::from_str(&card.nodes_json).unwrap_or_else(|_| serde_json::json!([]));
+    serde_json::json!({
+        "id": card.id,
+        "seq": card.seq,
+        "title": card.title,
+        "icon": card.icon,
+        "nodes": nodes,
+        "abs_row": card.abs_row,
+        "viewport_row": card.viewport_row,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_flow_generation(
+    client: *mut thurm_client,
+    pane: u64,
+) -> u64 {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return 0;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return 0;
+    };
+    let published = c.shared.published_flow.lock();
+    let Some(state) = published.get(&pane) else {
+        return 0;
+    };
+    if state.local_id != local.id || state.alt_screen {
+        return 0;
+    }
+    state.token
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_flow_cards_json(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let json = {
+        let published = c.shared.published_flow.lock();
+        let Some(state) = published.get(&pane) else {
+            return std::ptr::null_mut();
+        };
+        if state.local_id != local.id || state.alt_screen {
+            return std::ptr::null_mut();
+        }
+        state.json.clone()
+    };
+    let Some(json) = json else {
+        return std::ptr::null_mut();
+    };
+    into_c(json.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------------------------
 
@@ -4426,6 +7164,53 @@ pub unsafe extern "C" fn thurm_preview_theme(
         fire_frame(c.on_frame, &c.ctx, pane);
     }
     into_c(serde_json::to_string(&shown).unwrap_or_default())
+}
+
+/// Show every pane in the in-memory `Theme` serialized as JSON without saving to disk;
+/// `NULL` clears the preview back to the configured theme. Returns the active theme JSON, or
+/// `NULL` if `theme_json` is invalid. Free the result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_preview_theme_json(
+    client: *mut thurm_client,
+    theme_json: *const c_char,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let theme = match unsafe { opt_str(theme_json) } {
+        Some(raw) => match serde_json::from_str::<thurm_config::Theme>(raw) {
+            Ok(t) => Some(t),
+            Err(_) => return std::ptr::null_mut(),
+        },
+        None => None,
+    };
+    let shown = {
+        let mut e = c.shared.engine.lock();
+        e.preview = theme;
+        e.engine_config().theme
+    };
+    for pane in c.shared.reload_engine(false) {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    into_c(serde_json::to_string(&shown).unwrap_or_default())
+}
+
+/// Atomically save a custom `Theme` (JSON) into `<config_dir>/themes/<name>.toml` with strict
+/// name validation and symlink-safe atomic writes. Returns `NULL` on success, or an error string
+/// (free with `thurm_string_free()`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_save_custom_theme(theme_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { opt_str(theme_json) }) else {
+        return into_c("no theme JSON given".into());
+    };
+    let theme: thurm_config::Theme = match serde_json::from_str(raw) {
+        Ok(t) => t,
+        Err(e) => return into_c(e.to_string()),
+    };
+    match thurm_config::save_custom_theme(&theme) {
+        Ok(_) => std::ptr::null_mut(),
+        Err(e) => into_c(e),
+    }
 }
 
 /// Use theme `spec` (as `colors.theme`) in place of the config file's for the rest of this
@@ -4574,6 +7359,31 @@ pub unsafe extern "C" fn thurm_settings_set(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_settings_set_keybinding(
+    chord: *const c_char,
+    action: *const c_char,
+) -> *mut c_char {
+    if chord.is_null() {
+        return into_c("no key chord given".into());
+    }
+    let Ok(chord) = (unsafe { std::ffi::CStr::from_ptr(chord) }).to_str() else {
+        return into_c("invalid UTF-8 in key chord".into());
+    };
+    let action = if action.is_null() {
+        None
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(action) }.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => return into_c("invalid UTF-8 in keybinding action".into()),
+        }
+    };
+    match thurm_config::settings::set_keybinding(chord, action) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => into_c(e),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn thurm_settings_overlay_path() -> *mut c_char {
     into_c(
         thurm_config::settings::open_overlay()
@@ -4582,9 +7392,178 @@ pub extern "C" fn thurm_settings_overlay_path() -> *mut c_char {
     )
 }
 
+fn agent_policy_json_for(config_path: &Path) -> String {
+    let view = thurm_config::settings::view_at(config_path);
+    let base_policy = thurm_config::Config::load_from(config_path)
+        .map(|c| c.agents.policy)
+        .unwrap_or_default();
+    let locked_default =
+        (base_policy.default > thurm_config::PolicyDefault::Ask).then_some(base_policy.default);
+    let file_deny_rules: Vec<thurm_config::AgentPolicyRule> = base_policy
+        .rules
+        .iter()
+        .filter(|r| r.action == thurm_config::PolicyAction::Deny)
+        .cloned()
+        .collect();
+
+    let mut policy_default = thurm_config::PolicyDefault::Ask;
+    let mut audit_enabled = true;
+    let mut audit_max_entries = thurm_config::DEFAULT_POLICY_AUDIT_ENTRIES;
+    let mut effective_rules: Vec<thurm_config::AgentPolicyRule> = Vec::new();
+    let mut any_overlay = false;
+    let mut any_file = false;
+
+    if let Some(items) = view.get("settings").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(key) = item.get("key").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !key.starts_with("agents.policy.") {
+                continue;
+            }
+            match item.get("source").and_then(|v| v.as_str()) {
+                Some("overlay") => any_overlay = true,
+                Some("file") => any_file = true,
+                _ => {}
+            }
+            let Some(val) = item.get("value") else {
+                continue;
+            };
+            match key {
+                "agents.policy.default" => {
+                    if let Ok(d) = serde_json::from_value(val.clone()) {
+                        policy_default = d;
+                    }
+                }
+                "agents.policy.audit_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        audit_enabled = b;
+                    }
+                }
+                "agents.policy.audit_max_entries" => {
+                    if let Some(n) = val.as_u64() {
+                        audit_max_entries = n as usize;
+                    }
+                }
+                "agents.policy.rules" => {
+                    if let Ok(r) = serde_json::from_value(val.clone()) {
+                        effective_rules = r;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let editable_rules: Vec<thurm_config::AgentPolicyRule> = if !file_deny_rules.is_empty()
+        && effective_rules.len() >= file_deny_rules.len()
+        && effective_rules[..file_deny_rules.len()] == file_deny_rules[..]
+    {
+        effective_rules[file_deny_rules.len()..].to_vec()
+    } else if !file_deny_rules.is_empty() {
+        let mut remaining_denies = file_deny_rules.clone();
+        effective_rules
+            .into_iter()
+            .filter(|r| {
+                if r.action == thurm_config::PolicyAction::Deny
+                    && let Some(pos) = remaining_denies.iter().position(|d| d == r)
+                {
+                    remaining_denies.remove(pos);
+                    return false;
+                }
+                true
+            })
+            .collect()
+    } else {
+        effective_rules
+    };
+
+    let source = if any_overlay {
+        "overlay"
+    } else if any_file {
+        "file"
+    } else {
+        "default"
+    };
+
+    let mut obj = serde_json::json!({
+        "default": policy_default,
+        "audit_enabled": audit_enabled,
+        "audit_max_entries": audit_max_entries,
+        "source": source,
+        "locked_default": locked_default,
+        "file_deny_rules": file_deny_rules,
+        "rules": editable_rules,
+    });
+    if let Some(err) = view.get("error").filter(|v| !v.is_null())
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("error".to_owned(), err.clone());
+    }
+    obj.to_string()
+}
+
+#[cfg(not(feature = "mobile"))]
+fn agent_policy_save_for(config_path: &Path, raw: &str) -> Result<(), String> {
+    let policy: thurm_config::AgentPolicyConfig =
+        serde_json::from_str(raw).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    policy.validate()?;
+    thurm_config::save_agent_policy(config_path, &policy)
+}
+
+/// Returns the effective `[agents.policy]` configuration and lock/floor metadata as JSON.
+/// Free the returned string with [`thurm_string_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn thurm_agent_policy_json() -> *mut c_char {
+    into_c(agent_policy_json_for(&thurm_config::config_path()))
+}
+
+/// Validates and atomically saves `[agents.policy]` JSON into `settings.toml` (`0600`,
+/// `O_NOFOLLOW`, honoring `config.toml` floors and immutable `deny` rules). Returns `NULL` on
+/// success, or a heap-allocated UTF-8 error string to free with [`thurm_string_free`].
+/// Unsupported on mobile (`feature = "mobile"`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_agent_policy_save(json: *const c_char) -> *mut c_char {
+    #[cfg(feature = "mobile")]
+    {
+        let _ = json;
+        into_c("unsupported on mobile".into())
+    }
+    #[cfg(not(feature = "mobile"))]
+    {
+        if json.is_null() {
+            return into_c("null policy JSON".into());
+        }
+        let Ok(raw) = (unsafe { CStr::from_ptr(json) }).to_str() else {
+            return into_c("invalid UTF-8 in policy JSON".into());
+        };
+        match agent_policy_save_for(&thurm_config::config_path(), raw) {
+            Ok(()) => std::ptr::null_mut(),
+            Err(e) => into_c(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn short_socket_dir(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            // Keep socket paths well under macOS SUN_LEN (104 bytes) even when TMPDIR is long.
+            let dir = std::path::PathBuf::from(format!("/tmp/tf-{tag}-{pid}-{n}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create short socket dir {}: {e}", dir.display()),
+            }
+        }
+    }
 
     #[test]
     fn port_events_reach_the_app_saying_whether_they_are_initial() {
@@ -4745,8 +7724,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use thurm_proto::{Envelope, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-look-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("lk");
         let sock = dir.join("s");
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
@@ -4870,6 +7848,18 @@ mod tests {
         assert_eq!(t["palette"].as_array().unwrap().len(), 16);
         assert!(unsafe { thurm_theme_json(c"no such theme".as_ptr()) }.is_null());
         assert!(unsafe { thurm_theme_json(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn save_custom_theme_validates_and_rejects_bad_input() {
+        let err = unsafe { thurm_save_custom_theme(std::ptr::null()) };
+        assert!(!err.is_null());
+        unsafe { thurm_string_free(err) };
+
+        let bad_json = std::ffi::CString::new(r#"{"name":"../evil","foreground":1,"background":2,"cursor":1,"cursor_text":2,"selection_foreground":2,"selection_background":1,"palette":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}"#).unwrap();
+        let err = unsafe { thurm_save_custom_theme(bad_json.as_ptr()) };
+        assert!(!err.is_null());
+        unsafe { thurm_string_free(err) };
     }
 
     #[test]
@@ -5050,9 +8040,125 @@ mod tests {
             r#"{"Shutdown":{"kill_panes":true}}"#,
             r#"{"SetAppearance":{"dark":false}}"#,
             r#"{"SetTheme":{"spec":"light:catppuccin-latte,dark:catppuccin-mocha"}}"#,
+            r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false},"idempotency_key":"req-1"}}"#,
+            r#"{"ClosePaneUndoable":{"pane":3,"undoable_for_secs":60}}"#,
+            r#"{"ClosePanesUndoable":{"panes":[3,4],"undoable_for_secs":120}}"#,
+            r#""UndoClose""#,
         ] {
             serde_json::from_str::<Request>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
+            agent_policy: true,
+            nvim_open: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
+            replay: true,
+            share: true,
+            presence: true,
+            agent_launcher: true,
+        };
+        let caps_none = RequestCaps::default();
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
+                caps_all,
+            ),
+            Ok(Request::CreatePaneIdempotent {
+                idempotency_key: Some(k),
+                ..
+            }) if k == "k-123"
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
+                caps_none,
+            ),
+            Ok(Request::CreatePane(_))
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false},"idempotency_key":"k-123"}}"#,
+                caps_none,
+            ),
+            Ok(Request::CreatePane(_))
+        ));
+        assert!(parse_request_str(
+            r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"   "}}"#,
+            caps_all,
+        ).is_err());
+        assert!(parse_request_str(
+            r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"   "}}"#,
+            caps_none,
+        ).is_err());
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":null}}"#,
+                caps_all,
+            ),
+            Ok(Request::CreatePane(_))
+        ));
+        assert!(parse_request_str(
+            r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":42}}"#,
+            caps_all,
+        ).is_err());
+        assert!(matches!(
+            parse_request_str(
+                r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":45}}"#,
+                caps_all,
+            ),
+            Ok(Request::ClosePaneUndoable {
+                pane: 9,
+                undoable_for_secs: 45,
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":45}}"#,
+                caps_none,
+            ),
+            Ok(Request::ClosePane { pane: 9 })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"ClosePanesUndoable":{"panes":[9,10],"undoable_for_secs":45}}"#,
+                caps_all,
+            ),
+            Ok(Request::ClosePanesUndoable {
+                ref panes,
+                undoable_for_secs: 45,
+            }) if panes == &[9, 10]
+        ));
+        assert!(parse_request_str(
+            r#"{"ClosePanesUndoable":{"panes":[9,10],"undoable_for_secs":45}}"#,
+            caps_none,
+        ).is_err());
+        assert!(matches!(
+            parse_request_str(r#""UndoClose""#, caps_all),
+            Ok(Request::UndoClose)
+        ));
+        assert!(parse_request_str(r#""UndoClose""#, caps_none).is_err());
+        assert!(parse_request_str(
+            r#"{"RetiredManagedChat":{"payload":"{}"}}"#,
+            caps_all,
+        ).is_err());
+        assert!(parse_request_str(
+            r#"{"RetiredAgentHistory":{"pane":1,"before_seq":null,"limit":10}}"#,
+            caps_all,
+        ).is_err());
+        assert!(parse_request_str(r#"{"ManagedChat":{"payload":"{}"}}"#, caps_all).is_err());
+        assert!(parse_request_str(
+            r#"{"AgentHistory":{"pane":1,"before_seq":null,"limit":10}}"#,
+            caps_all,
+        ).is_err());
         let ev = serde_json::to_string(&Event::ConfigReloaded).unwrap();
         assert_eq!(ev, r#""ConfigReloaded""#);
         let ev = serde_json::to_string(&Event::ClipboardQuery {
@@ -6033,9 +9139,74 @@ mod tests {
         assert_eq!(v0["Notify"]["pane"], 4);
         assert_eq!(v0["Notify"]["permission"], 9);
         assert_eq!(v0["Notify"]["request"], "Bash: git status");
+        assert_eq!(v0["Notify"]["escalated"], false);
+        assert_eq!(v0["Notify"]["policy_rule"], serde_json::Value::Null);
         let v1: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
         assert_eq!(v1["Notify"]["pane"], 5);
         assert!(v1["Notify"].get("request").is_none());
+        assert_eq!(v1["Notify"]["escalated"], false);
+        assert_eq!(v1["Notify"]["policy_rule"], serde_json::Value::Null);
+
+        handle_event(
+            &shared,
+            Event::NotifyPromptV2 {
+                pane: 6,
+                title: "Claude Code".into(),
+                body: "Permission escalated".into(),
+                permission: Some(11),
+                sound: Some("Sosumi".into()),
+                request: Some("Bash: rm -rf target".into()),
+                escalated: true,
+                policy_rule: Some("escalate-destructive".into()),
+            },
+            Some(on_ev),
+            None,
+            &ctx,
+        );
+        handle_event(
+            &shared,
+            Event::PolicyAuditAdded(thurm_proto::PolicyAuditEntry {
+                id: 1,
+                timestamp_ms: 1_700_000_000_000,
+                pane: 6,
+                agent: "claude".into(),
+                workspace: None,
+                repo_root: None,
+                tool: Some("Bash".into()),
+                verbatim_request: Some("Bash: rm -rf target".into()),
+                decision: thurm_proto::PolicyDecisionKind::Escalate,
+                rule_name: Some("escalate-destructive".into()),
+                safety_override: Some("destructive".into()),
+                escalated: true,
+            }),
+            Some(on_ev),
+            None,
+            &ctx,
+        );
+
+        handle_event(
+            &shared,
+            Event::EventDropped { count: 12 },
+            Some(on_ev),
+            None,
+            &ctx,
+        );
+        let got_after = events.lock().clone();
+        assert_eq!(got_after.len(), 5);
+        let v2: serde_json::Value = serde_json::from_str(&got_after[2]).unwrap();
+        assert_eq!(v2["Notify"]["pane"], 6);
+        assert_eq!(v2["Notify"]["permission"], 11);
+        assert_eq!(v2["Notify"]["sound"], "Sosumi");
+        assert_eq!(v2["Notify"]["request"], "Bash: rm -rf target");
+        assert_eq!(v2["Notify"]["escalated"], true);
+        assert_eq!(v2["Notify"]["policy_rule"], "escalate-destructive");
+        let v3: serde_json::Value = serde_json::from_str(&got_after[3]).unwrap();
+        assert_eq!(v3["PolicyAuditAdded"]["id"], 1);
+        assert_eq!(v3["PolicyAuditAdded"]["decision"], "escalate");
+        assert_eq!(v3["PolicyAuditAdded"]["escalated"], true);
+        let v4: serde_json::Value = serde_json::from_str(&got_after[4]).unwrap();
+        assert_eq!(v4["EventDropped"]["count"], 12);
+
         drop(ctx);
         unsafe { drop(Arc::from_raw(raw as *const Mutex<Vec<String>>)) };
     }
@@ -6784,9 +9955,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use thurm_proto::{Envelope, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-hello-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("hl");
         let sock = dir.join("s.sock");
         let ln = UnixListener::bind(&sock).unwrap();
         let hello_count = Arc::new(AtomicUsize::new(0));
@@ -6866,11 +10035,17 @@ mod tests {
             assert!(caps.contains(&thurm_proto::CAP_DEFLATE));
             assert!(caps.contains(&thurm_proto::CAP_PORT_EVENTS));
             assert!(caps.contains(&thurm_proto::CAP_PASSIVE_UI));
+            assert!(caps.contains(&thurm_proto::CAP_REMOTE_EXT_UI));
+            assert!(caps.contains(&thurm_proto::CAP_BROWSER));
+            assert!(caps.contains(&thurm_proto::CAP_EXT_OPEN_APP));
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(!remote_capabilities().contains(&thurm_proto::CAP_BROWSER));
+            assert!(!remote_capabilities().contains(&thurm_proto::CAP_EXT_OPEN_APP));
         }
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-rcaps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("rc");
         let sock = dir.join("ssh-like.sock");
         let ln = UnixListener::bind(&sock).unwrap();
         let (caps_tx, caps_rx) = std::sync::mpsc::channel();
@@ -6936,6 +10111,29 @@ mod tests {
                 seen.iter().any(|c| c == thurm_proto::CAP_PORT_EVENTS),
                 "{seen:?}"
             );
+            assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_REMOTE_EXT_UI),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_BROWSER),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_EXT_OPEN_APP),
+                "{seen:?}"
+            );
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(
+                !seen.iter().any(|c| c == thurm_proto::CAP_BROWSER),
+                "{seen:?}"
+            );
+            assert!(
+                !seen.iter().any(|c| c == thurm_proto::CAP_EXT_OPEN_APP),
+                "{seen:?}"
+            );
         }
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();
@@ -6947,9 +10145,7 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use thurm_proto::{Envelope, codec};
 
-        let dir = std::env::temp_dir().join(format!("thurm-ffi-hstout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_socket_dir("hs");
         let sock = dir.join("stalled.sock");
         let ln = UnixListener::bind(&sock).unwrap();
         let server = std::thread::spawn(move || {
@@ -6965,6 +10161,7 @@ mod tests {
         let client = unsafe {
             connect_to(
                 remote_capabilities(),
+                0,
                 sock.clone(),
                 std::ptr::null(),
                 c"ThurmTest".as_ptr(),
@@ -8907,9 +12104,12 @@ mod tests {
             entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
             0
         );
+        assert!(!unsafe { thurm_has_selection(std::ptr::null_mut(), 1) });
+        assert!(!unsafe { thurm_has_selection(client, 999) });
+        assert!(!unsafe { thurm_has_selection(client, 1) });
 
-        // Hold `entry.pane` lock across both `thurm_input` and `thurm_paste`: must not deadlock.
         let held = entry.pane.lock();
+        assert!(!unsafe { thurm_has_selection(client, 1) });
         unsafe { thurm_input(client, 1, b"abc".as_ptr(), 3) };
         unsafe { thurm_paste(client, 1, c"def".as_ptr()) };
 
@@ -8923,7 +12123,6 @@ mod tests {
         }
         drop(held);
 
-        // Once a selection exists (`HAS_SELECTION != 0`), `thurm_input` must clear it and fire on_frame.
         let _ = c.local_request(Request::Selection {
             pane: 1,
             op: SelectionOp::SelectAll,
@@ -8932,6 +12131,10 @@ mod tests {
             entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
             0
         );
+        {
+            let _held = entry.pane.lock();
+            assert!(unsafe { thurm_has_selection(client, 1) });
+        }
         frames.lock().clear();
 
         unsafe { thurm_input(client, 1, b"x".as_ptr(), 1) };
@@ -8943,6 +12146,7 @@ mod tests {
             entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
             0
         );
+        assert!(!unsafe { thurm_has_selection(client, 1) });
         assert_eq!(*frames.lock(), vec![1]);
 
         unsafe { thurm_disconnect(client) };
@@ -9114,6 +12318,13 @@ mod tests {
             unsafe { thurm_set_warm_limit(d.client, 4) };
             unsafe { thurm_subscribe(d.client, 2) };
             d.sync();
+            // Publish a grid + block snapshot for pane 2 before parking it warm so we verify
+            // warm-overflow eviction frees the serialized `published_blocks` payload immediately.
+            assert_eq!(d.read_row0(2), Some((40, 10, "pane-2".into())));
+            {
+                let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
+                assert!(shared.published_blocks.lock().contains_key(&2));
+            }
             let _ = d.take_ops();
             unsafe { thurm_unsubscribe(d.client, 2) };
 
@@ -9151,6 +12362,10 @@ mod tests {
             assert_eq!(d.take_ops(), vec![SubOp::Unsub(2)]);
             let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
             assert!(shared.local_entry(2).is_none());
+            assert!(
+                !shared.published_blocks.lock().contains_key(&2),
+                "warm-overflow eviction must immediately free captured published_blocks JSON without another grid lock"
+            );
             assert_eq!(shared.warm_queued_bytes.load(Ordering::Acquire), 0);
 
             // Re-subscribing after overflow eviction re-attaches cleanly.
@@ -9361,5 +12576,5017 @@ mod tests {
         assert_eq!(id1, unsafe { client_ref(d1.client) }.unwrap().shared.id);
         assert_eq!(id2, unsafe { client_ref(d2.client) }.unwrap().shared.id);
         assert_eq!(unsafe { thurm_connection_id(d1.client) }, id1);
+    }
+
+    #[test]
+    fn inline_attach_with_open_sync_update_flushes_on_deadline() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_subscribe(d.client, 7) };
+        d.sync();
+        let _ = d.take_frames();
+
+        // Small state (<= INLINE_ATTACH_MAX) ending inside an open DEC 2026 sync update.
+        d.push(Event::Attach {
+            pane: 7,
+            size: PaneSize {
+                cols: 40,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"\x1b[?2026hhello-after-sync".to_vec(),
+        });
+        d.sync();
+
+        // The DEC 2026 sync deadline (~150 ms) must fire on_frame and expose the grid
+        // without requiring subsequent PTY output or user input.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !d.take_frames().contains(&7) {
+            assert!(
+                Instant::now() < deadline,
+                "inline attach inside DEC 2026 sync never flushed on_frame"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(d.read_row0(7), Some((40, 5, "hello-after-sync".into())));
+    }
+
+    #[test]
+    fn ffi_close_pane_undoable_degrades_without_capability() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, PaneInfo, ServerMessage, codec};
+
+        let spawn_mock = |with_undo_cap: bool| {
+            let (client_stream, mut peer) = UnixStream::pair().unwrap();
+            let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let rec_clone = received.clone();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+                let caps: Vec<String> = thurm_proto::CAPABILITIES
+                    .iter()
+                    .filter(|&&c| with_undo_cap || c != thurm_proto::CAP_UNDO_CLOSE)
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                codec::write_message(
+                    &mut peer,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: caps,
+                        }),
+                    },
+                )
+                .unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                    rec_clone.lock().push(env.request.clone());
+                    let resp = match env.request {
+                        Request::UndoClose => Ok(Response::UndoRestored {
+                            panes: vec![PaneInfo {
+                                id: 9,
+                                title: "zsh".into(),
+                                alive: true,
+                                ..Default::default()
+                            }],
+                        }),
+                        _ => Ok(Response::Ok),
+                    };
+                    let _ = codec::write_message(
+                        &mut peer,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: resp,
+                        },
+                    );
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                    .map(|c| (c, None))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            (c, received, server)
+        };
+
+        // Older daemon without CAP_UNDO_CLOSE: ClosePaneUndoable degrades to ClosePane.
+        let (legacy_c, legacy_reqs, legacy_srv) = spawn_mock(false);
+        let req = std::ffi::CString::new(r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":60}}"#).unwrap();
+        let resp_ptr = unsafe { thurm_request(legacy_c, req.as_ptr()) };
+        let resp_str = unsafe { std::ffi::CStr::from_ptr(resp_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(resp_ptr) };
+        assert_eq!(resp_str, r#""Ok""#);
+
+        let undo_req = std::ffi::CString::new(r#""UndoClose""#).unwrap();
+        let undo_ptr = unsafe { thurm_request(legacy_c, undo_req.as_ptr()) };
+        let undo_str = unsafe { std::ffi::CStr::from_ptr(undo_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(undo_ptr) };
+        assert!(undo_str.contains("error"), "{undo_str}");
+
+        unsafe { thurm_disconnect(legacy_c) };
+        legacy_srv.join().unwrap();
+        let reqs = legacy_reqs.lock();
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(reqs[0], Request::ClosePane { pane: 9 }));
+
+        // Modern daemon with CAP_UNDO_CLOSE: sends ClosePaneUndoable, ClosePanesUndoable, and UndoClose.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(true);
+        for raw in [
+            r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":60}}"#,
+            r#"{"ClosePanesUndoable":{"panes":[9,10],"undoable_for_secs":60}}"#,
+            r#""UndoClose""#,
+        ] {
+            let cs = std::ffi::CString::new(raw).unwrap();
+            let ptr = unsafe { thurm_request(modern_c, cs.as_ptr()) };
+            let out = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            assert!(!out.contains("\"error\""), "unexpected error for {raw}: {out}");
+            if raw == r#""UndoClose""# {
+                assert!(out.contains("\"UndoRestored\""), "{out}");
+            }
+        }
+        unsafe { thurm_disconnect(modern_c) };
+        modern_srv.join().unwrap();
+        let reqs = modern_reqs.lock();
+        assert!(matches!(
+            reqs.as_slice(),
+            [
+                Request::ClosePaneUndoable { pane: 9, undoable_for_secs: 60 },
+                Request::ClosePanesUndoable { panes, undoable_for_secs: 60 },
+                Request::UndoClose,
+            ] if panes == &[9, 10]
+        ));
+    }
+
+    #[test]
+    fn ffi_undo_close_exports_validation_clamping_and_fallback() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, PaneInfo, ServerMessage, codec};
+
+        // NULL client / pointer / count validation must fail closed without dereferencing.
+        unsafe {
+            assert!(!thurm_supports_undo_close(std::ptr::null_mut()));
+            assert!(!thurm_close_pane_undoable(std::ptr::null_mut(), 1, 120));
+            assert!(!thurm_close_panes_undoable(std::ptr::null_mut(), [1u64].as_ptr(), 1, 120));
+            assert!(thurm_undo_close(std::ptr::null_mut()).is_null());
+        }
+
+        let spawn_mock = |with_undo_cap: bool, undo_empty: bool| {
+            let (client_stream, mut peer) = UnixStream::pair().unwrap();
+            let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let rec_clone = received.clone();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+                let caps: Vec<String> = thurm_proto::CAPABILITIES
+                    .iter()
+                    .filter(|&&c| with_undo_cap || c != thurm_proto::CAP_UNDO_CLOSE)
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                codec::write_message(
+                    &mut peer,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: caps,
+                        }),
+                    },
+                )
+                .unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                    rec_clone.lock().push(env.request.clone());
+                    let resp = match env.request {
+                        Request::UndoClose if undo_empty => Err("nothing to undo close".into()),
+                        Request::UndoClose => Ok(Response::UndoRestored {
+                            panes: vec![
+                                PaneInfo {
+                                    id: 11,
+                                    title: "zsh".into(),
+                                    alive: true,
+                                    ..Default::default()
+                                },
+                                PaneInfo {
+                                    id: 12,
+                                    title: "nvim".into(),
+                                    alive: true,
+                                    ..Default::default()
+                                },
+                            ],
+                        }),
+                        _ => Ok(Response::Ok),
+                    };
+                    let _ = codec::write_message(
+                        &mut peer,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: resp,
+                        },
+                    );
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                    .map(|c| (c, None))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            (c, received, server)
+        };
+
+        // Older daemon without CAP_UNDO_CLOSE degrades cleanly to ClosePane and returns NULL on undo.
+        let (legacy_c, legacy_reqs, legacy_srv) = spawn_mock(false, false);
+        unsafe {
+            assert!(!thurm_supports_undo_close(legacy_c));
+            assert!(thurm_close_pane_undoable(legacy_c, 7, 120));
+            let batch = [8u64, 9u64];
+            assert!(thurm_close_panes_undoable(legacy_c, batch.as_ptr(), batch.len(), 120));
+            assert!(thurm_undo_close(legacy_c).is_null());
+            thurm_disconnect(legacy_c);
+        }
+        legacy_srv.join().unwrap();
+        assert!(matches!(
+            legacy_reqs.lock().as_slice(),
+            [
+                Request::ClosePane { pane: 7 },
+                Request::ClosePane { pane: 8 },
+                Request::ClosePane { pane: 9 },
+            ]
+        ));
+
+        // Modern daemon: bounds checks, TTL clamping, 0-TTL fallback, and JSON array return.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(true, false);
+        unsafe {
+            assert!(thurm_supports_undo_close(modern_c));
+            assert!(!thurm_close_panes_undoable(modern_c, std::ptr::null(), 1, 120));
+            let one = [1u64];
+            assert!(!thurm_close_panes_undoable(modern_c, one.as_ptr(), 0, 120));
+            let too_many: Vec<u64> = (1..=(thurm_proto::MAX_UNDO_GROUP_PANES as u64 + 1)).collect();
+            assert!(!thurm_close_panes_undoable(
+                modern_c,
+                too_many.as_ptr(),
+                too_many.len(),
+                120
+            ));
+            let dup = [4u64, 4u64];
+            assert!(!thurm_close_panes_undoable(modern_c, dup.as_ptr(), dup.len(), 120));
+
+            // Clamped above MAX_UNDOABLE_FOR_SECS; 0 falls back to immediate ClosePane.
+            assert!(thurm_close_pane_undoable(modern_c, 10, 9999));
+            assert!(thurm_close_pane_undoable(modern_c, 10, 0));
+            let pair = [11u64, 12u64];
+            assert!(thurm_close_panes_undoable(modern_c, pair.as_ptr(), pair.len(), 9999));
+
+            let ptr = thurm_undo_close(modern_c);
+            assert!(!ptr.is_null());
+            let json = std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            thurm_string_free(ptr);
+            let parsed: Vec<PaneInfo> = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.len(), 2);
+            assert_eq!(parsed[0].id, 11);
+            assert_eq!(parsed[1].id, 12);
+            thurm_disconnect(modern_c);
+        }
+        modern_srv.join().unwrap();
+        assert!(matches!(
+            modern_reqs.lock().as_slice(),
+            [
+                Request::ClosePaneUndoable {
+                    pane: 10,
+                    undoable_for_secs
+                },
+                Request::ClosePane { pane: 10 },
+                Request::ClosePanesUndoable {
+                    panes,
+                    undoable_for_secs: batch_secs
+                },
+                Request::UndoClose,
+            ] if *undoable_for_secs == thurm_proto::MAX_UNDOABLE_FOR_SECS
+                && *batch_secs == thurm_proto::MAX_UNDOABLE_FOR_SECS
+                && panes == &[11, 12]
+        ));
+
+        // Empty daemon undo stack returns NULL cleanly.
+        let (empty_c, _, empty_srv) = spawn_mock(true, true);
+        unsafe {
+            assert!(thurm_undo_close(empty_c).is_null());
+            thurm_disconnect(empty_c);
+        }
+        empty_srv.join().unwrap();
+    }
+
+    #[test]
+    fn ffi_undo_close_evicts_stale_warm_cache_and_delivers_subsequent_pane_closed() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Event, PaneInfo, PaneSize, ServerMessage, codec};
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let events_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let events_clone = events_seen.clone();
+
+        let (stage_tx, stage_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+
+            let mut attach_count = 0usize;
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                match env.request {
+                    Request::Subscribe { pane } | Request::SubscribeSince { pane, .. } => {
+                        attach_count += 1;
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                        let state = if attach_count == 1 {
+                            b"BEFORE_CLOSE".to_vec()
+                        } else {
+                            b"RESTORED_LIVE".to_vec()
+                        };
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Event(Event::Attach {
+                                pane,
+                                size: PaneSize {
+                                    cols: 40,
+                                    rows: 10,
+                                    cell_width: 8,
+                                    cell_height: 16,
+                                },
+                                state,
+                            }),
+                        )
+                        .unwrap();
+                        if attach_count == 2 {
+                            codec::write_message(
+                                &mut peer,
+                                &ServerMessage::Event(Event::Output {
+                                    pane,
+                                    data: b"!".to_vec(),
+                                }),
+                            )
+                            .unwrap();
+                            let _ = stage_tx.send(());
+                        }
+                    }
+                    Request::ClosePaneUndoable { .. } => {
+                        // Intentionally omit Event::PaneClosed here so cache eviction on request
+                        // dispatch is tested directly before UndoClose/re-subscribe.
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Request::UndoClose => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::UndoRestored {
+                                    panes: vec![PaneInfo {
+                                        id: 5,
+                                        title: "zsh".into(),
+                                        alive: true,
+                                        ..Default::default()
+                                    }],
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Request::ClosePane { pane } => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Event(Event::PaneClosed { pane }),
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        unsafe extern "C" fn on_ev(ctx: *mut c_void, json: *const c_char) {
+            let log = unsafe { &*(ctx as *const Mutex<Vec<String>>) };
+            let s = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+            log.lock().push(s);
+        }
+
+        let ev_ctx = Arc::into_raw(events_clone) as *mut c_void;
+
+        let c = new_connection(Some(on_ev), None, ev_ctx, |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        unsafe {
+            thurm_set_warm_limit(c, 1);
+            thurm_subscribe(c, 5);
+            let mut info = std::mem::zeroed::<thurm_grid_info>();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                assert!(std::time::Instant::now() < deadline, "initial attach timeout");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            thurm_grid_unlock(c, 5);
+
+            // Async ClosePaneUndoable followed immediately by async UndoClose (tests requestAsync path too).
+            let close_req = CString::new(r#"{"ClosePaneUndoable":{"pane":5,"undoable_for_secs":60}}"#).unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+            unsafe extern "C" fn async_cb(ctx: *mut c_void, json: *mut c_char) {
+                let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<String>) };
+                let s = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+                unsafe { thurm_string_free(json) };
+                let _ = tx.send(s);
+            }
+            thurm_request_async(
+                c,
+                close_req.as_ptr(),
+                5000,
+                Some(async_cb),
+                Box::into_raw(Box::new(done_tx)) as *mut c_void,
+            );
+            assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), r#""Ok""#);
+
+            // Local cache (active + warm) for pane 5 must already be evicted before UndoClose.
+            assert!(!thurm_grid_lock(c, 5, &mut info, &mut cells));
+
+            let undo_req = CString::new(r#""UndoClose""#).unwrap();
+            let (undo_tx, undo_rx) = std::sync::mpsc::channel::<String>();
+            thurm_request_async(
+                c,
+                undo_req.as_ptr(),
+                5000,
+                Some(async_cb),
+                Box::into_raw(Box::new(undo_tx)) as *mut c_void,
+            );
+            let undo_resp = undo_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(undo_resp.contains("UndoRestored"), "{undo_resp}");
+
+            // Re-subscribe restored pane 5 and verify a fresh attach/output rather than stale warm_hit.
+            thurm_subscribe(c, 5);
+            stage_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            let ping = CString::new(r#""Ping""#).unwrap();
+            let ping_ptr = thurm_request_timeout(c, ping.as_ptr(), 5000);
+            thurm_string_free(ping_ptr);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                    let row0: String = (0..info.cols as usize)
+                        .filter_map(|col| char::from_u32((*cells.add(col)).ch))
+                        .collect();
+                    thurm_grid_unlock(c, 5);
+                    if row0.contains("RESTORED_LIVE!") {
+                        break;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "restored grid lost or missing output");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            // A subsequent genuine ClosePane must deliver Event::PaneClosed normally and clear the grid.
+            let close_now = CString::new(r#"{"ClosePane":{"pane":5}}"#).unwrap();
+            let close_ptr = thurm_request_timeout(c, close_now.as_ptr(), 5000);
+            thurm_string_free(close_ptr);
+            let ping_ptr = thurm_request_timeout(c, ping.as_ptr(), 5000);
+            thurm_string_free(ping_ptr);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let saw_closed = events_seen.lock().iter().any(|e| e.contains("PaneClosed"));
+                if saw_closed {
+                    if thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                        thurm_grid_unlock(c, 5);
+                    } else {
+                        break;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "subsequent PaneClosed not delivered: {:?}", *events_seen.lock());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            thurm_disconnect(c);
+        }
+        server.join().unwrap();
+        drop(unsafe { Arc::from_raw(ev_ctx as *const Mutex<Vec<String>>) });
+
+        // Verify fallback loop breaks on first Disconnected without attempting remaining panes.
+        let (dc_stream, mut dc_peer) = UnixStream::pair().unwrap();
+        let reqs = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let reqs_c = reqs.clone();
+        let dc_srv = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut dc_peer).unwrap().unwrap();
+            let caps: Vec<String> = thurm_proto::CAPABILITIES
+                .iter()
+                .filter(|&&c| c != thurm_proto::CAP_UNDO_CLOSE)
+                .map(|c| (*c).to_owned())
+                .collect();
+            codec::write_message(
+                &mut dc_peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: caps,
+                    }),
+                },
+            )
+            .unwrap();
+            if let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut dc_peer) {
+                reqs_c.lock().push(env.request);
+            }
+            drop(dc_peer);
+        });
+        let dc_c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(dc_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let batch = [1u64, 2, 3, 4];
+        assert!(!unsafe { thurm_close_panes_undoable(dc_c, batch.as_ptr(), batch.len(), 120) });
+        unsafe { thurm_disconnect(dc_c) };
+        dc_srv.join().unwrap();
+        assert_eq!(reqs.lock().len(), 1);
+    }
+
+    #[test]
+    fn failed_undoable_close_preserves_live_pane_cache_and_output() {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Event, PaneSize, ServerMessage, codec};
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let mut fail_count = 0usize;
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                match env.request {
+                    Request::Subscribe { pane } => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Event(Event::Attach {
+                                pane,
+                                size: PaneSize {
+                                    cols: 40,
+                                    rows: 10,
+                                    cell_width: 8,
+                                    cell_height: 16,
+                                },
+                                state: b"LIVE_INIT".to_vec(),
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    Request::ClosePaneUndoable { pane, .. } => {
+                        fail_count += 1;
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Err("undo queue full".into()),
+                            },
+                        )
+                        .unwrap();
+                        // Pane stays alive on the daemon and emits fresh output.
+                        let msg = format!("_OK{fail_count}");
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Event(Event::Output {
+                                pane,
+                                data: msg.into_bytes(),
+                            }),
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        unsafe {
+            thurm_subscribe(c, 5);
+            let mut info = std::mem::zeroed::<thurm_grid_info>();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                assert!(std::time::Instant::now() < deadline, "initial attach timeout");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            thurm_grid_unlock(c, 5);
+
+            // 1. Sync thurm_close_pane_undoable fails -> local grid stays live and receives _OK1.
+            assert!(!thurm_close_pane_undoable(c, 5, 60));
+
+            // 2. Async thurm_request_async ClosePaneUndoable fails -> grid stays live and receives _OK2.
+            let close_req = CString::new(r#"{"ClosePaneUndoable":{"pane":5,"undoable_for_secs":60}}"#).unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+            unsafe extern "C" fn async_cb(ctx: *mut c_void, json: *mut c_char) {
+                let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<String>) };
+                let s = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+                unsafe { thurm_string_free(json) };
+                let _ = tx.send(s);
+            }
+            thurm_request_async(
+                c,
+                close_req.as_ptr(),
+                5000,
+                Some(async_cb),
+                Box::into_raw(Box::new(done_tx)) as *mut c_void,
+            );
+            let resp = done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(resp.contains("undo queue full"), "{resp}");
+
+            // 3. Fire-and-forget thurm_send ClosePaneUndoable fails -> grid stays live and receives _OK3.
+            thurm_send(c, close_req.as_ptr());
+
+            let ping = CString::new(r#""Ping""#).unwrap();
+            let ping_ptr = thurm_request_timeout(c, ping.as_ptr(), 5000);
+            thurm_string_free(ping_ptr);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                    let row0: String = (0..info.cols as usize)
+                        .filter_map(|col| char::from_u32((*cells.add(col)).ch))
+                        .collect();
+                    thurm_grid_unlock(c, 5);
+                    if row0.contains("LIVE_INIT_OK1_OK2_OK3") {
+                        break;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "failed undoable close evicted live pane cache or dropped output"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            thurm_disconnect(c);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn copy_mode_ffi_lifecycle_search_yank_sgr8_null_safety_and_unlock_before_fire_frame() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+        // Null-pointer & missing-pane safety.
+        unsafe {
+            assert!(thurm_pane_copy_mode_enter(std::ptr::null_mut(), 1).is_null());
+            assert!(!thurm_pane_copy_mode_exit(std::ptr::null_mut(), 1));
+            assert!(thurm_pane_copy_mode_state(std::ptr::null_mut(), 1).is_null());
+            assert!(
+                thurm_pane_copy_mode_key(std::ptr::null_mut(), 1, c"{}".as_ptr()).is_null()
+            );
+        }
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Request>();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = req_tx.send(env.request);
+            }
+        });
+
+        struct FrameProbe {
+            shared: std::sync::Mutex<Option<Arc<Shared>>>,
+            frames: Mutex<Vec<(PaneId, bool)>>,
+        }
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let probe = unsafe { &*ctx.cast::<FrameProbe>() };
+            let lock_free = probe
+                .shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.local_entry(pane))
+                .is_some_and(|e| e.pane.try_lock().is_some());
+            probe.frames.lock().push((pane, lock_free));
+        }
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            drop(unsafe { Box::from_raw(ctx.cast::<FrameProbe>()) });
+        }
+
+        let probe = Box::new(FrameProbe {
+            shared: std::sync::Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        });
+        let probe_ptr: *mut FrameProbe = Box::into_raw(probe);
+        let client = new_connection(None, Some(on_frame), probe_ptr.cast(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        unsafe {
+            *(*probe_ptr).shared.lock().unwrap() = Some(Arc::clone(&c.shared));
+        }
+
+        // Null key_json / oversized key_json / invalid JSON / unknown pane return NULL or false.
+        let oversized = std::ffi::CString::new(format!("{{\"key\":{{\"Char\":\"a\"}},\"text\":\"{}\"}}", "x".repeat(5000))).unwrap();
+        unsafe {
+            assert!(thurm_pane_copy_mode_enter(client, 99).is_null());
+            assert!(!thurm_pane_copy_mode_exit(client, 99));
+            assert!(thurm_pane_copy_mode_state(client, 99).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, std::ptr::null()).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, oversized.as_ptr()).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, c"not-json".as_ptr()).is_null());
+        }
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+        // Enable mouse reporting mode (1000) & scrollback lines, plus SGR 8 concealed text.
+        for i in 0..8 {
+            let line = format!("hist-{i}\r\n");
+            term.advance(line.as_bytes());
+        }
+        term.advance(b"\x1b[?1000h");
+        term.advance(b"alpha \x1b[8mSECRET\x1b[28m omega\r\n");
+        term.advance(b"needle one needle two\r\n");
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        // Inactive state returns NULL.
+        assert!(unsafe { thurm_pane_copy_mode_state(client, 1) }.is_null());
+        assert!(!unsafe { thurm_pane_copy_mode_exit(client, 1) });
+
+        let take_json = |ptr: *mut c_char| -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+
+        // Enter Copy Mode -> snapshot active, frame fired outside LocalPane lock.
+        let enter = take_json(unsafe { thurm_pane_copy_mode_enter(client, 1) });
+        assert_eq!(enter["active"], true);
+        assert_eq!(enter["pending"], "none");
+        assert!(enter["total_rows"].as_u64().unwrap() >= 6);
+        let state = take_json(unsafe { thurm_pane_copy_mode_state(client, 1) });
+        assert_eq!(state["cursor_row"], enter["cursor_row"]);
+
+        let send_key = |json: &str| -> serde_json::Value {
+            let cs = std::ffi::CString::new(json).unwrap();
+            take_json(unsafe { thurm_pane_copy_mode_key(client, 1, cs.as_ptr()) })
+        };
+
+        // Incremental search `/needle` + Enter + `n`.
+        let r = send_key(r#"{"key":{"Char":"/"},"mods":0,"action":"Press","text":"/","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "handled");
+        assert_eq!(r["snapshot"]["pending"], "search_forward");
+        for ch in ['n', 'e', 'e', 'd', 'l', 'e'] {
+            let payload = serde_json::json!({
+                "key": {"Char": ch.to_string()},
+                "mods": 0,
+                "action": "Press",
+                "text": ch.to_string(),
+                "shifted": serde_json::Value::Null,
+                "base_layout": serde_json::Value::Null,
+            });
+            let r = send_key(&payload.to_string());
+            assert_eq!(r["outcome"], "handled");
+        }
+        let r = send_key(r#"{"key":{"Named":"Enter"},"mods":0,"action":"Press","text":"","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "handled");
+        assert_eq!(r["snapshot"]["pending"], "none");
+        assert_eq!(r["snapshot"]["search_query"], "needle");
+        assert_eq!(r["snapshot"]["match_count"], 2);
+        assert_eq!(r["snapshot"]["focused_match_index"], 0);
+
+        let r = send_key(r#"{"key":{"Char":"n"},"mods":0,"action":"Press","text":"n","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "handled");
+        assert_eq!(r["snapshot"]["focused_match_index"], 1);
+
+        // Start selection (`v`) + check `thurm_grid_lock` exposes block cursor &
+        // SELECTED / SEARCH_MATCH / SEARCH_FOCUS cell flags end-to-end.
+        let r = send_key(r#"{"key":{"Char":"v"},"mods":0,"action":"Press","text":"v","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["selection_kind"], "char");
+        let top_before_wheel = r["snapshot"]["viewport_top_row"].as_u64().unwrap();
+        let mut grid_info = thurm_grid_info::default();
+        let mut cells_ptr: *const thurm_cell = std::ptr::null();
+        assert!(unsafe { thurm_grid_lock(client, 1, &mut grid_info, &mut cells_ptr) });
+        let cells = unsafe {
+            std::slice::from_raw_parts(cells_ptr, grid_info.cols as usize * grid_info.rows as usize)
+        };
+        assert_eq!(grid_info.cursor_shape, thurm_proto::CursorShape::Block as u8);
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SELECTED != 0));
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SEARCH_MATCH != 0));
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SEARCH_FOCUS != 0));
+        unsafe { thurm_grid_unlock(client, 1) };
+        let _ = send_key(r#"{"key":{"Named":"Escape"},"mods":0,"action":"Press","text":"","shifted":null,"base_layout":null}"#);
+
+        // Mouse and wheel while in Copy Mode: no PTY input bytes leaked, no VT selection started,
+        // and wheel scrolls the local viewport.
+        let mouse_ev = thurm_mouse_event {
+            kind: 0,
+            button: 0,
+            mods: 0,
+            clicks: 1,
+            col: 2,
+            row: 1,
+            right_half: false,
+            x: 16,
+            y: 16,
+        };
+        unsafe { thurm_mouse(client, 1, &mouse_ev) };
+        unsafe { thurm_wheel(client, 1, 2, 2, 1, 0) };
+        let after_wheel = take_json(unsafe { thurm_pane_copy_mode_state(client, 1) });
+        assert!(after_wheel["viewport_top_row"].as_u64().unwrap() < top_before_wheel);
+        assert!(req_rx.try_recv().is_err(), "mouse/wheel in Copy Mode must not send PTY input");
+
+        // Count + pending `3g`: check count and pending fields before second `g`.
+        let r = send_key(r#"{"key":{"Char":"3"},"mods":0,"action":"Press","text":"3","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["count"], 3);
+        let r = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["pending"], "g");
+        let r = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["pending"], "none");
+
+        // Jump to line with `alpha`, select line (`V`), yank (`y`) -> blanks SGR 8 "SECRET".
+        let _ = send_key(r#"{"key":{"Char":"9"},"mods":0,"action":"Press","text":"9","shifted":null,"base_layout":null}"#);
+        let _ = send_key(r#"{"key":{"Char":"G"},"mods":1,"action":"Press","text":"G","shifted":"G","base_layout":null}"#);
+        let r = send_key(r#"{"key":{"Char":"V"},"mods":1,"action":"Press","text":"V","shifted":"V","base_layout":null}"#);
+        assert_eq!(r["snapshot"]["selection_kind"], "line");
+        let r = send_key(r#"{"key":{"Char":"y"},"mods":0,"action":"Press","text":"y","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "yank");
+        let yanked = r["yanked"].as_str().unwrap();
+        assert!(yanked.contains("alpha"), "got {yanked:?}");
+        assert!(yanked.contains("omega"), "got {yanked:?}");
+        assert!(!yanked.contains("SECRET"), "SGR 8 concealed text leaked: {yanked:?}");
+        assert!(unsafe { thurm_pane_copy_mode_state(client, 1) }.is_null());
+
+        // Re-enter and exit explicitly.
+        let _ = take_json(unsafe { thurm_pane_copy_mode_enter(client, 1) });
+        assert!(unsafe { thurm_pane_copy_mode_exit(client, 1) });
+        assert!(!unsafe { thurm_pane_copy_mode_exit(client, 1) });
+
+        // Re-enter and exit via `q`.
+        let _ = take_json(unsafe { thurm_pane_copy_mode_enter(client, 1) });
+        let r = send_key(r#"{"key":{"Char":"q"},"mods":0,"action":"Press","text":"q","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "exit");
+        assert!(unsafe { thurm_pane_copy_mode_state(client, 1) }.is_null());
+
+        // Every fire_frame call observed `entry.pane` unlocked.
+        let frames = unsafe { &*probe_ptr }.frames.lock().clone();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|(p, free)| *p == 1 && *free));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn read_agent_media_async_validates_pointers_caps_and_delivers_raw_bytes() {
+        use std::ffi::CStr;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use thurm_proto::{AgentMediaChunk, Envelope, ServerMessage, codec};
+
+        #[derive(Debug)]
+        struct Outcome {
+            mime: Option<String>,
+            data: Option<Vec<u8>>,
+            total_len: u64,
+            eof: bool,
+            err: Option<String>,
+        }
+
+        unsafe extern "C" fn media_cb(
+            mime: *const c_char,
+            data: *const u8,
+            data_len: usize,
+            total_len: u64,
+            eof: bool,
+            err: *const c_char,
+            ctx: *mut c_void,
+        ) {
+            let tx = unsafe { Box::from_raw(ctx as *mut mpsc::Sender<Outcome>) };
+            let mime = (!mime.is_null())
+                .then(|| unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned());
+            let data = (!data.is_null())
+                .then(|| unsafe { std::slice::from_raw_parts(data, data_len) }.to_vec());
+            let err = (!err.is_null())
+                .then(|| unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned());
+            let _ = tx.send(Outcome {
+                mime,
+                data,
+                total_len,
+                eof,
+                err,
+            });
+        }
+
+        let call = |client: *mut thurm_client, pane: u64, id: *const c_char, offset: u64, max_bytes: u32| -> Outcome {
+            let (tx, rx) = mpsc::channel();
+            let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+            unsafe { thurm_read_agent_media_async(client, pane, id, offset, max_bytes, Some(media_cb), ctx) };
+            rx.recv_timeout(Duration::from_secs(3)).expect("media_cb must fire")
+        };
+
+        // 1. Null client fails cleanly via callback.
+        let valid_id = CString::new("a".repeat(64)).unwrap();
+        let o_null = call(std::ptr::null_mut(), 1, valid_id.as_ptr(), 0, 0);
+        assert!(o_null.mime.is_none() && o_null.data.is_none());
+        assert_eq!(o_null.err.as_deref(), Some("not connected"));
+
+        // 2. Client without CAP_AGENT_MEDIA fails cleanly.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let server_no_cap = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            let caps: Vec<String> = thurm_proto::CAPABILITIES
+                .iter()
+                .copied()
+                .filter(|&c| c != thurm_proto::CAP_AGENT_MEDIA)
+                .map(str::to_owned)
+                .collect();
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: caps,
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+        });
+        let c_no_cap = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-test", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+        let o_null_id = call(c_no_cap, 1, std::ptr::null(), 0, 0);
+        assert_eq!(o_null_id.err.as_deref(), Some("invalid media id"));
+        let bad_utf8 = [0xffu8, 0];
+        let o_bad_utf8 = call(c_no_cap, 1, bad_utf8.as_ptr().cast(), 0, 0);
+        assert_eq!(o_bad_utf8.err.as_deref(), Some("invalid media id"));
+        let o_no_cap = call(c_no_cap, 1, valid_id.as_ptr(), 0, 0);
+        assert_eq!(
+            o_no_cap.err.as_deref(),
+            Some("daemon does not support agent-media")
+        );
+        unsafe { thurm_disconnect(c_no_cap) };
+        server_no_cap.join().unwrap();
+
+        // 3. Client with CAP_AGENT_MEDIA clamps max_bytes and delivers raw bytes + MIME.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let expected_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let server_bytes = expected_bytes.clone();
+        let server_ok = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            assert!(
+                hello_caps(&hello.request).contains(&thurm_proto::CAP_AGENT_MEDIA.to_owned())
+            );
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .map(str::to_owned)
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let req_env: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            match req_env.request {
+                Request::ReadAgentMedia {
+                    pane,
+                    id,
+                    offset,
+                    max_bytes,
+                } => {
+                    assert_eq!(pane, 7);
+                    assert_eq!(id, "a".repeat(64));
+                    assert_eq!(offset, 0);
+                    assert_eq!(max_bytes, thurm_proto::AGENT_MEDIA_CHUNK_MAX);
+                    codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: req_env.id,
+                            result: Ok(Response::AgentMediaChunk(AgentMediaChunk {
+                                mime: "image/png".into(),
+                                data: server_bytes,
+                                total_bytes: 12,
+                                eof: true,
+                            })),
+                        },
+                    )
+                    .unwrap();
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+            let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+        });
+        let c_ok = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-test", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+        let ok = call(c_ok, 7, valid_id.as_ptr(), 0, u32::MAX);
+        assert!(ok.err.is_none(), "{ok:?}");
+        assert_eq!(ok.mime.as_deref(), Some("image/png"));
+        assert_eq!(ok.data.as_deref(), Some(expected_bytes.as_slice()));
+        assert_eq!(ok.total_len, 12);
+        assert!(ok.eof);
+        unsafe { thurm_disconnect(c_ok) };
+        server_ok.join().unwrap();
+    }
+
+    fn hello_caps(req: &Request) -> Vec<String> {
+        match req {
+            Request::Hello { capabilities, .. } => capabilities.clone(),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permission_and_interrupt_parse_request_gating_and_sanitization() {
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
+            agent_policy: true,
+            nvim_open: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
+            replay: true,
+            share: true,
+            presence: true,
+            agent_launcher: true,
+        };
+        let caps_none = RequestCaps::default();
+
+        // Gating when capability is absent.
+        assert!(parse_request_str(r#"{"GetPendingPrompt":{"pane":7}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowOnce"}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowForSession"}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":{"DenyWithReason":{"reason":"use rg"}}}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+        assert!(parse_request_str(r#"{"InterruptAgent":{"pane":7}}"#, caps_none).is_err());
+        assert!(parse_request_str(r#"{"GetPolicyAudit":{}}"#, caps_none).is_err());
+        assert!(parse_request_str(r#""ClearPolicyAudit""#, caps_none).is_err());
+        assert!(parse_request_str(r#"{"GetPendingPromptV2":{"pane":7}}"#, caps_none).is_err());
+
+        // Accepted when capability is present.
+        assert!(matches!(
+            parse_request_str(r#"{"GetPendingPrompt":{"pane":7}}"#, caps_all),
+            Ok(Request::GetPendingPrompt { pane: 7 })
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"GetPolicyAudit":{"pane":7,"decision":"deny","limit":20}}"#, caps_all),
+            Ok(Request::GetPolicyAudit(thurm_proto::PolicyAuditQuery {
+                pane: Some(7),
+                decision: Some(thurm_proto::PolicyDecisionKind::Deny),
+                limit: Some(20),
+            }))
+        ));
+        assert!(matches!(
+            parse_request_str(r#""ClearPolicyAudit""#, caps_all),
+            Ok(Request::ClearPolicyAudit)
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"GetPendingPromptV2":{"pane":7}}"#, caps_all),
+            Ok(Request::GetPendingPromptV2 { pane: 7 })
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"InterruptAgent":{"pane":7}}"#, caps_all),
+            Ok(Request::InterruptAgent { pane: 7 })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":{"DenyWithReason":{"reason":"  line1\r\nline2\nline3  "}}}}"#,
+                caps_all,
+            ),
+            Ok(Request::AnswerPermissionWith {
+                pane: 7,
+                prompt: 42,
+                action: PermissionAction::DenyWithReason { reason },
+            }) if reason == "line1 line2 line3"
+        ));
+
+        // Invalid denial reasons rejected: empty/whitespace, C0, DEL, C1, >4096 bytes.
+        for bad in [
+            "",
+            "   \r\n ",
+            "bad\x07bell",
+            "bad\x1besc",
+            "bad\x7fdel",
+            "bad\u{0085}nel",
+            &"a".repeat(4097),
+        ] {
+            let json = serde_json::json!({
+                "AnswerPermissionWith": {
+                    "pane": 7,
+                    "prompt": 42,
+                    "action": { "DenyWithReason": { "reason": bad } }
+                }
+            })
+            .to_string();
+            assert!(
+                parse_request_str(&json, caps_all).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Exact 4096-byte boundary accepted.
+        let ok_4096 = "a".repeat(4096);
+        let json = serde_json::json!({
+            "AnswerPermissionWith": {
+                "pane": 7,
+                "prompt": 42,
+                "action": { "DenyWithReason": { "reason": ok_4096 } }
+            }
+        })
+        .to_string();
+        assert!(parse_request_str(&json, caps_all).is_ok());
+    }
+
+    #[test]
+    fn permission_and_interrupt_ffi_helpers_respect_capabilities_and_no_downgrade() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, PendingPrompt, ServerMessage, codec};
+
+        unsafe fn take_json(ptr: *mut c_char) -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"))
+        }
+
+        // 1. Null client contracts.
+        assert!(!unsafe { thurm_supports_pending_prompt(std::ptr::null_mut()) });
+        assert!(!unsafe { thurm_supports_permission_actions(std::ptr::null_mut()) });
+        assert!(!unsafe { thurm_supports_agent_interrupt(std::ptr::null_mut()) });
+        assert!(unsafe { thurm_get_pending_prompt(std::ptr::null_mut(), 1) }.is_null());
+        assert!(
+            unsafe {
+                thurm_answer_permission_with(
+                    std::ptr::null_mut(),
+                    1,
+                    2,
+                    c"allow_once".as_ptr(),
+                    std::ptr::null(),
+                )
+            }
+            .is_null()
+        );
+        assert!(unsafe { thurm_interrupt_agent(std::ptr::null_mut(), 1) }.is_null());
+
+        // 2. Legacy daemon lacking pending-prompt, permission-actions, agent-interrupt.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let legacy_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let legacy_log = legacy_reqs.clone();
+        let legacy_server = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                let resp = match &env.request {
+                    Request::Hello { .. } => Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "legacy".into(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    },
+                    other => {
+                        legacy_log
+                            .lock()
+                            .push(serde_json::to_value(other).unwrap());
+                        Response::Ok
+                    }
+                };
+                if codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(resp),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let legacy_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-legacy", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+
+        assert!(!unsafe { thurm_supports_pending_prompt(legacy_client) });
+        assert!(!unsafe { thurm_supports_permission_actions(legacy_client) });
+        assert!(!unsafe { thurm_supports_agent_interrupt(legacy_client) });
+
+        // Capability errors must return lowercase {"error":...} WITHOUT sending wire frames.
+        let v = unsafe { take_json(thurm_get_pending_prompt(legacy_client, 7)) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                42,
+                c"allow_for_session".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                c"use rg".as_ptr(),
+            ))
+        };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let v = unsafe { take_json(thurm_interrupt_agent(legacy_client, 7)) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        assert!(
+            legacy_reqs.lock().is_empty(),
+            "legacy capability refusals must not emit wire frames"
+        );
+
+        // Plain allow_once and deny fall back cleanly to legacy Request::AnswerPermission.
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                42,
+                c"allow_once".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                43,
+                c"deny".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        assert_eq!(
+            *legacy_reqs.lock(),
+            vec![
+                serde_json::json!({ "AnswerPermission": { "pane": 7, "prompt": 42, "allow": true } }),
+                serde_json::json!({ "AnswerPermission": { "pane": 7, "prompt": 43, "allow": false } }),
+            ]
+        );
+        unsafe { thurm_disconnect(legacy_client) };
+        legacy_server.join().unwrap();
+
+        // 3. Modern daemon with all capabilities.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let modern_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let modern_log = modern_reqs.clone();
+        let modern_server = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                let result = match &env.request {
+                    Request::Hello { .. } => {
+                        let mut caps: Vec<String> = thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .map(str::to_owned)
+                            .collect();
+                        caps.push(thurm_proto::CAP_PENDING_PROMPT.to_owned());
+                        Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: "modern".into(),
+                            capabilities: caps,
+                        })
+                    }
+                    Request::GetPendingPrompt { pane: 7 } => {
+                        modern_log
+                            .lock()
+                            .push(serde_json::to_value(&env.request).unwrap());
+                        Ok(Response::PendingPrompt(Some(PendingPrompt {
+                            pane: 7,
+                            prompt: 42,
+                            title: "Claude Code".into(),
+                            body: "Run tool".into(),
+                            request: Some("Bash: git status".into()),
+                        })))
+                    }
+                    Request::GetPendingPrompt { .. } => {
+                        modern_log
+                            .lock()
+                            .push(serde_json::to_value(&env.request).unwrap());
+                        Ok(Response::PendingPrompt(None))
+                    }
+                    Request::AnswerPermissionWith { .. } | Request::InterruptAgent { .. } => {
+                        modern_log
+                            .lock()
+                            .push(serde_json::to_value(&env.request).unwrap());
+                        Ok(Response::Ok)
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                if codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response { id: env.id, result },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let modern_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-modern", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+
+        assert!(unsafe { thurm_supports_pending_prompt(modern_client) });
+        assert!(unsafe { thurm_supports_permission_actions(modern_client) });
+        assert!(unsafe { thurm_supports_agent_interrupt(modern_client) });
+
+        let v = unsafe { take_json(thurm_get_pending_prompt(modern_client, 7)) };
+        assert_eq!(v["PendingPrompt"]["pane"], 7);
+        assert_eq!(v["PendingPrompt"]["prompt"], 42);
+        assert_eq!(v["PendingPrompt"]["request"], "Bash: git status");
+
+        let v = unsafe { take_json(thurm_get_pending_prompt(modern_client, 8)) };
+        assert_eq!(v, serde_json::json!({ "PendingPrompt": null }));
+
+        // Invalid actions & denial reasons rejected without hitting the wire.
+        let pre_len = modern_reqs.lock().len();
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                std::ptr::null(),
+                std::ptr::null(),
+            ))
+        };
+        assert!(v.get("error").is_some(), "{v}");
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                c"bad\u{0085}reason".as_ptr(),
+            ))
+        };
+        assert!(v.get("error").is_some(), "{v}");
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert!(v.get("error").is_some(), "{v}");
+        assert_eq!(modern_reqs.lock().len(), pre_len);
+
+        // Valid extended actions normalize reason and emit AnswerPermissionWith.
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"allow_for_session".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                c"  use\r\nrg instead  ".as_ptr(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        let v = unsafe { take_json(thurm_interrupt_agent(modern_client, 7)) };
+        assert_eq!(v, serde_json::json!("Ok"));
+
+        let sent = modern_reqs.lock().clone();
+        assert_eq!(
+            &sent[pre_len..],
+            &[
+                serde_json::json!({
+                    "AnswerPermissionWith": {
+                        "pane": 7,
+                        "prompt": 42,
+                        "action": "AllowForSession"
+                    }
+                }),
+                serde_json::json!({
+                    "AnswerPermissionWith": {
+                        "pane": 7,
+                        "prompt": 42,
+                        "action": { "DenyWithReason": { "reason": "use rg instead" } }
+                    }
+                }),
+                serde_json::json!({ "InterruptAgent": { "pane": 7 } }),
+            ]
+        );
+        unsafe { thurm_disconnect(modern_client) };
+        modern_server.join().unwrap();
+    }
+
+    #[test]
+    fn git_diff_and_commits_parse_request_gating_and_commit_ref_validation() {
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
+            agent_policy: true,
+            nvim_open: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
+            replay: true,
+            share: true,
+            presence: true,
+            agent_launcher: true,
+        };
+        let caps_legacy_diff = RequestCaps {
+            git_diff_scopes: false,
+            ..caps_all
+        };
+        let caps_none = RequestCaps::default();
+
+        // Fail closed when capabilities are absent.
+        assert!(parse_request_str(r#"{"GitDiff":{"pane":4}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(r#"{"GitDiffScoped":{"pane":4,"scope":"working"}}"#, caps_none)
+                .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":"working"}}"#,
+                caps_legacy_diff
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":"staged"}}"#,
+                caps_legacy_diff
+            )
+            .is_err()
+        );
+        assert!(parse_request_str(r#"{"GitCommits":{"pane":4,"limit":10}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(r#"{"GitCommits":{"pane":4,"limit":10}}"#, caps_legacy_diff).is_err()
+        );
+
+        // Legacy `git-diff` allows plain Request::GitDiff.
+        assert!(matches!(
+            parse_request_str(r#"{"GitDiff":{"pane":4}}"#, caps_legacy_diff),
+            Ok(Request::GitDiff { pane: 4 })
+        ));
+
+        // Modern `git-diff-scopes` normalizes and validates commit refs.
+        assert!(matches!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":"  HEAD~1  "}}}}"#,
+                caps_all
+            ),
+            Ok(Request::GitDiffScoped {
+                pane: 4,
+                scope: GitDiffScope::Commit { rev: Some(r) },
+            }) if r == "HEAD~1"
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":"   "}}}}"#,
+                caps_all
+            ),
+            Ok(Request::GitDiffScoped {
+                pane: 4,
+                scope: GitDiffScope::Commit { rev: None },
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"GitCommits":{"pane":4,"limit":25}}"#, caps_all),
+            Ok(Request::GitCommits {
+                pane: 4,
+                limit: Some(25),
+            })
+        ));
+
+        // Reject dangerous / invalid commit refs.
+        let long_ref = "a".repeat(257);
+        for bad in [
+            "--output=/tmp/x",
+            "-n",
+            "main..feature",
+            "HEAD~1 extra",
+            "HEAD\n--flag",
+            "HEAD\x00",
+            &long_ref,
+        ] {
+            let json = serde_json::json!({
+                "GitDiffScoped": {
+                    "pane": 4,
+                    "scope": { "commit": { "rev": bad } }
+                }
+            })
+            .to_string();
+            let err = parse_request_str(&json, caps_all).unwrap_err();
+            assert_eq!(err, "Invalid commit reference.", "for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn git_diff_and_commits_ffi_exports_capability_fallback_and_async() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, GitCommitInfo, GitDiff, GitDiffFile, GitFileStatus, ServerMessage, codec};
+
+        unsafe fn take_json(ptr: *mut c_char) -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"))
+        }
+
+        unsafe extern "C" fn collect_cb(ctx: *mut c_void, json: *mut c_char) {
+            let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<serde_json::Value>) };
+            let val = unsafe { take_json(json) };
+            let _ = tx.send(val);
+        }
+
+        let call_diff_async = |c: *mut thurm_client, pane: u64, scope: Option<&CStr>, timeout_ms: u64| -> serde_json::Value {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                thurm_git_diff_scoped_async(
+                    c,
+                    pane,
+                    scope.map_or(std::ptr::null(), CStr::as_ptr),
+                    timeout_ms,
+                    Some(collect_cb),
+                    Box::into_raw(Box::new(tx)) as *mut c_void,
+                );
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("async diff callback not invoked")
+        };
+
+        let call_commits_async = |c: *mut thurm_client, pane: u64, limit: u32, timeout_ms: u64| -> serde_json::Value {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                thurm_git_commits_async(
+                    c,
+                    pane,
+                    limit,
+                    timeout_ms,
+                    Some(collect_cb),
+                    Box::into_raw(Box::new(tx)) as *mut c_void,
+                );
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("async commits callback not invoked")
+        };
+
+        // 1. Null client checks (sync + async).
+        assert!(!unsafe { thurm_supports_git_diff(std::ptr::null_mut()) });
+        assert!(!unsafe { thurm_supports_git_diff_scopes(std::ptr::null_mut()) });
+        let v = unsafe { take_json(thurm_git_diff_scoped(std::ptr::null_mut(), 1, std::ptr::null())) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+        let v = unsafe { take_json(thurm_git_commits(std::ptr::null_mut(), 1, 20)) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+        let v = call_diff_async(std::ptr::null_mut(), 1, None, 0);
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+        let v = call_commits_async(std::ptr::null_mut(), 1, 20, 0);
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let spawn_mock = |caps: Vec<String>| {
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let reqs = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let reqs_log = reqs.clone();
+            let server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                    let resp = match &env.request {
+                        Request::Hello { .. } => Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: "mock".into(),
+                            capabilities: caps.clone(),
+                        },
+                        Request::GitDiff { .. } | Request::GitDiffScoped { .. } => {
+                            reqs_log.lock().push(env.request.clone());
+                            Response::GitDiff(GitDiff {
+                                root: "/tmp/repo".into(),
+                                branch: "main".into(),
+                                files: vec![GitDiffFile {
+                                    path: "src/lib.rs".into(),
+                                    old_path: None,
+                                    status: GitFileStatus::Modified,
+                                    added: 2,
+                                    removed: 1,
+                                    patch: "@@ -1 +1,2 @@\n-a\n+a\n+b\n".into(),
+                                    binary: false,
+                                    truncated: false,
+                                }],
+                                truncated: false,
+                            })
+                        }
+                        Request::GitCommits { .. } => {
+                            reqs_log.lock().push(env.request.clone());
+                            Response::GitCommits(vec![GitCommitInfo {
+                                oid: "0123456789abcdef0123456789abcdef01234567".into(),
+                                short_oid: "0123456".into(),
+                                summary: "feat: diff".into(),
+                                author: "Test".into(),
+                                timestamp: 1_700_000_000,
+                            }])
+                        }
+                        other => {
+                            reqs_log.lock().push(other.clone());
+                            Response::Ok
+                        }
+                    };
+                    if codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(resp),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-diff", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            (c, reqs, server)
+        };
+
+        // 2. Legacy daemon without git-diff or git-diff-scopes.
+        let (no_diff_c, no_diff_reqs, no_diff_srv) =
+            spawn_mock(vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()]);
+        assert!(!unsafe { thurm_supports_git_diff(no_diff_c) });
+        assert!(!unsafe { thurm_supports_git_diff_scopes(no_diff_c) });
+        let v = call_diff_async(no_diff_c, 7, None, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        let v = call_commits_async(no_diff_c, 7, 20, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        assert!(no_diff_reqs.lock().is_empty());
+        unsafe { thurm_disconnect(no_diff_c) };
+        no_diff_srv.join().unwrap();
+
+        // 3. Legacy daemon with CAP_GIT_DIFF only (no CAP_GIT_DIFF_SCOPES).
+        let (legacy_c, legacy_reqs, legacy_srv) = spawn_mock(vec![
+            thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+            thurm_proto::CAP_GIT_DIFF.to_owned(),
+        ]);
+        assert!(unsafe { thurm_supports_git_diff(legacy_c) });
+        assert!(!unsafe { thurm_supports_git_diff_scopes(legacy_c) });
+
+        // Working scope (NULL or "working") falls back to Request::GitDiff.
+        let v = call_diff_async(legacy_c, 7, None, 0);
+        assert_eq!(v["GitDiff"]["branch"], "main");
+        let v = unsafe { take_json(thurm_git_diff_scoped(legacy_c, 8, c"\"working\"".as_ptr())) };
+        assert_eq!(v["GitDiff"]["root"], "/tmp/repo");
+
+        // Scoped diffs and commits fail closed without sending wire frames.
+        for bad_scope in [c"\"staged\"", c"\"unstaged\"", c"{\"commit\":{}}"] {
+            let v = call_diff_async(legacy_c, 7, Some(bad_scope), 0);
+            assert!(v.get("error").is_some(), "{v}");
+        }
+        let v = call_commits_async(legacy_c, 7, 20, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        assert!(matches!(
+            legacy_reqs.lock().as_slice(),
+            [Request::GitDiff { pane: 7 }, Request::GitDiff { pane: 8 }]
+        ));
+        unsafe { thurm_disconnect(legacy_c) };
+        legacy_srv.join().unwrap();
+
+        // 4. Modern daemon with CAP_GIT_DIFF + CAP_GIT_DIFF_SCOPES.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(
+            thurm_proto::CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        );
+        assert!(unsafe { thurm_supports_git_diff(modern_c) });
+        assert!(unsafe { thurm_supports_git_diff_scopes(modern_c) });
+
+        // Invalid JSON / invalid commit refs fail closed before wire dispatch.
+        assert!(call_diff_async(modern_c, 7, Some(c"not-json"), 0).get("error").is_some());
+        assert!(
+            call_diff_async(modern_c, 7, Some(c"{\"commit\":{\"rev\":\"--flag\"}}"), 0)
+                .get("error")
+                .is_some()
+        );
+        assert!(
+            call_diff_async(modern_c, 7, Some(c"{\"commit\":{\"rev\":\"a..b\"}}"), 0)
+                .get("error")
+                .is_some()
+        );
+        assert!(modern_reqs.lock().is_empty());
+
+        let v = call_diff_async(modern_c, 7, None, 0);
+        assert_eq!(v["GitDiff"]["files"][0]["path"], "src/lib.rs");
+        let v = call_diff_async(modern_c, 7, Some(c"\"staged\""), 5000);
+        assert_eq!(v["GitDiff"]["branch"], "main");
+        let v = call_diff_async(modern_c, 7, Some(c"\"unstaged\""), 0);
+        assert_eq!(v["GitDiff"]["branch"], "main");
+        let v = unsafe {
+            take_json(thurm_git_diff_scoped(
+                modern_c,
+                7,
+                c"{\"commit\":{\"rev\":\"  HEAD~1  \"}}".as_ptr(),
+            ))
+        };
+        assert_eq!(v["GitDiff"]["branch"], "main");
+
+        let v = call_commits_async(modern_c, 7, 0, 0);
+        assert_eq!(v["GitCommits"][0]["short_oid"], "0123456");
+        let v = unsafe { take_json(thurm_git_commits(modern_c, 7, 100)) };
+        assert_eq!(v["GitCommits"][0]["oid"], "0123456789abcdef0123456789abcdef01234567");
+
+        assert!(matches!(
+            modern_reqs.lock().as_slice(),
+            [
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Working,
+                },
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Staged,
+                },
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Unstaged,
+                },
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Commit { rev: Some(r) },
+                },
+                Request::GitCommits {
+                    pane: 7,
+                    limit: None,
+                },
+                Request::GitCommits {
+                    pane: 7,
+                    limit: Some(50),
+                },
+            ] if r == "HEAD~1"
+        ));
+        unsafe { thurm_disconnect(modern_c) };
+        modern_srv.join().unwrap();
+    }
+
+    #[test]
+    fn connect_to_advertises_agent_policy_capability() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = short_socket_dir("cp");
+        let sock = dir.join("thurm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut s_stream, _) = listener.accept().unwrap();
+            let hello: thurm_proto::Envelope =
+                thurm_proto::codec::read_message(&mut s_stream).unwrap().unwrap();
+            let caps = hello_caps(&hello.request);
+            assert_eq!(
+                caps.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_POLICY)
+                    .count(),
+                1,
+                "expected CAP_AGENT_POLICY once in Hello caps: {caps:?}"
+            );
+            assert!(caps.contains(&thurm_proto::CAP_PENDING_PROMPT.to_owned()));
+            thurm_proto::codec::write_message(
+                &mut s_stream,
+                &thurm_proto::ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .map(str::to_owned)
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = thurm_proto::codec::read_message::<_, thurm_proto::Envelope>(&mut s_stream);
+        });
+
+        let c_sock = CString::new(sock.to_str().unwrap()).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c"ffi-cap-test".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(!client.is_null());
+        if !err.is_null() {
+            unsafe { thurm_string_free(err) };
+        }
+        assert!(unsafe {
+            thurm_has_capability(client, c"agent-policy".as_ptr())
+        });
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_policy_ffi_validates_pointers_and_mobile_stub() {
+        let null_err = unsafe { thurm_agent_policy_save(std::ptr::null()) };
+        assert!(!null_err.is_null());
+        let null_msg = unsafe { CStr::from_ptr(null_err) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(null_err) };
+        #[cfg(feature = "mobile")]
+        assert_eq!(null_msg, "unsupported on mobile");
+        #[cfg(not(feature = "mobile"))]
+        assert!(null_msg.contains("null"), "{null_msg}");
+
+        let bad_utf8 = [0xffu8, 0];
+        let utf8_err = unsafe { thurm_agent_policy_save(bad_utf8.as_ptr().cast()) };
+        assert!(!utf8_err.is_null());
+        let utf8_msg = unsafe { CStr::from_ptr(utf8_err) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(utf8_err) };
+        #[cfg(feature = "mobile")]
+        assert_eq!(utf8_msg, "unsupported on mobile");
+        #[cfg(not(feature = "mobile"))]
+        assert!(utf8_msg.contains("UTF-8"), "{utf8_msg}");
+    }
+
+    #[cfg(not(feature = "mobile"))]
+    #[test]
+    fn agent_policy_json_and_save_enforce_validation_floor_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let overlay_path = dir.join("settings.toml");
+
+        std::fs::write(
+            &cfg_path,
+            r#"
+[agents.policy]
+default = "escalate"
+
+[[agents.policy.rules]]
+name = "deny-sudo"
+action = "deny"
+tools = ["Bash"]
+command_glob = "sudo *"
+"#,
+        )
+        .unwrap();
+
+        let initial: serde_json::Value =
+            serde_json::from_str(&agent_policy_json_for(&cfg_path)).unwrap();
+        assert_eq!(initial["default"], "escalate");
+        assert_eq!(initial["audit_enabled"], true);
+        assert_eq!(initial["audit_max_entries"], 1000);
+        assert_eq!(initial["source"], "file");
+        assert_eq!(initial["locked_default"], "escalate");
+        assert_eq!(initial["file_deny_rules"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["file_deny_rules"][0]["name"], "deny-sudo");
+        assert!(initial["rules"].as_array().unwrap().is_empty());
+
+        // Reject default = "allow", invalid regex, empty selector, unknown field, and relaxing floor.
+        for bad_json in [
+            r#"{"default":"allow","audit_enabled":true,"audit_max_entries":1000,"rules":[]}"#,
+            r#"{"default":"escalate","audit_enabled":true,"audit_max_entries":1000,"rules":[{"name":"bad","action":"allow","tools":["Bash"],"command_regex":"["}]}"#,
+            r#"{"default":"escalate","audit_enabled":true,"audit_max_entries":1000,"rules":[{"name":"empty","action":"ask"}]}"#,
+            r#"{"default":"escalate","audit_enabled":true,"audit_max_entries":1000,"rules":[],"unknown_field":1}"#,
+            r#"{"default":"ask","audit_enabled":true,"audit_max_entries":1000,"rules":[]}"#,
+        ] {
+            assert!(
+                agent_policy_save_for(&cfg_path, bad_json).is_err(),
+                "expected rejection for {bad_json}"
+            );
+        }
+        assert!(!overlay_path.exists());
+
+        // Valid save writes settings.toml privately (0o600) and surfaces overlay source + rules.
+        let good_json = serde_json::json!({
+            "default": "deny",
+            "audit_enabled": false,
+            "audit_max_entries": 250,
+            "rules": [{
+                "name": "allow-read",
+                "action": "allow",
+                "tools": ["Read"]
+            }]
+        })
+        .to_string();
+        agent_policy_save_for(&cfg_path, &good_json).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let after: serde_json::Value =
+            serde_json::from_str(&agent_policy_json_for(&cfg_path)).unwrap();
+        assert_eq!(after["default"], "deny");
+        assert_eq!(after["audit_enabled"], false);
+        assert_eq!(after["audit_max_entries"], 250);
+        assert_eq!(after["source"], "overlay");
+        assert_eq!(after["locked_default"], "escalate");
+        assert_eq!(after["file_deny_rules"].as_array().unwrap().len(), 1);
+        assert_eq!(after["file_deny_rules"][0]["name"], "deny-sudo");
+        assert_eq!(after["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(after["rules"][0]["name"], "allow-read");
+
+        // Symlinked settings.toml is refused by replace_file_private (O_NOFOLLOW).
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.toml");
+            std::fs::write(&target, "").unwrap();
+            std::fs::remove_file(&overlay_path).unwrap();
+            std::os::unix::fs::symlink(&target, &overlay_path).unwrap();
+            assert!(agent_policy_save_for(&cfg_path, &good_json).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_blocks_ffi_null_safety_osc_lifecycle_fold_fire_frame_and_sgr8() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        // 1. Null-pointer safety on all 5 command-block C ABI entrypoints.
+        unsafe {
+            assert!(thurm_pane_blocks_json(std::ptr::null_mut(), 1).is_null());
+            assert_eq!(thurm_pane_block_toggle_fold(std::ptr::null_mut(), 1, 1), -1);
+            assert!(!thurm_pane_block_set_folded(std::ptr::null_mut(), 1, 1, true));
+            assert!(thurm_pane_block_output_text(std::ptr::null_mut(), 1, 1, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(std::ptr::null_mut(), 1, 1).is_null());
+            assert_eq!(thurm_pane_flow_generation(std::ptr::null_mut(), 1), 0);
+            assert!(thurm_pane_flow_cards_json(std::ptr::null_mut(), 1).is_null());
+        }
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        struct FrameProbe {
+            shared: std::sync::Mutex<Option<Arc<Shared>>>,
+            frames: Mutex<Vec<(PaneId, bool)>>,
+        }
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let probe = unsafe { &*ctx.cast::<FrameProbe>() };
+            let lock_free = probe
+                .shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.local_entry(pane))
+                .is_some_and(|e| e.pane.try_lock().is_some());
+            probe.frames.lock().push((pane, lock_free));
+        }
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            drop(unsafe { Box::from_raw(ctx.cast::<FrameProbe>()) });
+        }
+
+        let probe_ptr: *mut FrameProbe = Box::into_raw(Box::new(FrameProbe {
+            shared: std::sync::Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }));
+        let client = new_connection(None, Some(on_frame), probe_ptr.cast(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        unsafe {
+            *(*probe_ptr).shared.lock().unwrap() = Some(Arc::clone(&c.shared));
+        }
+
+        // Missing pane returns NULL / -1 / false.
+        unsafe {
+            assert!(thurm_pane_blocks_json(client, 99).is_null());
+            assert_eq!(thurm_pane_block_toggle_fold(client, 99, 1), -1);
+            assert!(!thurm_pane_block_set_folded(client, 99, 1, true));
+            assert!(thurm_pane_block_output_text(client, 99, 1, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(client, 99, 1).is_null());
+        }
+
+        let size = PaneSize {
+            cols: 60,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+
+        // Set cwd via OSC 7.
+        term.advance(b"\x1b]7;file://localhost/tmp/work\x07");
+
+        // Block 1: zero-output command `true` (exit 0).
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true\r\n");
+        term.advance(b"\x1b]633;E;true\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+
+        // Block 2: multi-line failed command with SGR 8 concealed output and bidi override in 633;E.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07run-job\r\n");
+        term.advance(b"\x1b]633;E;run-job \xe2\x80\xae--flag\x07\x1b]133;C\x07");
+        term.advance(b"line1 \x1b[8mSECRET_OUT\x1b[28m tail1\r\n");
+        term.advance(b"line2 error detail\r\n");
+        term.advance(b"line3 final\r\n");
+        term.advance(b"\x1b]133;D;2\x07");
+
+        // Block 3: fallback command extraction without 633;E, containing SGR 8 in typed command + >120 lines output.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo \x1b[8mSECRET_CMD\x1b[28m ok\r\n");
+        term.advance(b"\x1b]133;C\x07");
+        for i in 0..140 {
+            term.advance(format!("row-{i}\r\n").as_bytes());
+        }
+        term.advance(b"\x1b]133;D;1\x07");
+
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let take_json = |ptr: *mut c_char| -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+        let take_str = |ptr: *mut c_char| -> String {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            s
+        };
+
+        // Verify unknown block_id returns -1 / false / NULL.
+        unsafe {
+            assert_eq!(thurm_pane_block_toggle_fold(client, 1, 999_999), -1);
+            assert!(!thurm_pane_block_set_folded(client, 1, 999_999, true));
+            assert!(thurm_pane_block_output_text(client, 1, 999_999, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(client, 1, 999_999).is_null());
+        }
+
+        let blocks = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "got {blocks}");
+
+        let b1 = &arr[0];
+        let b1_id = b1["id"].as_u64().unwrap();
+        assert_eq!(b1["phase"], "finished");
+        assert_eq!(b1["command"], "true");
+        assert_eq!(b1["exit_code"], 0);
+        assert_eq!(b1["total_output_lines"], 0);
+        assert_eq!(b1["hidden_output_lines"], 0);
+        assert_eq!(b1["folded"], false);
+
+        let b2 = &arr[1];
+        let b2_id = b2["id"].as_u64().unwrap();
+        assert_eq!(b2["phase"], "finished");
+        assert_eq!(b2["command"], "run-job --flag");
+        assert_eq!(b2["exit_code"], 2);
+        assert!(b2["duration_ms"].as_u64().is_some());
+        assert_eq!(b2["total_output_lines"], 3);
+        assert_eq!(b2["hidden_output_lines"], 0);
+        assert_eq!(b2["folded"], false);
+        assert!(b2["prompt_abs_row"].as_u64().is_some());
+        assert!(b2["command_abs_row"].as_u64().is_some());
+        assert!(b2["output_abs_row"].as_u64().is_some());
+        assert!(b2["end_abs_row"].as_u64().is_some());
+
+        let b3 = &arr[2];
+        let b3_id = b3["id"].as_u64().unwrap();
+        let b3_cmd = b3["command"].as_str().unwrap();
+        assert!(b3_cmd.contains("echo"), "got {b3_cmd:?}");
+        assert!(b3_cmd.contains("ok"), "got {b3_cmd:?}");
+        assert!(!b3_cmd.contains("SECRET_CMD"), "SGR 8 leaked in command: {b3_cmd:?}");
+        assert_eq!(b3["exit_code"], 1);
+
+        // Zero-output block cannot fold and does not fire frame.
+        assert_eq!(unsafe { thurm_pane_block_toggle_fold(client, 1, b1_id) }, -1);
+        assert!(!unsafe { thurm_pane_block_set_folded(client, 1, b2_id, false) });
+        assert!(unsafe { &*probe_ptr }.frames.lock().is_empty());
+
+        // Fold block 2 via toggle -> returns 1 and fires frame outside LocalPane lock.
+        assert_eq!(unsafe { thurm_pane_block_toggle_fold(client, 1, b2_id) }, 1);
+        let after_fold = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        assert_eq!(after_fold[1]["folded"], true);
+        assert_eq!(after_fold[1]["total_output_lines"], 3);
+        assert_eq!(after_fold[1]["hidden_output_lines"], 3);
+
+        // Idempotent set_folded(true) returns false without extra frame; set_folded(false) unfolds.
+        assert!(!unsafe { thurm_pane_block_set_folded(client, 1, b2_id, true) });
+        assert!(unsafe { thurm_pane_block_set_folded(client, 1, b2_id, false) });
+        let after_unfold = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        assert_eq!(after_unfold[1]["folded"], false);
+        assert_eq!(after_unfold[1]["hidden_output_lines"], 0);
+
+        // Output extraction blanks SGR 8 and respects max_bytes cap.
+        let out_full = take_str(unsafe { thurm_pane_block_output_text(client, 1, b2_id, 0) });
+        assert!(out_full.contains("line1"), "got {out_full:?}");
+        assert!(out_full.contains("tail1"), "got {out_full:?}");
+        assert!(out_full.contains("line2 error detail"), "got {out_full:?}");
+        assert!(out_full.contains("line3 final"), "got {out_full:?}");
+        assert!(!out_full.contains("SECRET_OUT"), "SGR 8 leaked in output: {out_full:?}");
+
+        let out_capped = take_str(unsafe { thurm_pane_block_output_text(client, 1, b2_id, 10) });
+        assert!(out_capped.len() <= 10, "cap violated: {out_capped:?}");
+
+        // Failure context JSON blanks SGR 8, preserves exit_code/cwd, and sets truncated when >120 lines.
+        let fail2 = take_json(unsafe { thurm_pane_block_failure_context_json(client, 1, b2_id) });
+        assert_eq!(fail2["id"], b2_id);
+        assert_eq!(fail2["command"], "run-job --flag");
+        assert_eq!(fail2["exit_code"], 2);
+        assert_eq!(fail2["cwd"], "/tmp/work");
+        assert_eq!(fail2["truncated"], false);
+        let tail2 = fail2["output_tail"].as_str().unwrap();
+        assert!(tail2.contains("line2 error detail"), "got {tail2:?}");
+        assert!(!tail2.contains("SECRET_OUT"), "SGR 8 leaked in failure context: {tail2:?}");
+
+        let fail3 = take_json(unsafe { thurm_pane_block_failure_context_json(client, 1, b3_id) });
+        assert_eq!(fail3["truncated"], true);
+        let tail3 = fail3["output_tail"].as_str().unwrap();
+        assert!(tail3.contains("row-139"), "got {tail3:?}");
+        assert!(!tail3.contains("row-0\n"), "older rows should be truncated: {tail3:?}");
+        assert!(!fail3["command"].as_str().unwrap().contains("SECRET_CMD"));
+
+        // Emit a flow card through the production grid publish path (no manual sync calls).
+        let publish_frame = || {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let locked = unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) };
+            assert!(locked);
+            unsafe { thurm_grid_unlock(client, 1) };
+        };
+        publish_frame();
+        let flow_gen_before = unsafe { thurm_pane_flow_generation(client, 1) };
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            let flow_apc = thurm_term::encode_flow_apc_frame(
+                br#"{"v":1,"id":"f1","title":"Check","icon":"checkmark.circle","nodes":[{"kind":"badge","text":"ok","tone":"success"}]}"#,
+            );
+            guard.as_mut().unwrap().term.advance(&flow_apc);
+        }
+        publish_frame();
+        let flow_gen_with_card = unsafe { thurm_pane_flow_generation(client, 1) };
+        assert_ne!(flow_gen_with_card, flow_gen_before);
+        let flow_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(flow_json.as_array().unwrap().len(), 1);
+        assert_eq!(flow_json[0]["id"], "f1");
+        assert_eq!(flow_json[0]["seq"], 1);
+        assert_eq!(flow_json[0]["title"], "Check");
+        assert_eq!(flow_json[0]["icon"], "checkmark.circle");
+        assert_eq!(flow_json[0]["nodes"][0]["kind"], "badge");
+        assert_eq!(flow_json[0]["nodes"][0]["text"], "ok");
+
+        // A card emitted during DEC 2026 synchronized output must NOT be published until release.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            let term = &mut guard.as_mut().unwrap().term;
+            term.test_freeze_time();
+            let mut sync_seq = b"\x1b[?2026h".to_vec();
+            sync_seq.extend_from_slice(&thurm_term::encode_flow_apc_frame(
+                br#"{"v":1,"id":"sync1","nodes":[{"kind":"text","text":"held"}]}"#,
+            ));
+            term.advance(&sync_seq);
+        }
+        publish_frame();
+        assert_eq!(unsafe { thurm_pane_flow_generation(client, 1) }, flow_gen_with_card);
+        let held_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(held_json.as_array().unwrap().len(), 1);
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?2026l");
+        }
+        publish_frame();
+        let released_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(released_json.as_array().unwrap().len(), 2);
+
+        // Alt-screen returns NULL / -1 / false; exiting alt-screen restores primary blocks & cards.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?1049h");
+        }
+        publish_frame();
+        unsafe {
+            assert_eq!(thurm_pane_flow_generation(client, 1), 0);
+            assert!(thurm_pane_flow_cards_json(client, 1).is_null());
+            assert!(thurm_pane_blocks_json(client, 1).is_null());
+            assert_eq!(thurm_pane_block_toggle_fold(client, 1, b2_id), -1);
+            assert!(!thurm_pane_block_set_folded(client, 1, b2_id, true));
+            assert!(thurm_pane_block_output_text(client, 1, b2_id, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(client, 1, b2_id).is_null());
+        }
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?1049l");
+        }
+        publish_frame();
+        assert_ne!(unsafe { thurm_pane_flow_generation(client, 1) }, 0);
+        assert_eq!(
+            take_json(unsafe { thurm_pane_flow_cards_json(client, 1) })
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let restored = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        assert_eq!(restored.as_array().unwrap().len(), 3);
+
+        // Replacing the local terminal instance with one that has the exact same terminal-local
+        // flow_generation() but different card JSON must still allocate a fresh publication token.
+        let gen_before_replace = unsafe { thurm_pane_flow_generation(client, 1) };
+        let (target_local_gen, target_cards_json) = {
+            let local = c.shared.local_entry(1).unwrap();
+            let guard = local.pane.lock();
+            let term = &guard.as_ref().unwrap().term;
+            (term.flow_generation(), term.flow_cards().len())
+        };
+        assert_eq!(target_cards_json, 2);
+        {
+            let mut replacement_term = thurm_term::Terminal::new(
+                PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                thurm_term::EngineConfig::default(),
+            );
+            let mut step = 0usize;
+            while replacement_term.flow_generation() < target_local_gen {
+                replacement_term.advance(&thurm_term::encode_flow_apc_frame(
+                    format!(r#"{{"v":1,"id":"rep{step}","nodes":[{{"kind":"text","text":"new"}}]}} "#)
+                        .trim()
+                        .as_bytes(),
+                ));
+                step += 1;
+            }
+            assert_eq!(replacement_term.flow_generation(), target_local_gen);
+            let new_entry = LocalEntry::new(LocalPane {
+                term: replacement_term,
+                view: ClientView::new(),
+                seq: None,
+            });
+            c.shared.locals.lock().insert(1, new_entry);
+        }
+        publish_frame();
+        let gen_after_replace = unsafe { thurm_pane_flow_generation(client, 1) };
+        assert_ne!(gen_after_replace, 0);
+        assert_ne!(
+            gen_after_replace, gen_before_replace,
+            "full terminal replacement must invalidate the flow publication token"
+        );
+        let replaced_json = take_json(unsafe { thurm_pane_flow_cards_json(client, 1) });
+        assert_eq!(replaced_json[0]["id"], "rep0");
+
+        // Immediate unsubscribe at default warm limit (0) frees published_flow without a follow-up
+        // grid lock.
+        unsafe { thurm_unsubscribe(client, 1) };
+        assert!(
+            !c.shared.published_flow.lock().contains_key(&1),
+            "published_flow must be cleared immediately on unsubscribe at warm_limit == 0"
+        );
+
+        // Every fire_frame call observed `entry.pane` unlocked.
+        let frames = unsafe { &*probe_ptr }.frames.lock().clone();
+        assert_eq!(frames.len(), 2, "expected 2 frame callbacks for fold + unfold, got {frames:?}");
+        assert!(frames.iter().all(|(p, free)| *p == 1 && *free));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn grid_lock_exposes_blocks_generation_and_ignores_same_line_output() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-gen", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let c = unsafe { client_ref(client) }.unwrap();
+
+        let size = PaneSize {
+            cols: 60,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let advance = |bytes: &[u8]| {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(bytes);
+        };
+        let lock_info = || -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let ok = unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) };
+            assert!(ok);
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+
+        // Initial plain output without blocks advances `generation` but not `blocks_generation`.
+        advance(b"hello world");
+        let i0 = lock_info();
+        assert_eq!(i0.blocks_generation, 0);
+        advance(b" more text");
+        let i1 = lock_info();
+        assert!(i1.generation > i0.generation);
+        assert_eq!(i1.blocks_generation, i0.blocks_generation);
+
+        // OSC 133 A/B/C starts a running block and bumps `blocks_generation`.
+        advance(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07cargo test\r\n\x1b]133;C\x07");
+        let i2 = lock_info();
+        assert!(i2.blocks_generation > i1.blocks_generation);
+
+        // First output on the running line bumps `blocks_generation`; subsequent in-place
+        // spinner updates on the same row advance `generation` without bumping `blocks_generation`.
+        advance(b"progress 10%");
+        let i3 = lock_info();
+        assert!(i3.blocks_generation > i2.blocks_generation);
+        advance(b"\rprogress 20%");
+        let i4 = lock_info();
+        assert!(i4.generation > i3.generation);
+        assert_eq!(i4.blocks_generation, i3.blocks_generation);
+
+        // New output line + finish + fold each bump `blocks_generation`.
+        advance(b"\r\nline2\r\n\x1b]133;D;0\x07");
+        let i5 = lock_info();
+        assert!(i5.blocks_generation > i4.blocks_generation);
+
+        let blocks_ptr = unsafe { thurm_pane_blocks_json(client, 1) };
+        assert!(!blocks_ptr.is_null());
+        let blocks_str = unsafe { CStr::from_ptr(blocks_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(blocks_ptr) };
+        let blocks: serde_json::Value = serde_json::from_str(&blocks_str).unwrap();
+        let block_id = blocks[0]["id"].as_u64().unwrap();
+
+        assert_eq!(unsafe { thurm_pane_block_toggle_fold(client, 1, block_id) }, 1);
+        let i6 = lock_info();
+        assert!(i6.blocks_generation > i5.blocks_generation);
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn grid_lock_blocks_generation_metadata_update_in_sync_and_local_replacement() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-gen-edge", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let c = unsafe { client_ref(client) }.unwrap();
+
+        let size = PaneSize {
+            cols: 60,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry1 = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry1);
+
+        let advance = |bytes: &[u8]| {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(bytes);
+        };
+        let lock_since = |last_gen: u64| -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let ok = unsafe { thurm_grid_lock_for(client, 1, last_gen, &mut info, &mut cells) };
+            assert!(ok);
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+
+        // 1. Start a running block and settle the frame.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07output\r\n");
+        let settled = lock_since(0);
+        assert!(settled.blocks_generation > 0);
+
+        // Standalone OSC 133;D;1 after a settled frame changes no cells (snap is None) but
+        // bumps blocks_generation and increments generation by 1 with zero dirty_rows/shift.
+        advance(b"\x1b]133;D;1\x07");
+        let after_d = lock_since(settled.generation);
+        assert_eq!(after_d.blocks_generation, settled.blocks_generation + 1);
+        assert_eq!(after_d.generation, settled.generation + 1);
+        assert_eq!(after_d.dirty_rows, 0);
+        assert_eq!(after_d.shift, 0);
+
+        // 2. Block mutations inside synchronized update (DECSET ?2026h) must NOT advance
+        // blocks_generation or generation, and thurm_pane_blocks_json_sync must defer (-1),
+        // until DECRST ?2026l ends the sync block and the grid publishes the post-sync frame.
+        // Freeze the terminal's monotonic clock so the 150 ms SYNC_TIMEOUT cannot expire due to
+        // OS scheduler timing.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.test_freeze_time();
+        }
+        advance(
+            b"\x1b[?2026h\x1b]133;A\x07$ \x1b]133;B\x07echo sync\r\n\x1b]133;C\x07line\r\n\x1b]133;D;0\x07",
+        );
+        let during_sync = lock_since(after_d.generation);
+        assert_eq!(during_sync.blocks_generation, after_d.blocks_generation);
+        assert_eq!(during_sync.generation, after_d.generation);
+        let mut sync_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    false,
+                    &mut sync_json,
+                )
+            },
+            -1
+        );
+        assert!(sync_json.is_null());
+
+        // Live non-deferred block fetch (used by pinOutput) still sees the live terminal during
+        // in_sync() so live output and metadata stay paired.
+        let live_during_sync = unsafe { thurm_pane_blocks_json(client, 1) };
+        assert!(!live_during_sync.is_null());
+        let live_text = unsafe { CStr::from_ptr(live_during_sync) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(live_during_sync) };
+        assert!(live_text.contains("echo sync"));
+
+        // Ending sync in the background without locking the grid yet must still defer elapsed-only
+        // fetches so overlays never leap ahead of the displayed grid, while a paired-snapshot
+        // fetch for `after_d.blocks_generation` still returns `after_d`'s pre-sync blocks.
+        advance(b"\x1b[?2026l");
+        let mut pre_publish_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    false,
+                    &mut pre_publish_json,
+                )
+            },
+            -1
+        );
+        assert!(pre_publish_json.is_null());
+        let mut pre_publish_paired_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    true,
+                    &mut pre_publish_paired_json,
+                )
+            },
+            1
+        );
+        let pre_publish_paired_text = unsafe { CStr::from_ptr(pre_publish_paired_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(pre_publish_paired_json) };
+        assert!(!pre_publish_paired_text.contains("echo sync"));
+
+        let after_sync = lock_since(after_d.generation);
+        assert!(after_sync.blocks_generation > after_d.blocks_generation);
+        assert!(after_sync.generation > after_d.generation);
+        // A stale caller grid generation must still defer even after the grid has published.
+        let mut stale_gen_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_d.blocks_generation,
+                    true,
+                    &mut stale_gen_json,
+                )
+            },
+            -1
+        );
+        assert!(stale_gen_json.is_null());
+        let mut after_sync_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_sync.blocks_generation,
+                    true,
+                    &mut after_sync_json,
+                )
+            },
+            1
+        );
+        assert!(!after_sync_json.is_null());
+        unsafe { thurm_string_free(after_sync_json) };
+
+        // 2b. Key-changed fetch (`allow_cached_snapshot = true`) reuses the published capture
+        // without re-collecting/re-serializing live state, while elapsed-only refresh (`false`)
+        // recomputes live duration when unchanged and defers if background PTY moves ahead.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07bg-finish\r\n\x1b]133;C\x07running\r\n");
+        let running_grid = lock_since(after_sync.generation);
+        assert!(running_grid.blocks_generation > after_sync.blocks_generation);
+
+        // Advance the frozen clock by 5 s without changing blocks_generation: an elapsed-only
+        // refresh (`allow_cached_snapshot = false`) splices the fresh live duration (>= 5000 ms),
+        // and a subsequent key-change fetch (`allow_cached_snapshot = true`, as after returning to
+        // a warm pane with unchanged layout/viewport) also splices the live duration (>= 7000 ms)
+        // so the running timer never jumps backward, without re-collecting the block list.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard
+                .as_mut()
+                .unwrap()
+                .term
+                .test_advance_time(Duration::from_secs(5));
+        }
+        let mut live_elapsed_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    false,
+                    &mut live_elapsed_json,
+                )
+            },
+            1
+        );
+        let live_elapsed_vals: Vec<serde_json::Value> = serde_json::from_str(
+            unsafe { CStr::from_ptr(live_elapsed_json) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { thurm_string_free(live_elapsed_json) };
+        let live_elapsed_dur = live_elapsed_vals
+            .iter()
+            .find(|v| v["command"] == "bg-finish")
+            .unwrap()["duration_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            live_elapsed_dur >= 5_000,
+            "elapsed-only refresh must splice fresh live duration (got {live_elapsed_dur} ms)"
+        );
+
+        // Simulate returning to a warm pane 2 s later with no block/viewport change: the first
+        // key-changed fetch (`allow_cached_snapshot = true`) must not jump backward to 0 ms.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard
+                .as_mut()
+                .unwrap()
+                .term
+                .test_advance_time(Duration::from_secs(2));
+        }
+        let mut resub_running_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    true,
+                    &mut resub_running_json,
+                )
+            },
+            1
+        );
+        let resub_running_vals: Vec<serde_json::Value> = serde_json::from_str(
+            unsafe { CStr::from_ptr(resub_running_json) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { thurm_string_free(resub_running_json) };
+        let resub_running_dur = resub_running_vals
+            .iter()
+            .find(|v| v["command"] == "bg-finish")
+            .unwrap()["duration_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            resub_running_dur >= 7_000,
+            "warm resubscribe key-change fetch must keep running timer monotonic (got {resub_running_dur} ms)"
+        );
+
+        // Even if the pane enters a synchronized-update hold before a warm resubscribe, returning
+        // the cached snapshot must keep the highest already-served duration (>= 7000 ms) instead
+        // of jumping backward to the initial capture (0 ms).
+        advance(b"\x1b[?2026h");
+        let _ = lock_since(running_grid.generation);
+        let mut sync_resub_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    true,
+                    &mut sync_resub_json,
+                )
+            },
+            1
+        );
+        let sync_resub_vals: Vec<serde_json::Value> = serde_json::from_str(
+            unsafe { CStr::from_ptr(sync_resub_json) }
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        unsafe { thurm_string_free(sync_resub_json) };
+        let sync_resub_dur = sync_resub_vals
+            .iter()
+            .find(|v| v["command"] == "bg-finish")
+            .unwrap()["duration_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            sync_resub_dur >= resub_running_dur,
+            "warm resubscribe during sync hold must not jump running duration backward (got {sync_resub_dur} < {resub_running_dur})"
+        );
+        advance(b"\x1b[?2026l");
+        let _ = lock_since(running_grid.generation);
+
+        // Background PTY finishes `bg-finish` and scrolls a second command onto screen BEFORE
+        // the caller consumes the blocks for `running_grid`.
+        advance(
+            b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07shifted-later\r\n\x1b]133;C\x07r1\r\nr2\r\nr3\r\n\x1b]133;D;0\x07",
+        );
+        let mut paired_running_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    true,
+                    &mut paired_running_json,
+                )
+            },
+            1
+        );
+        let paired_running_text = unsafe { CStr::from_ptr(paired_running_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(paired_running_json) };
+        assert!(
+            paired_running_text.contains("\"phase\":\"running\""),
+            "paired fetch must return running_grid's captured running block"
+        );
+        assert!(
+            !paired_running_text.contains("shifted-later"),
+            "paired fetch must not leak background blocks published after running_grid"
+        );
+
+        let mut bg_elapsed_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    running_grid.blocks_generation,
+                    false,
+                    &mut bg_elapsed_json,
+                )
+            },
+            -1
+        );
+        assert!(bg_elapsed_json.is_null());
+
+        let finished_grid = lock_since(running_grid.generation);
+        assert!(finished_grid.blocks_generation > running_grid.blocks_generation);
+        let mut finished_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    finished_grid.blocks_generation,
+                    true,
+                    &mut finished_json,
+                )
+            },
+            1
+        );
+        let finished_text = unsafe { CStr::from_ptr(finished_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(finished_json) };
+        assert!(!finished_text.contains("\"phase\":\"running\""));
+        assert!(finished_text.contains("shifted-later"));
+
+        // 2c. Synchronized-update timeout (>150 ms) publishes the timed-out frame on the next
+        // grid lock and allows thurm_pane_blocks_json_sync to refresh to match it.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07timeout-sync\r\n\x1b]133;C\x07work\r\n");
+        let before_timeout = lock_since(finished_grid.generation);
+        advance(b"\x1b[?2026h\x1b]133;D;0\x07");
+        let held_timeout = lock_since(before_timeout.generation);
+        assert_eq!(held_timeout.blocks_generation, before_timeout.blocks_generation);
+        let mut held_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    before_timeout.blocks_generation,
+                    false,
+                    &mut held_json,
+                )
+            },
+            -1
+        );
+        assert!(held_json.is_null());
+
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard
+                .as_mut()
+                .unwrap()
+                .term
+                .test_advance_time(Duration::from_millis(200));
+        }
+        // Still deferred until the timed-out frame is actually published by a grid lock.
+        let mut expired_before_lock_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    before_timeout.blocks_generation,
+                    false,
+                    &mut expired_before_lock_json,
+                )
+            },
+            -1
+        );
+        assert!(expired_before_lock_json.is_null());
+
+        let after_timeout = lock_since(before_timeout.generation);
+        assert!(after_timeout.blocks_generation > before_timeout.blocks_generation);
+        let mut after_timeout_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_timeout.blocks_generation,
+                    true,
+                    &mut after_timeout_json,
+                )
+            },
+            1
+        );
+        let timeout_text = unsafe { CStr::from_ptr(after_timeout_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { thurm_string_free(after_timeout_json) };
+        assert!(timeout_text.contains("timeout-sync"));
+        assert!(!timeout_text.contains("\"phase\":\"running\""));
+
+        // 3. Evicting a pane with cached blocks must invalidate blocks_generation and generation
+        // once without dirtying rows, while returning NULL / 0 for block JSON before any
+        // replacement attaches.
+        unsafe { thurm_evict_pane(client, 1) };
+        let after_evict = lock_since(after_timeout.generation);
+        assert_eq!(
+            after_evict.blocks_generation,
+            after_timeout.blocks_generation + 1
+        );
+        assert_eq!(after_evict.generation, after_timeout.generation + 1);
+        assert_eq!(after_evict.dirty_rows, 0);
+        assert_eq!(after_evict.shift, 0);
+        assert!(unsafe { thurm_pane_blocks_json(client, 1) }.is_null());
+        let mut evict_json: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                thurm_pane_blocks_json_sync(
+                    client,
+                    1,
+                    after_evict.blocks_generation,
+                    true,
+                    &mut evict_json,
+                )
+            },
+            0
+        );
+        assert!(evict_json.is_null());
+
+        // Subsequent locks while still evicted must not keep bumping counters.
+        let still_evicted = lock_since(after_evict.generation);
+        assert_eq!(still_evicted.blocks_generation, after_evict.blocks_generation);
+        assert_eq!(still_evicted.generation, after_evict.generation);
+
+        // 4. Reattaching a fresh LocalEntry with pre-existing blocks bumps blocks_generation
+        // monotonically, and replacing a live LocalEntry with a plain Terminal also bumps it.
+        let mut preloaded = Terminal::new(size, EngineConfig::default());
+        preloaded.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07file\r\n\x1b]133;D;0\x07");
+        let entry_reattach = LocalEntry::new(LocalPane {
+            term: preloaded,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry_reattach);
+        let after_reattach = lock_since(still_evicted.generation);
+        assert!(after_reattach.blocks_generation > still_evicted.blocks_generation);
+
+        let entry2 = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry2);
+        advance(b"reconnected plain prompt");
+        let after_replace = lock_since(after_reattach.generation);
+        assert!(
+            after_replace.blocks_generation > after_reattach.blocks_generation,
+            "expected strictly monotonic blocks_generation after LocalEntry replacement: {} vs {}",
+            after_replace.blocks_generation,
+            after_reattach.blocks_generation
+        );
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn grid_lock_blocks_generation_tracks_inline_tail_and_finished_wrap_extents() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-inline-wrap", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let c = unsafe { client_ref(client) }.unwrap();
+
+        let size = PaneSize {
+            cols: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let advance = |bytes: &[u8]| {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(bytes);
+        };
+        let lock_info = || -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let ok = unsafe { thurm_grid_lock(client, 1, &mut info, &mut cells) };
+            assert!(ok);
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+        let blocks_json = || -> serde_json::Value {
+            let ptr = unsafe { thurm_pane_blocks_json(client, 1) };
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+
+        // 1. Inline OSC 133;C on the prompt row, move to col 0 of the next row, lock.
+        advance(b"\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07\r\n");
+        let before_inline = lock_info();
+        let b0 = blocks_json();
+        assert_eq!(b0[0]["total_output_lines"].as_u64(), Some(0));
+
+        // Save cursor, move up to previous row past inline output col, write text, restore cursor.
+        advance(b"\x1b7\x1b[1A\x1b[6Gtail\x1b8");
+        let after_inline = lock_info();
+        let b1 = blocks_json();
+        assert_eq!(b1[0]["total_output_lines"].as_u64(), Some(1));
+        assert!(
+            after_inline.blocks_generation > before_inline.blocks_generation,
+            "inline tail write behind restored cursor must bump blocks_generation"
+        );
+
+        // 2. Finish the block, then emit background output that wraps the finished block's
+        // last row inside the viewport without scrolling or an OSC lifecycle change.
+        advance(b"1234567890\x1b]133;D;0\x07");
+        let before_wrap = lock_info();
+        let b2 = blocks_json();
+        let end_before = b2[0]["viewport_end_row"].as_i64().unwrap();
+
+        advance(b"ABCDEFGHIJKLMNOP");
+        let after_wrap = lock_info();
+        let b3 = blocks_json();
+        let end_after = b3[0]["viewport_end_row"].as_i64().unwrap();
+        assert!(
+            end_after > end_before,
+            "expected finished block viewport_end_row to extend across wrap: {end_before} -> {end_after}"
+        );
+        assert!(
+            after_wrap.blocks_generation > before_wrap.blocks_generation,
+            "wrapped finished block extent must bump blocks_generation"
+        );
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn program_resume_v2_parse_request_gating() {
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
+            agent_policy: true,
+            nvim_open: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
+            replay: true,
+            share: true,
+            presence: true,
+            agent_launcher: true,
+        };
+        let caps_none = RequestCaps::default();
+
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(parse_request_str(r#"{"ResumeRecords":{"pane":3}}"#, caps_all).is_err());
+            assert!(parse_request_str(r#"{"ResumeRecordsV2":{"pane":3}}"#, caps_all).is_err());
+            assert!(parse_request_str(r#"{"ResumeRecordsV2":{"pane":null}}"#, caps_none).is_err());
+        }
+        #[cfg(feature = "desktop")]
+        {
+            assert!(parse_request_str(r#"{"ResumeRecordsV2":{"pane":3}}"#, caps_none).is_err());
+            assert!(
+                parse_request_str(r#"{"ResumeRecordsV2":{"pane":null}}"#, caps_none).is_err()
+            );
+            assert!(matches!(
+                parse_request_str(r#"{"ResumeRecordsV2":{"pane":3}}"#, caps_all),
+                Ok(Request::ResumeRecordsV2 { pane: Some(3) })
+            ));
+            assert!(matches!(
+                parse_request_str(r#"{"ResumeRecordsV2":{"pane":null}}"#, caps_all),
+                Ok(Request::ResumeRecordsV2 { pane: None })
+            ));
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn program_resume_v2_ffi_exports_capability_sync_and_async() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{
+            Envelope, PaneResumeRecordsV2, ResumeRecordInfoV2, ServerMessage, codec,
+        };
+
+        unsafe fn take_json(ptr: *mut c_char) -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"))
+        }
+
+        unsafe extern "C" fn collect_cb(ctx: *mut c_void, json: *mut c_char) {
+            let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<serde_json::Value>) };
+            let val = unsafe { take_json(json) };
+            let _ = tx.send(val);
+        }
+
+        let call_async = |c: *mut thurm_client, all_panes: bool, pane: u64, timeout_ms: u64| -> serde_json::Value {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                thurm_resume_records_v2_async(
+                    c,
+                    all_panes,
+                    pane,
+                    timeout_ms,
+                    Some(collect_cb),
+                    Box::into_raw(Box::new(tx)) as *mut c_void,
+                );
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("async resume_records_v2 callback not invoked")
+        };
+
+        // 1. Null client checks.
+        assert!(!unsafe { thurm_supports_program_resume_v2(std::ptr::null_mut()) });
+        assert!(unsafe { thurm_resume_records_v2(std::ptr::null_mut(), true, 0) }.is_null());
+        let v = call_async(std::ptr::null_mut(), false, 7, 0);
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let spawn_mock = |caps: Vec<String>| {
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let reqs = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let reqs_log = reqs.clone();
+            let server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                    let resp = match &env.request {
+                        Request::Hello { .. } => Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: "mock".into(),
+                            capabilities: caps.clone(),
+                        },
+                        Request::ResumeRecordsV2 { pane } => {
+                            reqs_log.lock().push(env.request.clone());
+                            Response::ResumeRecordsV2(vec![PaneResumeRecordsV2 {
+                                pane: pane.unwrap_or(5),
+                                records: vec![ResumeRecordInfoV2 {
+                                    pid: 0,
+                                    process_name: "nvim".into(),
+                                    argv: vec!["nvim".into(), "src/lib.rs".into()],
+                                    cwd: Some("/tmp/repo".into()),
+                                    cwd_from_report: true,
+                                    first_process: true,
+                                    reported_at: 1_700_000_000,
+                                    chosen: true,
+                                    trusted: true,
+                                    rule: Some("editors".into()),
+                                    untrusted_reason: None,
+                                    detected: false,
+                                    env_keys: vec!["EDITOR".into()],
+                                }],
+                            }])
+                        }
+                        other => {
+                            reqs_log.lock().push(other.clone());
+                            Response::Ok
+                        }
+                    };
+                    if codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(resp),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-resume", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            (c, reqs, server)
+        };
+
+        // 2. Legacy daemon without CAP_PROGRAM_RESUME_V2 fails closed without wire dispatch.
+        let (legacy_c, legacy_reqs, legacy_srv) =
+            spawn_mock(vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()]);
+        assert!(!unsafe { thurm_supports_program_resume_v2(legacy_c) });
+        let v = unsafe { take_json(thurm_resume_records_v2(legacy_c, true, 0)) };
+        assert!(v.get("error").is_some(), "{v}");
+        let v = call_async(legacy_c, false, 7, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        assert!(legacy_reqs.lock().is_empty());
+        unsafe { thurm_disconnect(legacy_c) };
+        legacy_srv.join().unwrap();
+
+        // 3. Modern daemon with CAP_PROGRAM_RESUME_V2 round-trips sync & async.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(
+            thurm_proto::CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        );
+        assert!(unsafe { thurm_supports_program_resume_v2(modern_c) });
+
+        let v = call_async(modern_c, false, 7, 0);
+        assert_eq!(v["ResumeRecordsV2"][0]["pane"], 7);
+        assert_eq!(v["ResumeRecordsV2"][0]["records"][0]["process_name"], "nvim");
+        assert_eq!(v["ResumeRecordsV2"][0]["records"][0]["trusted"], true);
+        assert_eq!(v["ResumeRecordsV2"][0]["records"][0]["env_keys"][0], "EDITOR");
+
+        let v = unsafe { take_json(thurm_resume_records_v2(modern_c, true, 99)) };
+        assert_eq!(v["ResumeRecordsV2"][0]["pane"], 5);
+
+        assert!(matches!(
+            modern_reqs.lock().as_slice(),
+            [
+                Request::ResumeRecordsV2 { pane: Some(7) },
+                Request::ResumeRecordsV2 { pane: None },
+            ]
+        ));
+        unsafe { thurm_disconnect(modern_c) };
+        modern_srv.join().unwrap();
+    }
+
+    #[test]
+    fn tailnet_discover_and_host_book_request_caps_and_event_serialization() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ServerMessage, SignedHostBook, codec};
+
+        let caps_all = RequestCaps {
+            tailnet_discover: true,
+            host_book_sync: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+
+        let discover_json = r#"{"TailnetDiscover":{"include_non_thurm":true,"include_offline":false,"include_plain":false,"timeout_ms":2500}}"#;
+        let get_json = r#""HostBookGet""#;
+        let push_json = r#"{"HostBookSyncPush":{"book_id":"book-1","writer_pubkey":"pk","base_revision":1,"records":[],"signature":"sig"}}"#;
+        let trust_json = r#"{"HostBookTrustWriter":{"writer":{"label":"iPhone","pubkey":"pk","added_at_ms":100}}}"#;
+        let untrust_json = r#"{"HostBookUntrustWriter":{"pubkey":"pk"}}"#;
+        let list_writers_json = r#""HostBookListWriters""#;
+
+        // Fail closed when daemon lacks capabilities.
+        for j in [
+            discover_json,
+            get_json,
+            push_json,
+            trust_json,
+            untrust_json,
+            list_writers_json,
+        ] {
+            assert!(
+                parse_request_str(j, caps_none).is_err(),
+                "expected capability refusal for {j}"
+            );
+        }
+
+        // Cross-gating: discover cap alone does not unlock host book; host book alone does not unlock discover.
+        let discover_only = RequestCaps {
+            tailnet_discover: true,
+            ..RequestCaps::default()
+        };
+        let host_book_only = RequestCaps {
+            host_book_sync: true,
+            ..RequestCaps::default()
+        };
+        assert!(matches!(
+            parse_request_str(discover_json, discover_only),
+            Ok(Request::TailnetDiscover(_))
+        ));
+        assert!(parse_request_str(get_json, discover_only).is_err());
+        assert!(parse_request_str(discover_json, host_book_only).is_err());
+
+        // Accepted when respective capability is advertised.
+        assert!(matches!(
+            parse_request_str(discover_json, caps_all),
+            Ok(Request::TailnetDiscover(opts))
+                if opts.include_non_thurm && !opts.include_plain && opts.timeout_ms == Some(2500)
+        ));
+        assert!(matches!(
+            parse_request_str(get_json, caps_all),
+            Ok(Request::HostBookGet)
+        ));
+        assert!(matches!(
+            parse_request_str(push_json, caps_all),
+            Ok(Request::HostBookSyncPush(_))
+        ));
+        assert!(matches!(
+            parse_request_str(trust_json, caps_all),
+            Ok(Request::HostBookTrustWriter { .. })
+        ));
+        assert!(matches!(
+            parse_request_str(untrust_json, caps_all),
+            Ok(Request::HostBookUntrustWriter { .. })
+        ));
+        assert!(matches!(
+            parse_request_str(list_writers_json, caps_all),
+            Ok(Request::HostBookListWriters)
+        ));
+
+        // RequestCaps::from_client + Event::HostBookUpdated JSON emission over live client.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_ctx = events.clone();
+
+        extern "C" fn collect_event(ctx: *mut c_void, json: *const c_char) {
+            let events = unsafe { &*(ctx as *const Mutex<Vec<serde_json::Value>>) };
+            let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap();
+            events.lock().push(serde_json::from_str(s).unwrap());
+        }
+
+        let server = std::thread::spawn(move || {
+            let book = SignedHostBook {
+                book_id: "daemon-1".into(),
+                revision: 3,
+                updated_at_ms: 999,
+                signing_pubkey: "BKtest==".into(),
+                signature: "sig".into(),
+                records: vec![],
+            };
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: thurm_proto::PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: vec![
+                                        thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                                        thurm_proto::CAP_TAILNET_DISCOVER.to_owned(),
+                                        thurm_proto::CAP_HOST_BOOK_SYNC.to_owned(),
+                                    ],
+                                }),
+                            },
+                        );
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Event(Event::HostBookUpdated(book.clone())),
+                        );
+                    }
+                    Request::HostBookGet => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::HostBook(book.clone())),
+                            },
+                        );
+                    }
+                    Request::HostBookListWriters => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::HostBookWriters(vec![
+                                    thurm_proto::HostBookWriterInfo {
+                                        name: "iPhone 16".into(),
+                                        pubkey: "Btest==".into(),
+                                        added_at_ms: 4242,
+                                    },
+                                ])),
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = new_connection(
+            Some(collect_event),
+            None,
+            Arc::as_ptr(&events_ctx) as *mut c_void,
+            |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-hostbook", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            },
+        )
+        .unwrap();
+
+        let caps = unsafe { RequestCaps::from_client(&(*client).client) };
+        assert!(caps.tailnet_discover);
+        assert!(caps.host_book_sync);
+        assert!(unsafe { thurm_has_capability(client, c"tailnet-discover".as_ptr()) });
+        assert!(unsafe { thurm_has_capability(client, c"host-book-sync".as_ptr()) });
+
+        let ptr = unsafe { thurm_request(client, c"\"HostBookGet\"".as_ptr()) };
+        assert!(!ptr.is_null());
+        let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(ptr) };
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["HostBook"]["book_id"], "daemon-1");
+        assert_eq!(resp["HostBook"]["revision"], 3);
+
+        let list_ptr = unsafe { thurm_request(client, c"\"HostBookListWriters\"".as_ptr()) };
+        assert!(!list_ptr.is_null());
+        let list_str = unsafe { CStr::from_ptr(list_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(list_ptr) };
+        let list_resp: serde_json::Value = serde_json::from_str(&list_str).unwrap();
+        assert_eq!(list_resp["HostBookWriters"][0]["name"], "iPhone 16");
+        assert_eq!(list_resp["HostBookWriters"][0]["pubkey"], "Btest==");
+        assert_eq!(list_resp["HostBookWriters"][0]["added_at_ms"], 4242);
+
+        // Poll briefly for the pushed Event::HostBookUpdated event to be dispatched.
+        for _ in 0..50 {
+            if events
+                .lock()
+                .iter()
+                .any(|v| v.get("HostBookUpdated").is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = events.lock().clone();
+        assert!(
+            received
+                .iter()
+                .any(|v| v["HostBookUpdated"]["book_id"] == "daemon-1"
+                    && v["HostBookUpdated"]["revision"] == 3),
+            "expected Event::HostBookUpdated JSON, got {received:?}"
+        );
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn nvim_open_and_split_parse_request_gating_and_validation() {
+        let caps_all = RequestCaps {
+            nvim_open: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+
+        // Gated on RequestCaps::nvim_open.
+        assert!(parse_request_str(r#"{"NvimSplit":{"pane":3,"dir":"right"}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(
+                r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":10,"dir":"right","cwd":"/tmp"}}"#,
+                caps_none
+            )
+            .is_err()
+        );
+
+        // Accepted when capable and valid.
+        assert!(matches!(
+            parse_request_str(r#"{"NvimSplit":{"pane":3,"dir":"down"}}"#, caps_all),
+            Ok(Request::NvimSplit {
+                pane: 3,
+                dir: thurm_proto::SplitDir::Down
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":10,"dir":"right","cwd":"~/repo"}}"#,
+                caps_all
+            ),
+            Ok(Request::NvimOpen {
+                pane: 3,
+                ref path,
+                line: Some(10),
+                dir: thurm_proto::SplitDir::Right,
+                cwd: Some(ref cwd),
+            }) if path == "src/lib.rs" && cwd == "~/repo"
+        ));
+
+        // Rejects invalid path, line == 0, and invalid cwd.
+        for bad in [
+            r#"{"NvimOpen":{"pane":3,"path":"","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"a\u0000b","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"a\u202eb","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"a\nb","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":0,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":1,"dir":"right","cwd":"relative/dir"}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":1,"dir":"right","cwd":"/tmp/\u0600bad"}}"#,
+        ] {
+            assert!(
+                parse_request_str(bad, caps_all).is_err(),
+                "expected err for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_replay_request_caps_and_roundtrip() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ReplayCast, ServerMessage, codec};
+
+        let export_json = r#"{"ExportReplay":{"pane":7}}"#;
+        let caps_none = RequestCaps::default();
+        let err = parse_request_str(export_json, caps_none).unwrap_err();
+        assert_eq!(err, "this daemon does not support session replay export");
+
+        let caps_replay = RequestCaps {
+            replay: true,
+            ..RequestCaps::default()
+        };
+        assert!(matches!(
+            parse_request_str(export_json, caps_replay),
+            Ok(Request::ExportReplay { pane: 7 })
+        ));
+
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: thurm_proto::PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: vec![
+                                        thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                                        thurm_proto::CAP_REPLAY.to_owned(),
+                                    ],
+                                }),
+                            },
+                        );
+                    }
+                    Request::ExportReplay { pane } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::ReplayCast(ReplayCast {
+                                    pane,
+                                    cast: "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hi\"]\n".into(),
+                                    truncated: true,
+                                })),
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = new_connection(
+            None,
+            None,
+            std::ptr::null_mut(),
+            |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-replay", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            },
+        )
+        .unwrap();
+
+        let caps = unsafe { RequestCaps::from_client(&(*client).client) };
+        assert!(caps.replay);
+        assert!(unsafe { thurm_has_capability(client, c"replay".as_ptr()) });
+
+        let ptr = unsafe { thurm_request(client, c"{\"ExportReplay\":{\"pane\":7}}".as_ptr()) };
+        assert!(!ptr.is_null());
+        let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(ptr) };
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["ReplayCast"]["pane"], 7);
+        assert_eq!(resp["ReplayCast"]["truncated"], true);
+        assert!(resp["ReplayCast"]["cast"].as_str().unwrap().contains("\"version\":2"));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn share_and_presence_request_caps_validation_and_event_serialization() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{
+            Envelope, ServerMessage, ShareControlRequest, ShareInfo, ShareMode, ShareScope,
+            ShareSessionState, codec,
+        };
+
+        let share_id = "AbCdEf0123456789_-abcd";
+        let secret = "0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE";
+
+        let caps_all = RequestCaps {
+            share: true,
+            presence: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+        let share_only = RequestCaps {
+            share: true,
+            ..RequestCaps::default()
+        };
+        let presence_only = RequestCaps {
+            presence: true,
+            ..RequestCaps::default()
+        };
+
+        let create_json = r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":1800,"label":"  pair  "}}"#;
+        let list_json = r#""ListShares""#;
+        let revoke_json = format!(r#"{{"RevokeShare":{{"share_id":"{share_id}"}}}}"#);
+        let auth_json = format!(
+            r#"{{"AuthenticateShare":{{"share_id":"{share_id}","secret":"{secret}"}}}}"#
+        );
+        let req_ctrl_json = r#"{"RequestShareControl":{"reason":"  need to\nrun tests  "}}"#;
+        let ans_ctrl_json = r#"{"AnswerShareControl":{"request_id":42,"allow":true}}"#;
+        let status_json = r#""ShareStatus""#;
+        let presence_json = r#"{"UpdatePresence":{"pane":7,"col":12,"row":4}}"#;
+
+        for j in [
+            create_json,
+            list_json,
+            revoke_json.as_str(),
+            auth_json.as_str(),
+            req_ctrl_json,
+            ans_ctrl_json,
+            status_json,
+            presence_json,
+        ] {
+            assert!(
+                parse_request_str(j, caps_none).is_err(),
+                "expected capability refusal for {j}"
+            );
+        }
+
+        // Cross-gating between share and presence capabilities.
+        assert!(parse_request_str(presence_json, share_only).is_err());
+        assert!(parse_request_str(list_json, presence_only).is_err());
+        assert!(matches!(
+            parse_request_str(presence_json, presence_only),
+            Ok(Request::UpdatePresence {
+                pane: 7,
+                col: Some(12),
+                row: Some(4)
+            })
+        ));
+
+        // Validation & normalization when CAP_SHARE is present.
+        assert!(matches!(
+            parse_request_str(create_json, caps_all),
+            Ok(Request::CreateShare {
+                scope: ShareScope::Pane(7),
+                mode: ShareMode::ReadOnly,
+                ttl_secs: 1800,
+                label: Some(ref lbl),
+            }) if lbl == "pair"
+        ));
+        assert!(matches!(
+            parse_request_str(list_json, caps_all),
+            Ok(Request::ListShares)
+        ));
+        assert!(matches!(
+            parse_request_str(&revoke_json, caps_all),
+            Ok(Request::RevokeShare { share_id: Some(ref id) }) if id == share_id
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"RevokeShare":{}}"#, caps_all),
+            Ok(Request::RevokeShare { share_id: None })
+        ));
+        assert!(matches!(
+            parse_request_str(&auth_json, caps_all),
+            Ok(Request::AuthenticateShare { share_id: ref id, secret: ref s })
+                if id == share_id && s == secret
+        ));
+        assert!(matches!(
+            parse_request_str(req_ctrl_json, caps_all),
+            Ok(Request::RequestShareControl { reason: Some(ref r) })
+                if r == "need to run tests"
+        ));
+        assert!(matches!(
+            parse_request_str(ans_ctrl_json, caps_all),
+            Ok(Request::AnswerShareControl {
+                request_id: 42,
+                allow: true
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(status_json, caps_all),
+            Ok(Request::ShareStatus)
+        ));
+
+        // Reject invalid TTL, labels, reasons, share IDs, and secrets.
+        for bad in [
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":0}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":9}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":86401}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":60,"label":"   "}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":60,"label":"bad\nlabel"}}"#,
+            &format!(
+                r#"{{"CreateShare":{{"scope":{{"pane":7}},"mode":"read_only","ttl_secs":60,"label":"{}"}}}}"#,
+                "x".repeat(129)
+            ),
+            r#"{"RevokeShare":{"share_id":"too-short"}}"#,
+            r#"{"AuthenticateShare":{"share_id":"too-short","secret":"too-short"}}"#,
+            &format!(
+                r#"{{"AuthenticateShare":{{"share_id":"{share_id}","secret":"bad"}}}}"#
+            ),
+            r#"{"RequestShareControl":{"reason":"   "}}"#,
+            r#"{"RequestShareControl":{"reason":"bad\u001b[31m"}}"#,
+            &format!(
+                r#"{{"RequestShareControl":{{"reason":"{}"}}}}"#,
+                "r".repeat(161)
+            ),
+        ] {
+            assert!(
+                parse_request_str(bad, caps_all).is_err(),
+                "expected validation error for {bad}"
+            );
+        }
+
+        // RequestCaps::from_client + ShareControlRequested event dispatch over live stream.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_ctx = events.clone();
+
+        extern "C" fn collect_share_event(ctx: *mut c_void, json: *const c_char) {
+            let events = unsafe { &*(ctx as *const Mutex<Vec<serde_json::Value>>) };
+            let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap();
+            events.lock().push(serde_json::from_str(s).unwrap());
+        }
+
+        let share_id_srv = share_id.to_owned();
+        let server = std::thread::spawn(move || {
+            let share_info = ShareInfo {
+                id: share_id_srv.clone(),
+                scope: ShareScope::Pane(7),
+                mode: ShareMode::ReadOnly,
+                label: Some("pair".into()),
+                created_at_ms: 1_700_000_000_000,
+                expires_at_ms: 1_700_001_800_000,
+                peer_count: 1,
+                pending_control_requests: vec![],
+            };
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: thurm_proto::PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: vec![
+                                        thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                                        thurm_proto::CAP_SHARE.to_owned(),
+                                        thurm_proto::CAP_PRESENCE.to_owned(),
+                                    ],
+                                }),
+                            },
+                        );
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Event(Event::ShareControlRequested(
+                                ShareControlRequest {
+                                    request_id: 99,
+                                    share_id: share_id_srv.clone(),
+                                    peer_id: 5,
+                                    peer_display: "guest@example.com".into(),
+                                    peer_node: Some("laptop".into()),
+                                    reason: Some("let me type".into()),
+                                    scope: ShareScope::Pane(7),
+                                    requested_at_ms: 1_700_000_000_500,
+                                },
+                            )),
+                        );
+                    }
+                    Request::ListShares => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Shares(vec![share_info.clone()])),
+                            },
+                        );
+                    }
+                    Request::ShareStatus => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::ShareSession(ShareSessionState {
+                                    is_share: false,
+                                    share_id: None,
+                                    peer_id: 1,
+                                    scope: None,
+                                    interactive: true,
+                                    can_edit_layout: true,
+                                    expires_at_ms: None,
+                                    control_requested: false,
+                                })),
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = new_connection(
+            Some(collect_share_event),
+            None,
+            Arc::as_ptr(&events_ctx) as *mut c_void,
+            |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-share", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            },
+        )
+        .unwrap();
+
+        let caps = unsafe { RequestCaps::from_client(&(*client).client) };
+        assert!(caps.share);
+        assert!(caps.presence);
+        assert!(unsafe { thurm_has_capability(client, c"share".as_ptr()) });
+        assert!(unsafe { thurm_has_capability(client, c"presence".as_ptr()) });
+
+        let ptr = unsafe { thurm_request(client, c"\"ListShares\"".as_ptr()) };
+        assert!(!ptr.is_null());
+        let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(ptr) };
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["Shares"][0]["id"], share_id);
+
+        for _ in 0..50 {
+            if events
+                .lock()
+                .iter()
+                .any(|v| v.get("ShareControlRequested").is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = events.lock().clone();
+        assert!(
+            received
+                .iter()
+                .any(|v| v["ShareControlRequested"]["request_id"] == 99
+                    && v["ShareControlRequested"]["share_id"] == share_id),
+            "expected Event::ShareControlRequested JSON, got {received:?}"
+        );
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_entry_ignores_sigpipe_under_sig_dfl() {
+        const SENTINEL: &str = "THURM_FFI_SIGPIPE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use std::os::unix::process::ExitStatusExt;
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::ffi_entry_ignores_sigpipe_under_sig_dfl",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run SIGPIPE FFI subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "SIGPIPE FFI subprocess test failed (status={:?}, signal={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.signal()
+            );
+            return;
+        }
+
+        unsafe {
+            assert_ne!(
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL),
+                libc::SIG_ERR,
+                "reset SIGPIPE to SIG_DFL"
+            );
+        }
+
+        let missing = CString::new(format!(
+            "/tmp/thurm-nonexistent-sigpipe-{}.sock",
+            std::process::id()
+        ))
+        .unwrap();
+        let client_name = CString::new("sigpipe-test").unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                missing.as_ptr(),
+                std::ptr::null(),
+                client_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null(), "nonexistent socket must not connect");
+        if !err.is_null() {
+            unsafe { thurm_string_free(err) };
+        }
+
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut sa) };
+        assert_eq!(rc, 0, "sigaction(SIGPIPE) failed");
+        assert_eq!(
+            sa.sa_sigaction,
+            libc::SIG_IGN,
+            "thurm_connect_socket must install SIG_IGN for SIGPIPE"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_entry_preserves_custom_sigpipe_handler() {
+        const SENTINEL: &str = "THURM_FFI_CUSTOM_SIGPIPE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use std::os::unix::process::ExitStatusExt;
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::ffi_entry_preserves_custom_sigpipe_handler",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run custom SIGPIPE FFI subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "custom SIGPIPE FFI subprocess test failed (status={:?}, signal={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.signal()
+            );
+            return;
+        }
+
+        extern "C" fn custom_handler(_sig: libc::c_int) {}
+        let handler_addr = custom_handler as *const () as libc::sighandler_t;
+        unsafe {
+            assert_ne!(
+                libc::signal(libc::SIGPIPE, handler_addr),
+                libc::SIG_ERR,
+                "install custom SIGPIPE handler"
+            );
+        }
+
+        let missing = CString::new(format!(
+            "/tmp/thurm-nonexistent-custom-sigpipe-{}.sock",
+            std::process::id()
+        ))
+        .unwrap();
+        let client_name = CString::new("sigpipe-custom-test").unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                missing.as_ptr(),
+                std::ptr::null(),
+                client_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null(), "nonexistent socket must not connect");
+        if !err.is_null() {
+            unsafe { thurm_string_free(err) };
+        }
+
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut sa) };
+        assert_eq!(rc, 0, "sigaction(SIGPIPE) failed");
+        assert_eq!(
+            sa.sa_sigaction, handler_addr,
+            "thurm_connect_socket must preserve a preinstalled custom SIGPIPE handler"
+        );
+    }
+
+    #[test]
+    fn agent_launcher_capability_gating_json_roundtrip_and_desktop_hello() {
+        let caps_all = RequestCaps {
+            agent_launcher: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+
+        // Capability gating when daemon does not advertise CAP_AGENT_LAUNCHER.
+        assert!(parse_request_str(r#""ListAgentLaunchOptions""#, caps_none).is_err());
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","mode":"standard"}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+
+        // JSON parsing & validation when CAP_AGENT_LAUNCHER is present.
+        assert!(matches!(
+            parse_request_str(r#""ListAgentLaunchOptions""#, caps_all),
+            Ok(Request::ListAgentLaunchOptions)
+        ));
+        let parsed = parse_request_str(
+            r#"{"LaunchAgentPane":{"preset":"claude","cwd":"/tmp/work","inherit_cwd_from":7,"size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16},"model":"sonnet","mode":"plan","initial_prompt":"Hello\r\nworld","idempotency_key":"k-launch-1"}}"#,
+            caps_all,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            Request::LaunchAgentPane {
+                ref preset,
+                ref cwd,
+                inherit_cwd_from: Some(7),
+                ref model,
+                mode: thurm_proto::AgentLaunchMode::Plan,
+                ref initial_prompt,
+                ref idempotency_key,
+                ..
+            } if preset == "claude"
+                && cwd.as_deref() == Some("/tmp/work")
+                && model.as_deref() == Some("sonnet")
+                && initial_prompt.as_deref() == Some("Hello\nworld")
+                && idempotency_key.as_deref() == Some("k-launch-1")
+        ));
+
+        // Invalid model / control bytes in prompt / bad idempotency key rejected at FFI boundary.
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","model":"--exec=sh","mode":"standard"}}"#,
+                caps_all,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","initial_prompt":"hi\u0000there","mode":"standard"}}"#,
+                caps_all,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","idempotency_key":"   ","mode":"standard"}}"#,
+                caps_all,
+            )
+            .is_err()
+        );
+
+        // Whitespace-only initial_prompt normalizes to None.
+        assert!(matches!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"codex","initial_prompt":"  \r\n\t ","mode":"standard"}}"#,
+                caps_all,
+            ),
+            Ok(Request::LaunchAgentPane {
+                initial_prompt: None,
+                ..
+            })
+        ));
+
+        // Response::AgentLaunchOptions JSON roundtrip.
+        let resp = thurm_proto::Response::AgentLaunchOptions(vec![
+            thurm_proto::AgentLaunchOption {
+                kind: "claude".into(),
+                name: "Claude Code".into(),
+                preset: "claude".into(),
+                available: true,
+                default_model: None,
+                models: vec!["sonnet".into(), "opus".into()],
+                modes: vec![
+                    thurm_proto::AgentLaunchMode::Standard,
+                    thurm_proto::AgentLaunchMode::Plan,
+                ],
+            },
+        ]);
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let decoded: thurm_proto::Response = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), resp_json);
+
+        // Desktop Hello advertises CAP_AGENT_LAUNCHER exactly once and populates RequestCaps.
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+                if let Request::Hello { capabilities, .. } = hello.request {
+                    let _ = caps_tx.send(capabilities);
+                }
+                codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .copied()
+                                .map(str::to_owned)
+                                .collect(),
+                        }),
+                    },
+                )
+                .unwrap();
+                let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+            });
+
+            let client = ::thurm_client::Client::from_stream(
+                c_stream,
+                "desktop-launcher-cap-test",
+                true,
+                remote_capabilities(),
+                |_| {},
+                || {},
+            )
+            .unwrap();
+            let sent = caps_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_LAUNCHER)
+                    .count(),
+                1
+            );
+            assert!(RequestCaps::from_client(&client).agent_launcher);
+            drop(client);
+            server.join().unwrap();
+
+            // Old protocol-18 daemon without CAP_AGENT_LAUNCHER: exported `thurm_request` must
+            // fail locally with an unsupported error and keep both launcher requests off the wire,
+            // so the first request the peer sees after Hello is Ping.
+            let (c_old, mut s_old) = UnixStream::pair().unwrap();
+            let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Request>();
+            let old_server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_old) {
+                    match env.request {
+                        Request::Hello { .. } => {
+                            let _ = codec::write_message(
+                                &mut s_old,
+                                &ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Hello {
+                                        version: thurm_proto::PROTOCOL_VERSION,
+                                        daemon_pid: 1,
+                                        restored: false,
+                                        build: "old".into(),
+                                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                                    }),
+                                },
+                            );
+                        }
+                        Request::Ping => {
+                            let _ = seen_tx.send(Request::Ping);
+                            let _ = codec::write_message(
+                                &mut s_old,
+                                &ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                },
+                            );
+                            break;
+                        }
+                        other => {
+                            let _ = seen_tx.send(other);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let old_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(
+                    c_old,
+                    "ffi-launcher-old-daemon",
+                    false,
+                    &[],
+                    on_ev,
+                    on_disc,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            assert!(!unsafe { thurm_has_capability(old_client, c"agent-launcher".as_ptr()) });
+
+            let valid_list = CString::new(r#""ListAgentLaunchOptions""#).unwrap();
+            let valid_launch = CString::new(
+                r#"{"LaunchAgentPane":{"preset":"claude","cwd":"/tmp/work","inherit_cwd_from":7,"size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16},"model":"sonnet","mode":"plan","initial_prompt":"Hello\r\nworld","idempotency_key":"k-launch-1"}}"#,
+            )
+            .unwrap();
+            for req_c in [&valid_list, &valid_launch] {
+                let ptr = unsafe { thurm_request(old_client, req_c.as_ptr()) };
+                assert!(!ptr.is_null());
+                let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { thurm_string_free(ptr) };
+                let v: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+                let err_msg = v["error"].as_str().unwrap_or("");
+                assert!(
+                    err_msg.contains("agent-launcher"),
+                    "expected unsupported error, got {resp_str}"
+                );
+            }
+
+            let ping_c = CString::new(r#""Ping""#).unwrap();
+            let ptr = unsafe { thurm_request(old_client, ping_c.as_ptr()) };
+            assert!(!ptr.is_null());
+            let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            assert_eq!(resp_str, r#""Ok""#);
+
+            let first_after_hello = seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(first_after_hello, Request::Ping),
+                "expected Ping as first request after Hello, got {first_after_hello:?}"
+            );
+
+            unsafe { thurm_disconnect(old_client) };
+            old_server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn connect_with_flags_rejects_unknown_bits_and_undo_restored_with_identity_evicts_cache() {
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, PaneInfo, ServerMessage, codec};
+
+        // 1. Unknown flag bits fail closed before connecting.
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let bad = unsafe {
+            thurm_connect_socket_with_flags(
+                c"/nonexistent.sock".as_ptr(),
+                std::ptr::null(),
+                c"flag-test".as_ptr(),
+                1u64 << 63,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(bad.is_null());
+        assert!(!err.is_null());
+        let err_msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { thurm_string_free(err) };
+        assert!(err_msg.contains("unknown connect flags"), "{err_msg}");
+
+        // 2. UndoRestoredWithIdentity evicts local pane cache and works through thurm_undo_close.
+        let (c_stream, mut s_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let env: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            let Request::Hello { .. } = env.request else {
+                panic!("expected Hello");
+            };
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: env.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: vec![
+                            thurm_proto::CAP_ACTIVE_SIZE.into(),
+                            thurm_proto::CAP_UNDO_CLOSE.into(),
+                            thurm_proto::CAP_PANE_UID.into(),
+                        ],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::UndoClose => {
+                        let ident = thurm_proto::PaneIdentity::from_info(
+                            PaneInfo {
+                                id: 5,
+                                title: "zsh".into(),
+                                alive: false,
+                                ..Default::default()
+                            },
+                            Some("done".into()),
+                            "0123456789abcdef0123456789abcdef".into(),
+                        );
+                        codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::UndoRestoredWithIdentity {
+                                    panes: vec![ident],
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(
+                c_stream,
+                "undo-ident-ffi",
+                true,
+                &[thurm_proto::CAP_PANE_UID],
+                on_ev,
+                on_disc,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+
+        let size = thurm_proto::PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: thurm_term::Terminal::new(size, thurm_term::EngineConfig::default()),
+            view: thurm_term::ClientView::new(),
+            seq: None,
+        });
+        unsafe {
+            let c_ref = &*client;
+            c_ref.shared.locals.lock().insert(5, entry);
+            let mut info = std::mem::zeroed::<thurm_grid_info>();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            assert!(thurm_grid_lock(client, 5, &mut info, &mut cells));
+            thurm_grid_unlock(client, 5);
+
+            let req = CString::new(r#""UndoClose""#).unwrap();
+            let raw = thurm_request_timeout(client, req.as_ptr(), 5000);
+            assert!(!raw.is_null());
+            let json = CStr::from_ptr(raw).to_str().unwrap().to_owned();
+            thurm_string_free(raw);
+            assert!(json.contains("UndoRestoredWithIdentity"), "{json}");
+            assert!(json.contains("0123456789abcdef0123456789abcdef"), "{json}");
+            assert!(
+                !thurm_grid_lock(client, 5, &mut info, &mut cells),
+                "UndoRestoredWithIdentity must evict stale local cache for restored pane"
+            );
+
+            // Legacy C helper `thurm_undo_close` also decodes UndoRestoredWithIdentity into [PaneInfo].
+            let c_ptr = thurm_undo_close(client);
+            assert!(!c_ptr.is_null());
+            let c_json = CStr::from_ptr(c_ptr).to_str().unwrap().to_owned();
+            thurm_string_free(c_ptr);
+            let parsed: Vec<PaneInfo> = serde_json::from_str(&c_json).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].id, 5);
+
+            thurm_disconnect(client);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_socket_connectors_translate_pane_uid_flag_into_hello_capabilities() {
+        use std::os::unix::net::UnixListener;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let tmp = short_socket_dir("cf");
+        let sock_path = tmp.join("d.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (caps_tx, caps_rx) = std::sync::mpsc::channel::<Vec<String>>();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let env: Envelope = codec::read_message(&mut stream).unwrap().unwrap();
+                let Request::Hello { capabilities, .. } = env.request else {
+                    panic!("expected Hello, got {:?}", env.request);
+                };
+                let mut negotiated: Vec<String> = thurm_proto::CAPABILITIES
+                    .iter()
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                if capabilities.iter().any(|c| c == thurm_proto::CAP_PANE_UID) {
+                    negotiated.push(thurm_proto::CAP_PANE_UID.to_owned());
+                }
+                caps_tx.send(capabilities).unwrap();
+                codec::write_message(
+                    &mut stream,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            capabilities: negotiated,
+                            build: String::new(),
+                        }),
+                    },
+                )
+                .unwrap();
+                while let Ok(Some(req)) = codec::read_message::<_, Envelope>(&mut stream) {
+                    let _ = codec::write_message(
+                        &mut stream,
+                        &ServerMessage::Response {
+                            id: req.id,
+                            result: Ok(Response::Ok),
+                        },
+                    );
+                }
+            }
+        });
+
+        let c_sock = CString::new(sock_path.to_str().unwrap()).unwrap();
+        let c_name = CString::new("ffi-flag-test").unwrap();
+        let c_cap = CString::new(thurm_proto::CAP_PANE_UID).unwrap();
+        let c_status_cap = CString::new(thurm_proto::CAP_AGENT_STATUS_SINCE).unwrap();
+
+        unsafe {
+            // 1. Legacy zero-flags wrapper must NOT advertise CAP_PANE_UID or CAP_AGENT_STATUS_SINCE.
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let legacy = thurm_connect_socket(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(err.is_null(), "legacy connect failed");
+            assert!(!legacy.is_null());
+            let legacy_caps = caps_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(
+                !legacy_caps.iter().any(|c| c == thurm_proto::CAP_PANE_UID),
+                "thurm_connect_socket must not advertise CAP_PANE_UID: {legacy_caps:?}"
+            );
+            assert!(
+                !legacy_caps
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_AGENT_STATUS_SINCE),
+                "thurm_connect_socket must not advertise CAP_AGENT_STATUS_SINCE: {legacy_caps:?}"
+            );
+            assert!(!thurm_has_capability(legacy, c_cap.as_ptr()));
+            assert!(!thurm_has_capability(legacy, c_status_cap.as_ptr()));
+            thurm_disconnect(legacy);
+
+            // 2. Flag-aware connector with THURM_CONNECT_FLAG_PANE_UID | THURM_CONNECT_FLAG_AGENT_STATUS_SINCE
+            //    MUST advertise both capabilities.
+            let opted = thurm_connect_socket_with_flags(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c_name.as_ptr(),
+                THURM_CONNECT_FLAG_PANE_UID | THURM_CONNECT_FLAG_AGENT_STATUS_SINCE,
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(err.is_null(), "opted-in connect failed");
+            assert!(!opted.is_null());
+            let opted_caps = caps_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(
+                opted_caps.iter().any(|c| c == thurm_proto::CAP_PANE_UID),
+                "thurm_connect_socket_with_flags(THURM_CONNECT_FLAG_PANE_UID) must advertise CAP_PANE_UID: {opted_caps:?}"
+            );
+            assert!(
+                opted_caps
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_AGENT_STATUS_SINCE),
+                "thurm_connect_socket_with_flags(THURM_CONNECT_FLAG_AGENT_STATUS_SINCE) must advertise CAP_AGENT_STATUS_SINCE: {opted_caps:?}"
+            );
+            assert!(thurm_has_capability(opted, c_cap.as_ptr()));
+            thurm_disconnect(opted);
+        }
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blocks_capture_gate_skips_command_block_snapshots_until_enabled() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-gate", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_set_blocks_capture_enabled(client, false) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        let size = PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo ok\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+        term.advance(&thurm_term::encode_flow_apc_frame(
+            br#"{"v":1,"id":"f1","title":"Flow","icon":"checkmark.circle","nodes":[{"kind":"badge","text":"ok","tone":"success"}]}"#,
+        ));
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let lock_info_for = |last_gen: u64| -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            assert!(unsafe { thurm_grid_lock_for(client, 1, last_gen, &mut info, &mut cells) });
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+        let read_sync = |expected_gen: u64| -> (i32, Option<String>) {
+            let mut ptr: *mut c_char = std::ptr::null_mut();
+            let status =
+                unsafe { thurm_pane_blocks_json_sync(client, 1, expected_gen, true, &mut ptr) };
+            let text = if ptr.is_null() {
+                None
+            } else {
+                let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                unsafe { thurm_string_free(ptr) };
+                Some(s)
+            };
+            (status, text)
+        };
+
+        let info_off = lock_info_for(0);
+        assert!(
+            c.shared.published_blocks.lock().is_empty(),
+            "disabled blocks capture must not populate published_blocks"
+        );
+        assert!(
+            c.shared
+                .grids
+                .lock()
+                .get(&1)
+                .unwrap()
+                .lock_arc()
+                .last_captured_blocks_key
+                .is_none()
+        );
+        assert_eq!(read_sync(info_off.blocks_generation), (0, None));
+        let flow_ptr = unsafe { thurm_pane_flow_cards_json(client, 1) };
+        assert!(!flow_ptr.is_null(), "flow cards must remain captured independently");
+        let flow_json = unsafe { CStr::from_ptr(flow_ptr) }.to_string_lossy().into_owned();
+        unsafe { thurm_string_free(flow_ptr) };
+        assert!(flow_json.contains("\"Flow\""));
+
+        // Re-enabling immediately backfills idle framed panes before the next grid lock.
+        unsafe { thurm_set_blocks_capture_enabled(client, true) };
+        let backfilled_gen = {
+            let published = c.shared.published_blocks.lock();
+            published
+                .get(&1)
+                .expect("re-enabling blocks capture must immediately backfill published_blocks")
+                .grid_blocks_gen
+        };
+        assert!(backfilled_gen > info_off.blocks_generation);
+        let (status, json) = read_sync(backfilled_gen);
+        assert_eq!(status, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["command"].as_str(), Some("echo ok"));
+
+        // Generation-based readers see the idle backfill as a metadata-only update.
+        let info_on = lock_info_for(info_off.generation);
+        assert!(info_on.generation > info_off.generation);
+        assert_eq!(info_on.blocks_generation, backfilled_gen);
+        assert_eq!(info_on.dirty_rows, 0);
+
+        // Disabling and re-enabling while a grid is locked must not self-deadlock, and the next
+        // grid lock on the idle pane must advance both generations and publish the blocks.
+        let mut held_info = thurm_grid_info::default();
+        let mut held_cells: *const thurm_cell = std::ptr::null();
+        assert!(unsafe { thurm_grid_lock(client, 1, &mut held_info, &mut held_cells) });
+        unsafe { thurm_set_blocks_capture_enabled(client, false) };
+        assert!(c.shared.published_blocks.lock().is_empty());
+        assert_eq!(read_sync(info_on.blocks_generation), (0, None));
+        unsafe { thurm_set_blocks_capture_enabled(client, true) };
+        assert!(
+            !c.shared.published_blocks.lock().contains_key(&1),
+            "busy grid must defer backfill until next grid lock"
+        );
+        unsafe { thurm_grid_unlock(client, 1) };
+        let info_after_busy = lock_info_for(info_on.generation);
+        assert!(info_after_busy.generation > info_on.generation);
+        assert!(info_after_busy.blocks_generation > info_on.blocks_generation);
+        assert_eq!(info_after_busy.dirty_rows, 0);
+        let (status, json) = read_sync(info_after_busy.blocks_generation);
+        assert_eq!(status, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+        assert_eq!(parsed[0]["command"].as_str(), Some("echo ok"));
+
+        // Output arriving while disabled followed by a synchronized update must defer backfill
+        // so the older published grid never pairs with newer block coordinates.
+        unsafe { thurm_set_blocks_capture_enabled(client, false) };
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07echo newer\x1b]133;C\x07newer\r\n\x1b]133;D;0\x07",
+            );
+        }
+        unsafe { thurm_set_blocks_capture_enabled(client, true) };
+        assert!(
+            !c.shared.published_blocks.lock().contains_key(&1),
+            "advanced terminal state must not backfill onto the old published grid"
+        );
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?2026h");
+        }
+        let info_held = lock_info_for(info_after_busy.generation);
+        assert_eq!(info_held.blocks_generation, info_after_busy.blocks_generation);
+        assert_eq!(read_sync(info_held.blocks_generation), (-1, None));
+
+        // Ending the synchronized update publishes the matching frame and blocks together.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?2026l");
+        }
+        let info_synced = lock_info_for(info_held.generation);
+        assert!(info_synced.blocks_generation > info_held.blocks_generation);
+        let (status, json) = read_sync(info_synced.blocks_generation);
+        assert_eq!(status, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+        assert_eq!(parsed[1]["command"].as_str(), Some("echo newer"));
+
+        // Reapplying enabled=true is a no-op and keeps the cache intact.
+        unsafe { thurm_set_blocks_capture_enabled(client, true) };
+        assert!(c.shared.published_blocks.lock().contains_key(&1));
+
+        // Disabling again immediately drops cached serialized payloads.
+        unsafe { thurm_set_blocks_capture_enabled(client, false) };
+        assert!(c.shared.published_blocks.lock().is_empty());
+        assert_eq!(read_sync(info_synced.blocks_generation), (0, None));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn grid_lock_does_not_cache_missing_payload_when_toggle_clears_during_capture() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks-race", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        let size = PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo live\x1b]133;C\x07live\r\n\x1b]133;D;0\x07");
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let lock_info_for = |last_gen: u64| -> thurm_grid_info {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            assert!(unsafe { thurm_grid_lock_for(client, 1, last_gen, &mut info, &mut cells) });
+            unsafe { thurm_grid_unlock(client, 1) };
+            info
+        };
+        let read_sync = |expected_gen: u64| -> (i32, Option<String>) {
+            let mut ptr: *mut c_char = std::ptr::null_mut();
+            let status =
+                unsafe { thurm_pane_blocks_json_sync(client, 1, expected_gen, true, &mut ptr) };
+            let text = if ptr.is_null() {
+                None
+            } else {
+                let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                unsafe { thurm_string_free(ptr) };
+                Some(s)
+            };
+            (status, text)
+        };
+
+        let first = lock_info_for(0);
+        assert_eq!(read_sync(first.blocks_generation).0, 1);
+
+        // Simulate a concurrent cache clear occurring after capture-key lookup while leaving the
+        // old `last_captured_blocks_key` intact: a primary-screen `payload: None` entry must never
+        // be reused or inserted as a placeholder.
+        {
+            let mut published = c.shared.published_blocks.lock();
+            published.get_mut(&1).unwrap().payload = None;
+        }
+        let second = lock_info_for(first.generation);
+        assert!(
+            !c.shared.published_blocks.lock().contains_key(&1),
+            "missing primary payload must be evicted instead of kept as a placeholder"
+        );
+        assert!(
+            c.shared
+                .grids
+                .lock()
+                .get(&1)
+                .unwrap()
+                .lock_arc()
+                .last_captured_blocks_key
+                .is_none()
+        );
+        let third = lock_info_for(second.generation);
+        assert!(third.generation > second.generation);
+        assert!(third.blocks_generation > second.blocks_generation);
+        let (status, json) = read_sync(third.blocks_generation);
+        assert_eq!(status, 1);
+        let parsed: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+        assert_eq!(parsed[0]["command"].as_str(), Some("echo live"));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
     }
 }

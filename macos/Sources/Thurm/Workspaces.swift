@@ -71,18 +71,30 @@ final class Workspace {
         guard let old = cachedTabTeardown.take() else { return }
         if Thread.isMainThread {
             MainActor.assumeIsolated {
+                var removedBrowsers: [String] = []
                 for tab in old {
+                    removedBrowsers.append(contentsOf: tab.content.browserIds)
                     tab.content.detachAll()
                     tab.isClosed = true
+                }
+                if !removedBrowsers.isEmpty {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
+                        }
+                    }
                 }
             }
         } else {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    var removedBrowsers: [String] = []
                     for tab in old {
+                        removedBrowsers.append(contentsOf: tab.content.browserIds)
                         tab.content.detachAll()
                         tab.isClosed = true
                     }
+                    SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
                 }
             }
         }
@@ -97,6 +109,9 @@ final class Workspace {
         let removedBeforeSelected = tabs.prefix(min(max(0, selected), tabs.count))
             .filter { $0.content.isEmpty }.count
         let kept = tabs.filter { !$0.content.isEmpty }
+        for tab in kept {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = false
+        }
         syncingHiddenTabs = true
         hiddenTabs = kept.map { $0.tabLayout() }
         if kept.isEmpty {
@@ -142,16 +157,34 @@ final class Workspace {
         }
     }
 
-    /// Toggles pin at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
-    func toggleHiddenPin(at index: Int) {
+    /// Toggles a boolean tab flag at `index` in both `hiddenTabs` and `cachedTabs` without
+    /// invalidating the cache.
+    private func toggleHiddenFlag(at index: Int,
+                                  layoutKeyPath: WritableKeyPath<TabLayout, Bool?>,
+                                  itemKeyPath: ReferenceWritableKeyPath<TabItem, Bool>) {
         guard hiddenTabs.indices.contains(index) else { return }
-        let next = hiddenTabs[index].pinned != true
+        let next = hiddenTabs[index][keyPath: layoutKeyPath] != true
         syncingHiddenTabs = true
-        hiddenTabs[index].pinned = next ? true : nil
+        hiddenTabs[index][keyPath: layoutKeyPath] = next ? true : nil
         if let cached = cachedTabs, cached.indices.contains(index) {
-            cached[index].pinned = next
+            cached[index][keyPath: itemKeyPath] = next
         }
         syncingHiddenTabs = false
+    }
+
+    /// Toggles pin at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
+    func toggleHiddenPin(at index: Int) {
+        toggleHiddenFlag(at: index, layoutKeyPath: \.pinned, itemKeyPath: \.pinned)
+    }
+
+    /// Toggles mute at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
+    func toggleHiddenMute(at index: Int) {
+        toggleHiddenFlag(at: index, layoutKeyPath: \.muted, itemKeyPath: \.muted)
+    }
+
+    /// Toggles unread at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
+    func toggleHiddenUnread(at index: Int) {
+        toggleHiddenFlag(at: index, layoutKeyPath: \.unread, itemKeyPath: \.unread)
     }
 
     /// Updates `hiddenTabs[index]` from its live `cachedTabs[index]` without invalidating `cachedTabs`.
@@ -209,6 +242,7 @@ final class Workspace {
         if let cached = cachedTabs, cached.count == hiddenTabs.count {
             let selectedTab = cached.indices.contains(hiddenSelectedTab) ? cached[hiddenSelectedTab] : nil
             var remaining: [TabItem] = []
+            var removedBrowsers: [String] = []
             var removedBeforeSelected = 0
             var changed = false
             for (index, tab) in cached.enumerated() {
@@ -221,6 +255,7 @@ final class Workspace {
                     for id in toRemove { empty = tab.content.remove(pane: id) }
                     if empty {
                         if index < hiddenSelectedTab { removedBeforeSelected += 1 }
+                        removedBrowsers.append(contentsOf: tab.content.browserIds)
                         tab.content.detachAll()
                         tab.isClosed = true
                     } else {
@@ -240,6 +275,7 @@ final class Workspace {
                     hiddenSelectedTab = min(max(0, hiddenSelectedTab - removedBeforeSelected), remaining.count - 1)
                 }
                 syncingHiddenTabs = false
+                SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
             }
         } else {
             let removedBeforeSelected = hiddenTabs.prefix(hiddenSelectedTab).filter {
@@ -259,10 +295,13 @@ final class Workspace {
     func invalidateCachedTabs() {
         guard let old = cachedTabs else { return }
         cachedTabs = nil
+        var removedBrowsers: [String] = []
         for tab in old {
+            removedBrowsers.append(contentsOf: tab.content.browserIds)
             tab.content.detachAll()
             tab.isClosed = true
         }
+        SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
     }
 }
 
@@ -620,6 +659,13 @@ extension SessionManager {
         }
         guard let hostWindow = c.window else { return }
 
+        if Core.shared.isDirectHost(target.host),
+           target.cachedTabs == nil,
+           target.hiddenTabs.isEmpty {
+            switchEmptyDirectWorkspaceAsync(in: c, to: target)
+            return
+        }
+
         // Single-window sidebar mode: swap the active TabContentView in place on the same
         // TerminalWindow / TabSplitViewController / TabSidebarViewController — zero NSWindow churn!
         if c.usesSingleWindowTabs && group(of: c).count == 1 {
@@ -649,15 +695,19 @@ extension SessionManager {
                 previousWorkspace.parkTabs(oldTabs, selected: oldSelected)
             } else {
                 let keptIDs = Set(targetTabs.map(ObjectIdentifier.init))
+                var removedBrowsers: [String] = []
                 for tab in oldTabs where !keptIDs.contains(ObjectIdentifier(tab)) {
+                    removedBrowsers.append(contentsOf: tab.content.browserIds)
                     tab.content.detachAll()
                     tab.isClosed = true
                 }
+                pruneClosedBrowsers(removedBrowsers)
             }
             prewarmWorkspaceTabs(targetTabs, excluding: c.selectedTab)
             c.window?.makeKeyAndOrderFront(nil)
             c.sidebar?.reload()
-            if let window = c.window, let view = c.content.focusedView,
+            if let window = c.window,
+               let view = c.content.activeResponder(for: c.content.focusedSurface) ?? c.content.focusedView,
                !((window.firstResponder as? NSView)?.isDescendant(of: c.content) ?? false) {
                 window.makeFirstResponder(view)
             }
@@ -672,6 +722,9 @@ extension SessionManager {
         let selectedWindow = hostWindow.tabGroup?.selectedWindow ?? hostWindow
         if let current = workspace(c.workspaceID) {
             let kept = old.flatMap(\.tabs).filter { !$0.content.isEmpty }
+            for tab in kept {
+                storePendingHiddenTabInspector(tab.inspector, for: tab.content.paneIds)
+            }
             let selController = selectedWindow.windowController as? TerminalWindowController
             let selTab = selController?.selectedTab
             current.hiddenTabs = kept.map { $0.tabLayout() }
@@ -694,7 +747,14 @@ extension SessionManager {
             for tab in target.hiddenTabs {
                 let t = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: nil, floating: tab.floating,
-                                       floatingHidden: tab.floatingHidden)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingPluginBlocks: tab.floatingPluginBlocks,
+                                       floatingOrder: tab.floatingOrder,
+                                       floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser,
+                                       focusedPluginBlock: tab.focusedPluginBlock,
+                                       focusedPluginBlockHost: tab.focusedPluginBlockHost,
+                                       zoomedPluginBlock: tab.zoomedPluginBlock,
+                                       zoomedPluginBlockHost: tab.zoomedPluginBlockHost)
                 t.adopt(tab)
                 add(t)
             }
@@ -733,6 +793,68 @@ extension SessionManager {
         scheduleLayoutSave()
     }
 
+    private func switchEmptyDirectWorkspaceAsync(in c: TerminalWindowController, to target: Workspace) {
+        let host = target.host
+        guard Core.shared.isConnected(host) else {
+            if !isShown(target) && target.hiddenTabs.isEmpty && (target.cachedTabs?.isEmpty ?? true) {
+                workspaces.removeAll { $0 === target }
+                refreshSidebars()
+            }
+            c.content.focusedView?.showToast(
+                "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+            return
+        }
+        let size = gridSize(forPoints: c.content.bounds.size)
+        let epoch = Core.shared.connectionEpoch(for: host)
+        let targetID = target.id
+        c.content.focusedView?.showToast("Opening shell on \(host)…", duration: 4)
+        createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host,
+                        timeout: SessionManager.directCreatePaneTimeout) { [weak self, weak c] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                if let ws = self.workspace(targetID),
+                   !self.isShown(ws),
+                   ws.hiddenTabs.isEmpty,
+                   (ws.cachedTabs?.isEmpty ?? true) {
+                    self.workspaces.removeAll { $0 === ws }
+                    self.refreshSidebars()
+                }
+                let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
+                toastView?.showToast(error.localizedDescription, duration: 5)
+            case .success(let pane):
+                let valid = self.validateOrCleanupAsyncPane(
+                    pane,
+                    expectedEpoch: epoch,
+                    controller: c,
+                    requiresController: true
+                )
+                guard valid, let c else {
+                    if let ws = self.workspace(targetID),
+                       !self.isShown(ws),
+                       ws.hiddenTabs.isEmpty,
+                       (ws.cachedTabs?.isEmpty ?? true) {
+                        self.workspaces.removeAll { $0 === ws }
+                        self.refreshSidebars()
+                    }
+                    return
+                }
+                guard let ws = self.workspace(targetID) else {
+                    self.sendClosePane(pane)
+                    return
+                }
+                if self.isShown(ws) || !ws.hiddenTabs.isEmpty || ws.cachedTabs != nil {
+                    self.addHiddenTab(pane, handoff: nil, to: ws, in: c, reveal: true)
+                    return
+                }
+                ws.hiddenTabs = [TabLayout(title: nil, root: .pane(pane), focused: pane.id, zoomed: nil)]
+                ws.hiddenSelectedTab = 0
+                self.switchWorkspace(in: c, to: ws)
+                c.content.focusedView?.showToast("Workspace \(ws.name)")
+            }
+        }
+    }
+
     /// A hidden workspace's tab clicked in the sidebar: `c`'s window switches to the workspace,
     /// on that tab.
     func showHiddenTab(_ tab: HiddenTab, from c: TerminalWindowController?) {
@@ -766,6 +888,119 @@ extension SessionManager {
         scheduleLayoutSave()
     }
 
+    func toggleMute(_ tab: TabItem) {
+        setMuted(tab, !tab.muted)
+    }
+
+    func setMuted(_ tab: TabItem, _ muted: Bool) {
+        guard tab.muted != muted else { return }
+        tab.muted = muted
+        if muted {
+            Notifications.shared.withdraw(panes: Set(tab.content.paneIds))
+        }
+        scheduleLayoutSave()
+    }
+
+    func isMuted(_ tab: HiddenTab) -> Bool {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return false }
+        return ws.hiddenTabs[tab.index].muted == true
+    }
+
+    func toggleMute(_ tab: HiddenTab) {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return }
+        ws.toggleHiddenMute(at: tab.index)
+        if ws.hiddenTabs[tab.index].muted == true {
+            Notifications.shared.withdraw(panes: Set(ws.hiddenTabs[tab.index].panes))
+        }
+        updateDockBadge()
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
+    func toggleUnread(_ tab: TabItem) {
+        setUnread(tab, !tab.unread)
+    }
+
+    func markTabUnread(_ tab: TabItem) {
+        setUnread(tab, true)
+    }
+
+    func setUnread(_ tab: TabItem, _ unread: Bool) {
+        if unread {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = isTabCurrentlyActive(tab)
+            tab.unread = true
+        } else {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = false
+            tab.unread = false
+        }
+        scheduleLayoutSave()
+    }
+
+    func isUnread(_ tab: HiddenTab) -> Bool {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return false }
+        return ws.hiddenTabs[tab.index].unread == true
+    }
+
+    func toggleUnread(_ tab: HiddenTab) {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return }
+        ws.toggleHiddenUnread(at: tab.index)
+        updateDockBadge()
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
+    /// True if `pane` belongs to a tab (live, cached, or hidden) whose `muted` flag is set.
+    func isPaneMuted(_ pane: PaneKey) -> Bool {
+        if let t = tab(for: pane) { return t.muted }
+        if let (ws, idx) = hiddenTabLocation(for: pane) {
+            if let cached = ws.cachedTabs, cached.indices.contains(idx) {
+                return cached[idx].muted
+            }
+            if ws.hiddenTabs.indices.contains(idx) {
+                return ws.hiddenTabs[idx].muted == true
+            }
+        }
+        return false
+    }
+
+    func unreadTabCount(in ws: Workspace) -> Int {
+        if let shownIn = controllerShowing(ws) {
+            return windowTabs(of: shownIn).filter(\.unread).count
+        }
+        if let cached = ws.cachedTabs {
+            return cached.filter(\.unread).count
+        }
+        return ws.hiddenTabs.filter { $0.unread == true }.count
+    }
+
+    func unreadTabsNotCoveredBy(_ alertPanes: Set<PaneKey>) -> Int {
+        var count = 0
+        var seenLive = Set<ObjectIdentifier>()
+        for t in regularTabs {
+            let oid = ObjectIdentifier(t)
+            guard seenLive.insert(oid).inserted, t.unread, !t.muted else { continue }
+            if !t.content.paneIds.contains(where: alertPanes.contains) {
+                count += 1
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            if let cached = ws.cachedTabs {
+                for t in cached where t.unread && !t.muted {
+                    if !t.content.paneIds.contains(where: alertPanes.contains) {
+                        count += 1
+                    }
+                }
+            } else {
+                for t in ws.hiddenTabs where t.unread == true && t.muted != true {
+                    if !t.panes.contains(where: alertPanes.contains) {
+                        count += 1
+                    }
+                }
+            }
+        }
+        return count
+    }
+
     /// Adds `pane` to hidden workspace `ws`. With `reveal`, select the new tab in `c`'s window,
     /// or open a window if there is none. Otherwise, keep the workspace hidden.
     func addHiddenTab(_ pane: PaneKey, handoff: String?, to ws: Workspace, in c: TerminalWindowController?,
@@ -793,6 +1028,271 @@ extension SessionManager {
         }
     }
 
+    func canTearOffTab(_ tab: TabItem) -> Bool {
+        guard let c = tab.windowController, !c.isQuick, !c.isClosed, !tab.isClosed,
+              tab.wall == nil, c.window != nil else { return false }
+        return windowTabs(of: c).count > 1
+    }
+
+    /// Detaches `tab` from its window into a new standalone window backed by its own workspace,
+    /// preserving all split/floating panes without restarting PTYs.
+    @discardableResult
+    func tearOffTabToNewWindow(_ tab: TabItem, at screenPoint: NSPoint? = nil) -> TerminalWindowController? {
+        guard let c = tab.windowController, canTearOffTab(tab) else {
+            NSSound.beep()
+            return nil
+        }
+        let host = workspace(c.workspaceID)?.host ?? tab.host
+        let newWS = makeWorkspace(host: host)
+        let sourceFrame = (c.window?.tabGroup?.selectedWindow ?? c.window)?.frame
+        let size = sourceFrame?.size ?? defaultContentSize()
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        let preferredScreen = (c.window?.screen ?? NSScreen.main)?.visibleFrame
+        let targetFrame = SessionReconnectPolicy.tornOffWindowFrame(
+            size: size,
+            dropPoint: screenPoint,
+            sourceFrame: sourceFrame,
+            screens: screens,
+            preferredScreen: preferredScreen
+        )
+
+        if c.usesSingleWindowTabs && group(of: c).count == 1 {
+            guard !c.removeTab(tab, detach: false, notifySelection: false) else {
+                workspaces.removeAll { $0 === newWS }
+                return nil
+            }
+            let nc = makeController(tabs: [tab], selectedIndex: 0, frame: targetFrame)
+            nc.workspaceID = newWS.id
+            nc.tabSplit?.match(c.tabSplit)
+            showAsNewWindow(nc, frame: targetFrame)
+            if let view = tab.content.focusedView {
+                nc.window?.makeFirstResponder(view)
+                view.reportFocus()
+            }
+            for paneId in tab.content.visiblePaneIds {
+                tab.content.views[paneId]?.invalidatePresentedFrame()
+            }
+            if !tab.keepUnreadUntilFocusLeavesOrInteracted && tab.unread {
+                tab.unread = false
+            }
+            nc.updateTitle()
+            c.updateTitle()
+            refreshSidebars()
+            scheduleLayoutSave()
+            return nc
+        }
+
+        guard let w = c.window else {
+            workspaces.removeAll { $0 === newWS }
+            return nil
+        }
+        let oldSiblings = group(of: c).filter { $0 !== c }
+        c.workspaceID = newWS.id
+        withWorkspaceSwitchBatch {
+            w.tabGroup?.removeWindow(w)
+        }
+        showAsNewWindow(c, frame: targetFrame)
+        c.content.needsLayout = true
+        w.layoutIfNeeded()
+        if let view = c.content.focusedView {
+            w.makeFirstResponder(view)
+            view.reportFocus()
+        }
+        for paneId in c.content.visiblePaneIds {
+            c.content.views[paneId]?.invalidatePresentedFrame()
+        }
+        if !tab.keepUnreadUntilFocusLeavesOrInteracted && tab.unread {
+            tab.unread = false
+        }
+        for sibling in oldSiblings {
+            sibling.updateTitle()
+            (sibling.window as? TerminalWindow)?.tabStrip?.reload()
+        }
+        c.updateTitle()
+        (w as? TerminalWindow)?.tabStrip?.reload()
+        refreshSidebars()
+        scheduleLayoutSave()
+        return c
+    }
+
+    func openWindowMoveTargets(for tab: TabItem) -> [TerminalWindowController] {
+        guard let src = tab.windowController, !src.isQuick, !src.isClosed, !tab.isClosed,
+              src.window != nil, tab.wall == nil else { return [] }
+        let srcGroup = Set(group(of: src).map(ObjectIdentifier.init))
+        var seenGroups = Set<ObjectIdentifier>()
+        var targets: [TerminalWindowController] = []
+        for c in regularControllers where c.window != nil && !srcGroup.contains(ObjectIdentifier(c)) {
+            let g = group(of: c)
+            let rep = g.first { $0.window?.tabGroup?.selectedWindow === $0.window } ?? g[0]
+            let gid = ObjectIdentifier(rep)
+            guard seenGroups.insert(gid).inserted else { continue }
+            let targetHost = workspace(rep.workspaceID)?.host ?? rep.host
+            if targetHost == tab.host {
+                targets.append(rep)
+            }
+        }
+        return targets
+    }
+
+    func fillMoveToWindowMenu(_ menu: NSMenu, forTab tab: TabItem?) {
+        menu.removeAllItems()
+        let targets = tab.map(openWindowMoveTargets(for:)) ?? []
+        for target in targets {
+            let title = workspace(target.workspaceID).map(TabSidebarViewController.heading)
+                ?? target.window?.title
+                ?? "Window"
+            menu.addItem(BlockMenuItem(title) { [weak tab, weak target] in
+                guard let tab, let target else { return }
+                _ = SessionManager.shared.moveTab(tab, toWindow: target)
+            })
+        }
+        if targets.isEmpty {
+            let none = NSMenuItem(title: "No Other Windows", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+    }
+
+    /// Moves `tab` live into another open regular window `target` on the same host, closing an
+    /// emptied single-tab source window and its workspace cleanly.
+    @discardableResult
+    func moveTab(_ tab: TabItem, toWindow target: TerminalWindowController, select: Bool = true) -> Bool {
+        guard let src = tab.windowController, !src.isQuick, !src.isClosed, !tab.isClosed,
+              !target.isQuick, !target.isClosed, src.window != nil, target.window != nil,
+              !group(of: target).contains(where: { $0 === src }),
+              tab.wall == nil,
+              (workspace(target.workspaceID)?.host ?? target.host) == tab.host
+        else { return false }
+
+        let oldSiblings = group(of: src).filter { $0 !== src }
+        let oldWsID = src.workspaceID
+        let srcIsSingleWindow = src.usesSingleWindowTabs && oldSiblings.isEmpty
+        let targetIsSingleWindow = target.usesSingleWindowTabs && group(of: target).count == 1
+
+        if targetIsSingleWindow {
+            if srcIsSingleWindow && src.tabs.count > 1 {
+                _ = src.removeTab(tab, detach: false, notifySelection: select)
+            } else {
+                src.markTabsTransferred()
+                tab.content.removeFromSuperview()
+                if !srcIsSingleWindow, let w = src.window {
+                    withWorkspaceSwitchBatch { w.tabGroup?.removeWindow(w) }
+                }
+                src.window?.close()
+                if oldSiblings.isEmpty {
+                    workspaces.removeAll { $0.id == oldWsID }
+                }
+            }
+            target.insertTab(tab, at: target.tabs.count, select: select)
+            if select {
+                target.window?.makeKeyAndOrderFront(nil)
+                if let view = tab.content.focusedView {
+                    target.window?.makeFirstResponder(view)
+                    view.reportFocus()
+                }
+            }
+            for paneId in tab.content.visiblePaneIds {
+                tab.content.views[paneId]?.invalidatePresentedFrame()
+            }
+        } else {
+            let anchor = group(of: target).last ?? target
+            let prevSelected = target.window?.tabGroup?.selectedWindow ?? target.window
+            if srcIsSingleWindow {
+                if src.tabs.count > 1 {
+                    _ = src.removeTab(tab, detach: false, notifySelection: select)
+                } else {
+                    src.markTabsTransferred()
+                    tab.content.removeFromSuperview()
+                    src.window?.close()
+                    workspaces.removeAll { $0.id == oldWsID }
+                }
+                let nc = makeController(tabs: [tab], selectedIndex: 0, frame: target.window?.frame)
+                if select {
+                    attachAsTab(nc, to: anchor)
+                    nc.window?.makeKeyAndOrderFront(nil)
+                    if let view = tab.content.focusedView {
+                        nc.window?.makeFirstResponder(view)
+                        view.reportFocus()
+                    }
+                } else {
+                    withWorkspaceSwitchBatch {
+                        attachAsTab(nc, to: anchor)
+                        prevSelected?.tabGroup?.selectedWindow = prevSelected
+                    }
+                }
+                for paneId in tab.content.visiblePaneIds {
+                    tab.content.views[paneId]?.invalidatePresentedFrame()
+                }
+                nc.updateTitle()
+            } else {
+                if select {
+                    if let w = src.window {
+                        withWorkspaceSwitchBatch { w.tabGroup?.removeWindow(w) }
+                    }
+                    if oldSiblings.isEmpty {
+                        workspaces.removeAll { $0.id == oldWsID }
+                    }
+                    attachAsTab(src, to: anchor)
+                    src.window?.makeKeyAndOrderFront(nil)
+                    if let view = src.content.focusedView {
+                        src.window?.makeFirstResponder(view)
+                        view.reportFocus()
+                    }
+                } else {
+                    withWorkspaceSwitchBatch {
+                        if let w = src.window {
+                            w.tabGroup?.removeWindow(w)
+                        }
+                        if oldSiblings.isEmpty {
+                            workspaces.removeAll { $0.id == oldWsID }
+                        }
+                        attachAsTab(src, to: anchor)
+                        prevSelected?.tabGroup?.selectedWindow = prevSelected
+                    }
+                }
+                for paneId in tab.content.visiblePaneIds {
+                    tab.content.views[paneId]?.invalidatePresentedFrame()
+                }
+                src.updateTitle()
+                (src.window as? TerminalWindow)?.tabStrip?.reload()
+            }
+            (target.window as? TerminalWindow)?.tabStrip?.reload()
+        }
+        for sibling in oldSiblings {
+            sibling.updateTitle()
+            (sibling.window as? TerminalWindow)?.tabStrip?.reload()
+        }
+        refreshSidebars()
+        updateDockBadge()
+        scheduleLayoutSave()
+        return true
+    }
+
+    func canMergeWindows(into target: TerminalWindowController?) -> Bool {
+        guard let anchor = target ?? currentRegularController, !anchor.isQuick, !anchor.isClosed else { return false }
+        let anchorGroup = Set(group(of: anchor).map(ObjectIdentifier.init))
+        let anchorHost = workspace(anchor.workspaceID)?.host ?? anchor.host
+        return regularControllers.contains { c in
+            c.window != nil
+                && !anchorGroup.contains(ObjectIdentifier(c))
+                && (workspace(c.workspaceID)?.host ?? c.host) == anchorHost
+                && c.tabs.contains { !$0.isClosed && $0.wall == nil }
+        }
+    }
+
+    func mergeAllWindows(into target: TerminalWindowController? = nil) {
+        guard let anchor = target ?? currentRegularController, canMergeWindows(into: anchor) else { return }
+        let anchorGroup = Set(group(of: anchor).map(ObjectIdentifier.init))
+        let anchorHost = workspace(anchor.workspaceID)?.host ?? anchor.host
+        let tabsToMove = regularControllers
+            .filter { $0.window != nil && !anchorGroup.contains(ObjectIdentifier($0)) && (workspace($0.workspaceID)?.host ?? $0.host) == anchorHost }
+            .flatMap(\.tabs)
+            .filter { !$0.isClosed && $0.wall == nil }
+        for tab in tabsToMove {
+            _ = moveTab(tab, toWindow: anchor, select: false)
+        }
+    }
+
     /// Moves `tab` out of its window into a new workspace, in the background.
     func moveTabToNewWorkspace(_ tab: TabItem) {
         guard let c = tab.windowController, !c.isQuick, windowTabs(of: c).count > 1 else {
@@ -813,6 +1313,7 @@ extension SessionManager {
             _ = c.removeTab(tab, detach: false)
             ws.appendParkedTab(tab)
         } else {
+            storePendingHiddenTabInspector(tab.inspector, for: tab.content.paneIds)
             ws.hiddenTabs.append(tab.tabLayout())
             c.closingWithoutConfirmation = true
             c.window?.close()
@@ -886,35 +1387,57 @@ extension SessionManager {
         fillMoveTabMenu(menu, forTab: c?.selectedTab)
     }
 
-    /// Thurm has one window. Another one (a tab dragged out of the tab bar) goes into a
-    /// workspace in the background: the window with the most tabs stays, on a tie the one that
-    /// is not key (a dragged-out tab becomes key).
+    /// Folds extra window groups that share a duplicate or invalid `workspaceID` (for example, an
+    /// uncoordinated AppKit tab drag-out), while leaving independent standalone windows with their
+    /// own distinct workspaces intact.
     func foldExtraWindows() {
         var groups: [[TerminalWindowController]] = []
         for c in regularControllers where c.window != nil && !groups.contains(where: { $0.contains { $0 === c } }) {
             groups.append(group(of: c))
         }
         guard groups.count > 1 else { return }
-        let key = NSApp.keyWindow
+        let key = NSApp?.keyWindow
         func rank(_ g: [TerminalWindowController]) -> (Int, Int) {
             (g.flatMap(\.tabs).count, g.contains { $0.window === key } ? 0 : 1)
         }
-        let keep = groups.indices.max { rank(groups[$0]) < rank(groups[$1]) } ?? 0
-        let keptWorkspace = groups[keep].first?.workspaceID
-        for (i, g) in groups.enumerated() where i != keep {
-            let tabs = g.flatMap(\.tabs).filter { !$0.content.isEmpty }
-            var ws = g.first.flatMap { workspace($0.workspaceID) }
-            if ws == nil || ws?.id == keptWorkspace {
-                ws = makeWorkspace(host: g.first?.host ?? localHost)
+        var byWorkspace: [UInt64: [Int]] = [:]
+        var orphanIndices: [Int] = []
+        for (i, g) in groups.enumerated() {
+            let wsID = g.first?.workspaceID ?? 0
+            if wsID == 0 || workspace(wsID) == nil {
+                orphanIndices.append(i)
+            } else {
+                byWorkspace[wsID, default: []].append(i)
             }
+        }
+        var indicesToFold: [Int] = []
+        for (_, idxs) in byWorkspace where idxs.count > 1 {
+            let keep = idxs.max { rank(groups[$0]) < rank(groups[$1]) } ?? idxs[0]
+            for i in idxs where i != keep {
+                indicesToFold.append(i)
+            }
+        }
+        if !orphanIndices.isEmpty {
+            let hasValidOwner = !byWorkspace.isEmpty
+            let keepOrphan = hasValidOwner ? nil : (orphanIndices.max { rank(groups[$0]) < rank(groups[$1]) })
+            for i in orphanIndices where i != keepOrphan {
+                indicesToFold.append(i)
+            }
+        }
+        guard !indicesToFold.isEmpty else { return }
+        let keptGroup = groups.enumerated().first { idx, _ in !indicesToFold.contains(idx) }?.element
+        for idx in indicesToFold {
+            let g = groups[idx]
+            let layouts = g.flatMap(\.tabs).filter { !$0.content.isEmpty }.map { $0.tabLayout() }
             for c in g {
                 c.closingWithoutConfirmation = true
                 c.window?.close()
             }
-            guard let ws, !tabs.isEmpty else { continue }
-            ws.hiddenTabs += tabs.map { $0.tabLayout() }
-            groups[keep].first?.content.focusedView?.showToast(
-                "\(tabs.count == 1 ? "Tab" : "Tabs") moved to workspace \(ws.name)", duration: 4)
+            guard !layouts.isEmpty else { continue }
+            let ws = makeWorkspace(host: g.first?.host ?? localHost)
+            ws.hiddenTabs += layouts
+            keptGroup?.first?.content.focusedView?.showToast(
+                "\(layouts.count == 1 ? "Tab" : "Tabs") moved to workspace \(ws.name)", duration: 4)
         }
         refreshSidebars()
         scheduleLayoutSave()
@@ -949,7 +1472,14 @@ extension SessionManager {
             for tab in ws.hiddenTabs {
                 let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingHidden: tab.floatingHidden)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingPluginBlocks: tab.floatingPluginBlocks,
+                                       floatingOrder: tab.floatingOrder,
+                                       floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser,
+                                       focusedPluginBlock: tab.focusedPluginBlock,
+                                       focusedPluginBlockHost: tab.focusedPluginBlockHost,
+                                       zoomedPluginBlock: tab.zoomedPluginBlock,
+                                       zoomedPluginBlockHost: tab.zoomedPluginBlockHost)
                 c.workspaceID = ws.id
                 c.adopt(tab)
                 if let prev = previous { attachAsTab(c, to: prev) } else { showAsNewWindow(c, frame: frame) }
@@ -985,23 +1515,56 @@ extension SessionManager {
         }
     }
 
-    /// A `thurm://new-workspace` URL: a new local workspace whose shell starts in `cwd`, shown
+    /// A `thurm://new-workspace` URL: a new workspace whose shell starts in `cwd`, shown
     /// in the front window.
-    func newWorkspace(cwd: String?) {
+    func newWorkspace(cwd: String?, host: HostId = localHost) {
         let size = gridSize(forPoints: currentRegularController?.content.bounds.size ?? defaultContentSize())
-        guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, cwd: cwd) else { return }
+        if Core.shared.isDirectHost(host) {
+            guard Core.shared.isConnected(host) else {
+                currentController?.content.focusedView?.showToast(
+                    "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+                return
+            }
+            let epoch = Core.shared.connectionEpoch(for: host)
+            currentController?.content.focusedView?.showToast("Opening shell on \(host)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host, cwd: cwd,
+                            timeout: SessionManager.directCreatePaneTimeout) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.currentController?.content.focusedView?.showToast(error.localizedDescription, duration: 5)
+                case .success(let pane):
+                    guard self.validateOrCleanupAsyncPane(
+                        pane,
+                        expectedEpoch: epoch,
+                        controller: nil,
+                        requiresController: false
+                    ) else { return }
+                    self.newWindow(pane: pane, workspace: self.makeWorkspace(host: pane.host))
+                }
+            }
+            return
+        }
+        guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host, cwd: cwd) else { return }
         newWindow(pane: pane, workspace: makeWorkspace(host: pane.host))
     }
 
     /// ⌘⇧N: a new workspace with a fresh shell (on `host`), in the front window.
     func newWorkspace(host: HostId = localHost) {
+        if Core.shared.isDirectHost(host), !Core.shared.isConnected(host) {
+            currentController?.content.focusedView?.showToast(
+                "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+            return
+        }
         let ws = makeWorkspace(host: host)
         if let c = currentController {
             switchWorkspace(in: c, to: ws)
         } else {
             newWindow(workspace: ws)
         }
-        currentController?.content.focusedView?.showToast("Workspace \(ws.name)")
+        if !Core.shared.isDirectHost(host) {
+            currentController?.content.focusedView?.showToast("Workspace \(ws.name)")
+        }
     }
 
     func renameWorkspace(_ ws: Workspace) {
@@ -1053,7 +1616,10 @@ extension SessionManager {
         let shownIn = controllerShowing(ws)
         let ids = shownIn.map { windowTabs(of: $0).flatMap { $0.content.paneIds } }
             ?? ws.hiddenTabs.flatMap { $0.panes }
+        let closingBrowsers = shownIn.map { windowTabs(of: $0).flatMap { $0.content.browserIds } }
+            ?? ws.hiddenTabs.flatMap { $0.allBrowsers.map(\.id) }
         for id in ids { sendClosePane(id) }
+        ws.hiddenTabs.removeAll()
         ws.invalidateCachedTabs()
         workspaces.removeAll { $0 === ws }
         if let c = shownIn {
@@ -1074,6 +1640,7 @@ extension SessionManager {
                 }
             }
         }
+        pruneClosedBrowsers(closingBrowsers)
         refreshSidebars()
         scheduleLayoutSave()
     }
@@ -1084,6 +1651,10 @@ extension SessionManager {
     func showNextWorkspace(closing c: TerminalWindowController) -> Bool {
         let oldID = c.workspaceID
         guard !isTerminating, !c.isQuick, !c.isClosed, windowTabs(of: c).count == 1 else {
+            return false
+        }
+        let closingGroup = Set(group(of: c).map(ObjectIdentifier.init))
+        if regularControllers.contains(where: { $0.window != nil && !closingGroup.contains(ObjectIdentifier($0)) }) {
             return false
         }
         let candidates = fallbackWorkspaceCandidates(excluding: oldID)
@@ -1110,13 +1681,21 @@ extension SessionManager {
         var items: [CommandPalette.Item] = workspacesByRecency.map { ws in
             let tabs = isShown(ws) ? (controllerShowing(ws).map { windowTabs(of: $0).count } ?? 0) : ws.hiddenTabs.count
             var detail = "\(tabs) \(tabs == 1 ? "tab" : "tabs")"
-            if ws.isRemote { detail = "\(ws.host) · \(Remotes.shared.phaseLabel(ws.host)) · " + detail }
+            if ws.isRemote {
+                let phase = Remotes.shared.phaseLabel(ws.host)
+                let hostLabel = Core.shared.isDirectHost(ws.host) ? "\(ws.host) (direct)" : ws.host
+                detail = "\(hostLabel) · \(phase) · " + detail
+            }
             if ws.id == current {
                 detail += " · this window"
             } else if isShown(ws) {
                 detail += " · open"
             } else {
                 detail += " · \(Self.relative(ws.lastActive))"
+            }
+            let unread = unreadTabCount(in: ws)
+            if unread > 0 {
+                detail += " · \(unread) unread"
             }
             let rename = {
                 SessionManager.shared.renameWorkspace(ws)
@@ -1134,8 +1713,10 @@ extension SessionManager {
             SessionManager.shared.newWorkspace()
         })
         for host in config.remoteNames {
+            let phase = Remotes.shared.phaseLabel(host)
+            let detail = Core.shared.isDirectHost(host) ? "direct · \(phase)" : phase
             items.append(CommandPalette.Item(title: "New Workspace on \(host)",
-                                             detail: Remotes.shared.phaseLabel(host)) {
+                                             detail: detail) {
                 SessionManager.shared.newWorkspace(host: host)
             })
         }

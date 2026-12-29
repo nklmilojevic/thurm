@@ -199,6 +199,39 @@ func TestContentSecurityPolicy(t *testing.T) {
 	}
 }
 
+func TestContentSecurityPolicyWithIrohOrigins(t *testing.T) {
+	h := HandlerWithOptions(testFS(), testOrigin, Options{
+		IrohConnectOrigins: []string{
+			"https://relay.example.com",
+			"https://dns.iroh.link",
+			// Rejected inputs: wildcard, path, query, credentials, non-loopback http, directive injection.
+			"https://*.example.com",
+			"https://relay.example.com/path",
+			"https://relay.example.com?x=1",
+			"https://user:pass@relay.example.com",
+			"http://relay.example.com",
+			"https://evil.example; script-src 'unsafe-inline'",
+		},
+	})
+	got := serve(t, h, http.MethodGet, "/", "").Header().Get("Content-Security-Policy")
+	wantConnect := "connect-src 'self' wss://thurm.tail1234.ts.net https://relay.example.com wss://relay.example.com https://dns.iroh.link wss://dns.iroh.link;"
+	if !strings.Contains(got, wantConnect) {
+		t.Fatalf("CSP %q missing expected %q", got, wantConnect)
+	}
+	if strings.Contains(got, "evil.example") || strings.Contains(got, "unsafe-inline") || strings.Contains(got, "http://relay.example.com") {
+		t.Fatalf("CSP leaked rejected origin: %q", got)
+	}
+
+	// Loopback HTTP/WS test relays are permitted when explicitly configured.
+	local := HandlerWithOptions(testFS(), "http://127.0.0.1:7297", Options{
+		IrohConnectOrigins: []string{"http://127.0.0.1:3340"},
+	})
+	gotLocal := serve(t, local, http.MethodGet, "/", "").Header().Get("Content-Security-Policy")
+	if !strings.Contains(gotLocal, "connect-src 'self' ws://127.0.0.1:7297 http://127.0.0.1:3340 ws://127.0.0.1:3340;") {
+		t.Fatalf("local Iroh CSP %q", gotLocal)
+	}
+}
+
 func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 	h := Handler(testFS(), testOrigin)
 	checks := map[string]string{

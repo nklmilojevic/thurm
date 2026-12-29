@@ -149,6 +149,7 @@ pub const CODEX_EVENTS: &[(&str, &str)] = &[
 pub const CLAUDE_EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session-start"),
     ("UserPromptSubmit", "prompt-submit"),
+    ("PermissionRequest", "permission-prompt"),
     ("Notification", "notification"),
     ("PostToolUse", "tool-complete"),
     ("Stop", "stop"),
@@ -290,6 +291,163 @@ fn claude_permission(payload: &Value) -> bool {
     payload.get("notification_type").and_then(Value::as_str) == Some("permission_prompt")
 }
 
+/// Maximum serialized size (bytes) of a verbatim permission request built from a Claude Code
+/// `PermissionRequest` payload. Oversized requests fail closed (`None`) rather than truncating.
+pub const MAX_CLAUDE_PERMISSION_REQUEST_BYTES: usize = 64 * 1024;
+
+fn is_valid_claude_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= 64
+        && tool.starts_with(|c: char| c.is_ascii_alphabetic())
+        && tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Whether `payload` came from Claude Code's synchronous `PermissionRequest` hook (which carries
+/// `tool_name` / `tool_input` and accepts a structured stdout decision) rather than the delayed
+/// `Notification(permission_prompt)` hook.
+pub fn is_claude_permission_request(payload: &Value) -> bool {
+    if let Some(name) = payload.get("hook_event_name").and_then(Value::as_str) {
+        return name == "PermissionRequest";
+    }
+    payload.get("tool_name").and_then(Value::as_str).is_some()
+        && payload.get("notification_type").is_none()
+}
+
+/// Non-verbatim fallback notification text for a `PermissionRequest` payload whose arguments failed
+/// closed in [`format_claude_permission_request`]. Because valid tool names never contain `:` or
+/// `(`, `verbatim_permission_request` rejects this text as generic, keeping policy and Lock Screen
+/// Allow fail-closed while still naming the tool immediately.
+pub fn claude_permission_fallback_message(payload: &Value) -> Option<String> {
+    let tool = payload.get("tool_name").and_then(Value::as_str)?.trim();
+    if !is_valid_claude_tool_name(tool) {
+        return None;
+    }
+    Some(format!("Claude needs your permission to use {tool}"))
+}
+
+fn bounded_permission_request(formatted: String) -> Option<String> {
+    (formatted.len() <= MAX_CLAUDE_PERMISSION_REQUEST_BYTES).then_some(formatted)
+}
+
+fn compact_json_permission_request(tool_name: &str, tool_input: &Value) -> Option<String> {
+    let json = serde_json::to_string(tool_input).ok()?;
+    if json.chars().any(char::is_control) {
+        return None;
+    }
+    bounded_permission_request(format!("{tool_name}: {json}"))
+}
+
+fn single_line_permission_path(val: Option<&Value>) -> Option<&str> {
+    let raw = val?.as_str()?;
+    // Reject surrounding whitespace instead of normalizing it away, because downstream policy
+    // matching trims and would otherwise evaluate a different filename than the tool executes.
+    if raw.is_empty() || raw.trim() != raw || raw.starts_with('{') || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(raw)
+}
+
+fn single_line_permission_scalar(val: Option<&Value>) -> Option<&str> {
+    let raw = val?.as_str()?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('{') {
+        return None;
+    }
+    Some(s)
+}
+
+/// Formats a Claude Code `PermissionRequest` hook payload (`{"tool_name": ..., "tool_input": ...}`)
+/// into an exact, un-truncated verbatim `<Tool>: <Detail>` string for policy evaluation,
+/// notifications, and Lock Screen / mobile approval.
+///
+/// Fails closed (`None`) on invalid tool names, missing/malformed inputs, or requests larger than
+/// [`MAX_CLAUDE_PERMISSION_REQUEST_BYTES`]. Never truncates.
+pub fn format_claude_permission_request(payload: &Value) -> Option<String> {
+    let tool_name = payload.get("tool_name").and_then(Value::as_str)?.trim();
+    if !is_valid_claude_tool_name(tool_name) {
+        return None;
+    }
+    let tool_input = payload.get("tool_input")?;
+    let obj = tool_input.as_object()?;
+
+    match tool_name.to_ascii_lowercase().as_str() {
+        "bash" => {
+            let raw_cmd = obj.get("command").and_then(Value::as_str)?;
+            // Reject control characters other than LF before trimming so terminal control bytes
+            // (e.g. ESC, CR, NUL) are never stored or echoed as verbatim review text.
+            if raw_cmd.chars().any(|c| c.is_control() && c != '\n') {
+                return None;
+            }
+            let cmd = raw_cmd.trim();
+            if cmd.is_empty() {
+                return None;
+            }
+            let only_benign_keys = obj.iter().all(|(k, v)| match k.as_str() {
+                "command" => true,
+                "description" => v.is_string() || v.is_null(),
+                "timeout" => v.is_number() || v.is_null(),
+                "dangerouslyDisableSandbox" | "run_in_background" => {
+                    matches!(v, Value::Bool(false) | Value::Null)
+                }
+                _ => false,
+            });
+            if only_benign_keys && !cmd.starts_with('{') {
+                bounded_permission_request(format!("{tool_name}: {cmd}"))
+            } else {
+                compact_json_permission_request(tool_name, tool_input)
+            }
+        }
+        "read" | "edit" | "write" => {
+            let path = single_line_permission_path(obj.get("file_path"))?;
+            bounded_permission_request(format!("{tool_name}: {path}"))
+        }
+        "notebookedit" => {
+            let path = single_line_permission_path(
+                obj.get("notebook_path").or_else(|| obj.get("file_path")),
+            )?;
+            bounded_permission_request(format!("{tool_name}: {path}"))
+        }
+        "webfetch" => {
+            let url = single_line_permission_scalar(obj.get("url"))?;
+            bounded_permission_request(format!("{tool_name}: {url}"))
+        }
+        "websearch" => {
+            let query = single_line_permission_scalar(obj.get("query"))?;
+            let only_query = obj.iter().all(|(k, v)| k == "query" || v.is_null());
+            if only_query {
+                bounded_permission_request(format!("{tool_name}: {query}"))
+            } else {
+                compact_json_permission_request(tool_name, tool_input)
+            }
+        }
+        _ => compact_json_permission_request(tool_name, tool_input),
+    }
+}
+
+/// Claude Code `PermissionRequest` stdout JSON for a native policy allow/deny decision.
+pub fn claude_permission_decision_output(allow: bool, deny_message: Option<&str>) -> String {
+    let decision = if allow {
+        json!({ "behavior": "allow" })
+    } else if let Some(msg) = deny_message.map(str::trim).filter(|m| !m.is_empty()) {
+        json!({ "behavior": "deny", "message": msg })
+    } else {
+        json!({ "behavior": "deny" })
+    };
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": decision,
+        }
+    })
+    .to_string()
+}
+
 /// Default: a notification is never a permission prompt.
 fn no_permission(_: &Value) -> bool {
     false
@@ -301,18 +459,60 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Shell command for one hook. Runs the `thurm` next to the daemon (`$THURM_BIN_DIR`, set in
-/// every pane) or from PATH, and does nothing outside Thurm.
+/// Agents can invoke a login shell such as fish. Keep the POSIX parameter
+/// expansion inside sh. Only static agent/event names enter the script;
+/// the helper path and pane ID stay in the environment.
 fn command(kind: &str, event: &str) -> String {
+    format!("/bin/sh -c '{}'", posix_command(kind, event))
+}
+
+fn posix_command(kind: &str, event: &str) -> String {
     format!(
         r#"[ -n "$THURM_PANE_ID" ] && "${{THURM_BIN_DIR:+$THURM_BIN_DIR/}}thurm" agent-hook {kind} {event}; true"#
     )
 }
 
-fn is_ours(hook: &Value, kind: &str) -> bool {
-    hook.get("command")
-        .and_then(Value::as_str)
-        .is_some_and(|c| c.contains("thurm") && c.contains(&format!("agent-hook {kind}")))
+/// Match the exact commands generated by Thurm. User scripts can mention
+/// agent-hook without being managed hooks.
+fn is_ours(hook: &Value, kind: &str, event: &str) -> bool {
+    let Some(script) = hook.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    hook["type"] == "command"
+        && (script == command(kind, event)
+            || script == posix_command(kind, event)
+            || script
+                == format!(r#"[ -n "$THURM_PANE_ID" ] && thurm agent-hook {kind} {event}; true"#))
+}
+
+fn unfiltered(agent: &HookAgent, native: &str, group: &Value) -> bool {
+    // Both CLIs ignore the matcher on these events. Keep managed hooks
+    // alongside their siblings when an explicit install upgrades them.
+    if matches!(agent.kind, "codex" | "claude") && matches!(native, "Stop" | "UserPromptSubmit") {
+        return true;
+    }
+    let matcher = &group["matcher"];
+    matcher.is_null() || matches!(matcher.as_str(), Some("" | "*"))
+}
+
+fn managed_in(group: &Value, kind: &str, event: &str) -> bool {
+    group["hooks"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|hook| is_ours(hook, kind, event)))
+}
+
+/// Upgrade the managed command in place, preserving its position and options.
+fn update_commands(list: &mut Vec<Value>, kind: &str, event: &str, needed: &mut bool) {
+    list.retain_mut(|hook| {
+        if !is_ours(hook, kind, event) {
+            return true;
+        }
+        if !std::mem::take(needed) {
+            return false;
+        }
+        hook["command"] = Value::String(command(kind, event));
+        true
+    });
 }
 
 fn script_spec(format: HookFormat) -> Option<(&'static str, &'static str)> {
@@ -342,7 +542,11 @@ fn apply_antigravity(agent: &HookAgent, settings: &str, install: bool) -> Result
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .ok_or_else(|| format!("thurm.{native} is not an array"))?;
-            list.retain(|h| !is_ours(h, agent.kind));
+            let mut needed = true;
+            update_commands(list, agent.kind, ours, &mut needed);
+            if !needed {
+                continue;
+            }
             list.push(json!({
                 "type": "command",
                 "command": command(agent.kind, ours),
@@ -350,9 +554,9 @@ fn apply_antigravity(agent: &HookAgent, settings: &str, install: bool) -> Result
             }));
         }
     } else if let Some(group) = obj.get_mut("thurm").and_then(Value::as_object_mut) {
-        for (native, _) in agent.events {
+        for (native, ours) in agent.events {
             if let Some(list) = group.get_mut(*native).and_then(Value::as_array_mut) {
-                list.retain(|h| !is_ours(h, agent.kind));
+                list.retain(|h| !is_ours(h, agent.kind, ours));
                 if list.is_empty() {
                     group.remove(*native);
                 }
@@ -384,6 +588,25 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
     if agent.format == HookFormat::AntigravityHooks {
         return apply_antigravity(agent, settings, install);
     }
+    apply_json_map(
+        agent,
+        settings,
+        if install {
+            HookUpdate::Install
+        } else {
+            HookUpdate::Remove
+        },
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookUpdate {
+    Ensure,
+    Install,
+    Remove,
+}
+
+fn apply_json_map(agent: &HookAgent, settings: &str, update: HookUpdate) -> Result<String, String> {
     let mut root: Value = if settings.trim().is_empty() {
         json!({})
     } else {
@@ -397,30 +620,57 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or("\"hooks\" is not an object")?;
-    for (claude_event, ours) in agent.events {
+    let mut added = false;
+    for (native, event) in agent.events {
         let list = hooks
-            .entry(*claude_event)
+            .entry(*native)
             .or_insert_with(|| json!([]))
             .as_array_mut()
-            .ok_or_else(|| format!("hooks.{claude_event} is not an array"))?;
-        for entry in list.iter_mut() {
-            if let Some(hs) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
-                hs.retain(|h| !is_ours(h, agent.kind));
-            }
+            .ok_or_else(|| format!("hooks.{native} is not an array"))?;
+        // Automatic repair must not invalidate an existing trust decision,
+        // change a user-selected matcher or duplicate the hook on matching events.
+        if update == HookUpdate::Ensure && list.iter().any(|g| managed_in(g, agent.kind, event)) {
+            continue;
         }
-        list.retain(|e| {
-            e.get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|h| !h.is_empty())
+        let mut needed = update != HookUpdate::Remove;
+        let mut filtered = None;
+        list.retain_mut(|group| {
+            let default = unfiltered(agent, native, group);
+            let Some(commands) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            if commands.is_empty() {
+                return true;
+            }
+            if default {
+                update_commands(commands, agent.kind, event, &mut needed);
+            } else {
+                commands.retain(|hook| {
+                    if !is_ours(hook, agent.kind, event) {
+                        return true;
+                    }
+                    if needed && filtered.is_none() {
+                        filtered = Some(hook.clone());
+                    }
+                    false
+                });
+            }
+            !commands.is_empty()
         });
-        if install {
-            list.push(
-                json!({ "hooks": [{ "type": "command", "command": command(agent.kind, ours), "timeout": 5 }] }),
-            );
+        if needed {
+            // An explicit install can move a filtered command into its own
+            // unfiltered group. Keep its options and leave sibling hooks alone.
+            let mut hook = filtered.unwrap_or_else(|| json!({"type":"command","timeout":5}));
+            hook["command"] = Value::String(command(agent.kind, event));
+            list.push(json!({"hooks":[hook]}));
+            added = true;
         }
         if list.is_empty() {
-            hooks.remove(*claude_event);
+            hooks.remove(*native);
         }
+    }
+    if update == HookUpdate::Ensure && !added {
+        return Ok(settings.to_owned());
     }
     if hooks.is_empty() {
         obj.remove("hooks");
@@ -430,7 +680,7 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
     Ok(out)
 }
 
-/// How many of our hook events `settings` has.
+/// How many of our current hook events `settings` has.
 pub fn installed(agent: &HookAgent, settings: &str) -> usize {
     if let Some((_, payload)) = script_spec(agent.format) {
         return if settings == payload {
@@ -442,31 +692,24 @@ pub fn installed(agent: &HookAgent, settings: &str) -> usize {
     let Ok(root) = serde_json::from_str::<Value>(settings) else {
         return 0;
     };
-    if agent.format == HookFormat::AntigravityHooks {
-        return agent
-            .events
-            .iter()
-            .filter(|(e, _)| {
-                root.pointer(&format!("/thurm/{e}"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|l| l.iter().any(|x| is_ours(x, agent.kind)))
-            })
-            .count();
-    }
     agent
         .events
         .iter()
-        .filter(|(e, _)| {
-            root.pointer(&format!("/hooks/{e}"))
-                .and_then(Value::as_array)
-                .is_some_and(|l| {
-                    l.iter().any(|entry| {
-                        entry
-                            .get("hooks")
-                            .and_then(Value::as_array)
-                            .is_some_and(|h| h.iter().any(|x| is_ours(x, agent.kind)))
-                    })
+        .filter(|(native, event)| {
+            // Codex trusts commands by content. Don't invalidate a complete
+            // installation at startup. Explicit installs update legacy commands.
+            let current = |h: &Value| is_ours(h, agent.kind, event);
+            if agent.format == HookFormat::AntigravityHooks {
+                root["thurm"][native]
+                    .as_array()
+                    .is_some_and(|hooks| hooks.iter().any(current))
+            } else {
+                root["hooks"][native].as_array().is_some_and(|groups| {
+                    groups
+                        .iter()
+                        .any(|g| unfiltered(agent, native, g) && managed_in(g, agent.kind, event))
                 })
+            }
         })
         .count()
 }
@@ -522,13 +765,20 @@ pub fn write_at(agent: &HookAgent, path: &Path, install: bool) -> Result<Written
     if let Some((marker, _)) = script_spec(agent.format) {
         return write_script_extension(agent, path, install, marker);
     }
+    write_json_at(path, |current| apply(agent, current, install))
+}
+
+fn write_json_at(
+    path: &Path,
+    update: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Written, String> {
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let current = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(io(e)),
     };
-    let updated = apply(agent, &current, install)?;
+    let updated = update(&current)?;
     if updated == current {
         return Ok(Written::Unchanged);
     }
@@ -563,6 +813,12 @@ pub fn agent_for_command(command: &[String]) -> Option<&'static HookAgent> {
 
 /// Installs `agent`'s hooks unless they all are there already. `Ok(true)`: the file changed.
 pub fn ensure_at(agent: &HookAgent, path: &Path) -> Result<bool, String> {
+    if agent.format == HookFormat::JsonMap {
+        return write_json_at(path, |current| {
+            apply_json_map(agent, current, HookUpdate::Ensure)
+        })
+        .map(|w| w == Written::Changed);
+    }
     let current = std::fs::read_to_string(path).unwrap_or_default();
     if installed(agent, &current) == agent.events.len() {
         return Ok(false);
@@ -623,6 +879,294 @@ mod tests {
         assert_eq!(installed(codex, &claude_only), 0);
         assert_eq!(installed(&AGENTS[0], &claude_only), CLAUDE_EVENTS.len());
         assert!(both.contains("agent-hook codex stop"));
+    }
+
+    #[test]
+    fn claude_install_includes_permission_request_and_upgrades_existing() {
+        // Legacy settings with the original 6 Claude events (before PermissionRequest).
+        let legacy = r#"{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude session-start; true" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude prompt-submit; true" }] }],
+    "Notification": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude notification; true" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude tool-complete; true" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude stop; true" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "[ -n \"$THURM_PANE_ID\" ] && thurm agent-hook claude session-end; true" }] }]
+  }
+}"#;
+        let claude = &AGENTS[0];
+        assert_eq!(installed(claude, legacy), CLAUDE_EVENTS.len() - 1);
+        let upgraded = apply(claude, legacy, true).unwrap();
+        assert_eq!(installed(claude, &upgraded), CLAUDE_EVENTS.len());
+        let v: Value = serde_json::from_str(&upgraded).unwrap();
+        let cmd = v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.contains("agent-hook claude permission-prompt"));
+        assert_eq!(claude.normalize("PermissionRequest"), "permission-prompt");
+    }
+
+    #[test]
+    fn format_claude_permission_request_handles_tools_and_fails_closed() {
+        // Simple Bash with benign metadata formats cleanly as `Bash: <command>`.
+        let bash = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "cargo test --workspace",
+                "description": "Run test suite",
+                "timeout": 120000
+            }
+        });
+        assert!(is_claude_permission_request(&bash));
+        assert_eq!(
+            format_claude_permission_request(&bash).as_deref(),
+            Some("Bash: cargo test --workspace")
+        );
+
+        // Multiline Bash command is preserved verbatim.
+        let multiline_bash = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": { "command": "set -e\ncargo test" }
+        });
+        assert_eq!(
+            format_claude_permission_request(&multiline_bash).as_deref(),
+            Some("Bash: set -e\ncargo test")
+        );
+
+        // Security-relevant flag (`dangerouslyDisableSandbox: true`) is never hidden.
+        let unsandboxed = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "cargo test",
+                "dangerouslyDisableSandbox": true
+            }
+        });
+        let formatted_unsandboxed = format_claude_permission_request(&unsandboxed).unwrap();
+        assert!(formatted_unsandboxed.starts_with("Bash: {"));
+        assert!(formatted_unsandboxed.contains("\"dangerouslyDisableSandbox\":true"));
+
+        // `dangerouslyDisableSandbox: false` is benign default -> plain form.
+        let sandboxed = json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": "git status",
+                "dangerouslyDisableSandbox": false,
+                "run_in_background": false
+            }
+        });
+        assert_eq!(
+            format_claude_permission_request(&sandboxed).as_deref(),
+            Some("Bash: git status")
+        );
+
+        // Bash missing or empty command fails closed.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": {}
+            })),
+            None
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "   " }
+            })),
+            None
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": "echo hi\0bad" }
+            })),
+            None
+        );
+        // Terminal control bytes (ESC, CR, BEL) in Bash commands fail closed.
+        for bad_cmd in ["echo \x1b[31mred", "echo hi\rls", "\x1b]0;title\x07ls"] {
+            assert_eq!(
+                format_claude_permission_request(&json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": bad_cmd }
+                })),
+                None,
+                "control-byte Bash command must fail closed: {bad_cmd:?}"
+            );
+        }
+
+        // File tools format cleanly as `<Tool>: <path>` and reject control chars or surrounding whitespace.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Edit",
+                "tool_input": { "file_path": "/repo/src/lib.rs", "old_string": "a", "new_string": "b" }
+            }))
+            .as_deref(),
+            Some("Edit: /repo/src/lib.rs")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": "/repo/new.txt", "content": "hello" }
+            }))
+            .as_deref(),
+            Some("Write: /repo/new.txt")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Read",
+                "tool_input": { "file_path": "/repo/Cargo.toml" }
+            }))
+            .as_deref(),
+            Some("Read: /repo/Cargo.toml")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "NotebookEdit",
+                "tool_input": { "notebook_path": "/repo/analysis.ipynb", "new_source": "x = 1" }
+            }))
+            .as_deref(),
+            Some("NotebookEdit: /repo/analysis.ipynb")
+        );
+        for bad_path in ["/repo/a\nb.rs", "/repo/src/lib.rs ", " /repo/src/lib.rs"] {
+            assert_eq!(
+                format_claude_permission_request(&json!({
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": bad_path }
+                })),
+                None,
+                "whitespace/control file_path must fail closed: {bad_path:?}"
+            );
+        }
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "NotebookEdit",
+                "tool_input": { "notebook_path": "/repo/nb.ipynb " }
+            })),
+            None
+        );
+
+        // WebFetch and WebSearch.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "WebFetch",
+                "tool_input": { "url": "https://example.com/docs", "prompt": "summarize" }
+            }))
+            .as_deref(),
+            Some("WebFetch: https://example.com/docs")
+        );
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "WebSearch",
+                "tool_input": { "query": "rust postcard enum encoding" }
+            }))
+            .as_deref(),
+            Some("WebSearch: rust postcard enum encoding")
+        );
+        let scoped_search = format_claude_permission_request(&json!({
+            "tool_name": "WebSearch",
+            "tool_input": { "query": "rust", "allowed_domains": ["docs.rs"] }
+        }))
+        .unwrap();
+        assert!(scoped_search.starts_with("WebSearch: {"));
+
+        // MCP and other tools preserve compact JSON, but reject non-object tool_input.
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "mcp__github__create_issue",
+                "tool_input": { "title": "bug" }
+            }))
+            .as_deref(),
+            Some("mcp__github__create_issue: {\"title\":\"bug\"}")
+        );
+        for non_obj in [json!(["a", "b"]), json!("scalar"), json!(42), json!(true)] {
+            assert_eq!(
+                format_claude_permission_request(&json!({
+                    "tool_name": "Glob",
+                    "tool_input": non_obj
+                })),
+                None
+            );
+        }
+
+        // Invalid tool names and oversized inputs fail closed (never truncated).
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash: injected",
+                "tool_input": { "command": "ls" }
+            })),
+            None
+        );
+        let huge = "a".repeat(MAX_CLAUDE_PERMISSION_REQUEST_BYTES + 1);
+        assert_eq!(
+            format_claude_permission_request(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": huge }
+            })),
+            None
+        );
+        assert_eq!(
+            claude_permission_fallback_message(&json!({
+                "tool_name": "Bash",
+                "tool_input": {}
+            }))
+            .as_deref(),
+            Some("Claude needs your permission to use Bash")
+        );
+
+        // Notification payloads are not treated as PermissionRequest.
+        assert!(!is_claude_permission_request(&json!({
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use Bash"
+        })));
+    }
+
+    #[test]
+    fn claude_permission_decision_output_matches_schema() {
+        let allow: Value =
+            serde_json::from_str(&claude_permission_decision_output(true, None)).unwrap();
+        assert_eq!(
+            allow,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "allow" }
+                }
+            })
+        );
+
+        let deny: Value = serde_json::from_str(&claude_permission_decision_output(
+            false,
+            Some("Denied by Thurm policy rule 'no-push'"),
+        ))
+        .unwrap();
+        assert_eq!(
+            deny,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "deny",
+                        "message": "Denied by Thurm policy rule 'no-push'"
+                    }
+                }
+            })
+        );
+
+        let deny_no_msg: Value =
+            serde_json::from_str(&claude_permission_decision_output(false, Some("  "))).unwrap();
+        assert_eq!(
+            deny_no_msg,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "deny" }
+                }
+            })
+        );
     }
 
     #[test]
@@ -709,11 +1253,230 @@ mod tests {
         assert!(agent_for_command(&[]).is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn command_hooks_survive_the_agent_shell_and_quoted_helper_directory() {
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::process::{Command, Stdio};
+
+        let dir =
+            std::env::temp_dir().join(format!("thurm hook '$ $(false) {}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let fallback = dir.join("bin");
+        std::fs::create_dir(&fallback).unwrap();
+        for (parent, marker) in [(&dir, "configured"), (&fallback, "path")] {
+            let mut helper = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(parent.join("thurm"))
+                .unwrap();
+            writeln!(helper, "#!/bin/sh\nprintf '{marker} %s\\n' \"$*\"\ncat").unwrap();
+        }
+        let payload = dir.join("input");
+        std::fs::write(&payload, r#"{"prompt":"$(false)"}"#).unwrap();
+        let mut paths = vec![fallback];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let path = std::env::join_paths(paths).unwrap();
+        for (shell, flags) in [
+            ("/bin/sh", &[][..]),
+            ("fish", &["--no-config"]),
+            ("zsh", &["-f"]),
+            ("bash", &["--noprofile", "--norc"]),
+        ] {
+            for (kind, event) in [
+                ("codex", "prompt-submit"),
+                ("claude", "stop"),
+                ("agy", "session-start"),
+            ] {
+                for (pane, bin_dir) in [(true, true), (true, false), (false, true)] {
+                    let mut cmd = Command::new(shell);
+                    cmd.args(flags)
+                        .arg("-c")
+                        .arg(command(kind, event))
+                        .stdin(Stdio::from(std::fs::File::open(&payload).unwrap()))
+                        .env_clear()
+                        .env("PATH", &path)
+                        .env("HOME", &dir);
+                    if pane {
+                        cmd.env("THURM_PANE_ID", "7");
+                    }
+                    if bin_dir {
+                        cmd.env("THURM_BIN_DIR", &dir);
+                    }
+                    let out = match cmd.output() {
+                        Ok(out) => out,
+                        Err(e)
+                            if shell != "/bin/sh"
+                                && !(shell == "fish"
+                                    && std::env::var_os("THURM_TEST_REQUIRE_FISH").is_some())
+                                && e.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            break;
+                        }
+                        Err(e) => panic!("cannot start {shell}: {e}"),
+                    };
+                    assert!(
+                        out.status.success(),
+                        "{shell}: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let expected = if pane {
+                        let marker = if bin_dir { "configured" } else { "path" };
+                        format!("{marker} agent-hook {kind} {event}\n{{\"prompt\":\"$(false)\"}}")
+                    } else {
+                        String::new()
+                    };
+                    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{shell}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_install_fills_only_missing_codex_events() {
+        let codex = &AGENTS[1];
+        let path = std::env::temp_dir().join(format!("thurm-partial-hooks-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let settings = path.join("hooks.json");
+        let trusted = json!({
+            "type":"command", "command":posix_command("codex", "stop"), "timeout":17
+        });
+        let original = json!({"hooks":{"Stop":[{"hooks":[trusted.clone()]}]}});
+        std::fs::write(&settings, original.to_string()).unwrap();
+        assert!(ensure_at(codex, &settings).unwrap());
+        let updated = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(installed(codex, &updated), codex.events.len());
+        let value: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(value["hooks"]["Stop"], original["hooks"]["Stop"]);
+        assert!(!ensure_at(codex, &settings).unwrap());
+        assert_eq!(write_at(codex, &settings, true).unwrap(), Written::Changed);
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        let stop = &value["hooks"]["Stop"][0]["hooks"][0];
+        assert_eq!(stop["command"], command("codex", "stop"));
+        assert_eq!(stop["timeout"], 17);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn ignored_hook_matchers_count_and_upgrade_in_place() {
+        for agent in [&AGENTS[1], &AGENTS[0]] {
+            for (native, event) in [("Stop", "stop"), ("UserPromptSubmit", "prompt-submit")] {
+                let mut root: Value =
+                    serde_json::from_str(&apply(agent, "", true).unwrap()).unwrap();
+                let group = &mut root["hooks"][native][0];
+                group["matcher"] = json!("has-no-effect");
+                group["hooks"][0]["command"] = json!(posix_command(agent.kind, event));
+                group["hooks"][0]["timeout"] = json!(17);
+                let user = json!({"type":"command", "command":"echo hello"});
+                group["hooks"].as_array_mut().unwrap().push(user);
+                let original = root.to_string();
+                assert_eq!(installed(agent, &original), agent.events.len(), "{native}");
+                assert_eq!(
+                    apply_json_map(agent, &original, HookUpdate::Ensure).unwrap(),
+                    original
+                );
+                let upgraded = apply(agent, &original, true).unwrap();
+                root["hooks"][native][0]["hooks"][0]["command"] = json!(command(agent.kind, event));
+                assert_eq!(serde_json::from_str::<Value>(&upgraded).unwrap(), root);
+                assert_eq!(apply(agent, &upgraded, true).unwrap(), upgraded);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_groups_cannot_satisfy_default_hook_installation() {
+        for agent in [&AGENTS[0], &AGENTS[1]] {
+            let mut root: Value = serde_json::from_str(&apply(agent, "", true).unwrap()).unwrap();
+            let start = &mut root["hooks"]["SessionStart"][0];
+            start["matcher"] = json!("resume");
+            let user = json!({"type":"command", "command":"echo hello"});
+            start["hooks"][0]["timeout"] = json!(11);
+            start["hooks"][0]["command"] = json!(posix_command(agent.kind, "session-start"));
+            start["hooks"].as_array_mut().unwrap().push(user.clone());
+            let filtered = root.to_string();
+            assert_eq!(installed(agent, &filtered), agent.events.len() - 1);
+            // Automatic repair leaves intentional filters and their trust untouched.
+            assert_eq!(
+                apply_json_map(agent, &filtered, HookUpdate::Ensure).unwrap(),
+                filtered
+            );
+            let installed_text = apply(agent, &filtered, true).unwrap();
+            let updated: Value = serde_json::from_str(&installed_text).unwrap();
+            let groups = updated["hooks"]["SessionStart"].as_array().unwrap();
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0], json!({"matcher":"resume", "hooks":[user]}));
+            assert!(groups[1].get("matcher").is_none());
+            assert_eq!(groups[1]["hooks"][0]["timeout"], 11);
+            assert_eq!(
+                groups[1]["hooks"][0]["command"],
+                command(agent.kind, "session-start")
+            );
+            assert_eq!(installed(agent, &installed_text), agent.events.len());
+            assert_eq!(apply(agent, &installed_text, true).unwrap(), installed_text);
+        }
+    }
+
+    #[test]
+    fn existing_posix_hooks_are_upgraded_without_duplicating_or_removing_user_commands() {
+        let codex = &AGENTS[1];
+        let mut root = json!({"hooks":{}});
+        for (native, event) in codex.events {
+            let old = format!(
+                r#"[ -n "$THURM_PANE_ID" ] && "${{THURM_BIN_DIR:+$THURM_BIN_DIR/}}thurm" agent-hook codex {event}; true"#
+            );
+            root["hooks"][native] =
+                json!([{"hooks":[{"type":"command","command":old,"timeout":5}]}]);
+        }
+        let unrelated = json!({"type":"command","command":"echo 'thurm agent-hook codex stop'"});
+        root["hooks"]["Stop"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(unrelated.clone());
+        let path = std::env::temp_dir().join(format!("thurm-migrate-hooks-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let settings = path.join("hooks.json");
+        std::fs::write(&settings, root.to_string()).unwrap();
+        assert!(!ensure_at(codex, &settings).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            root.to_string()
+        );
+        assert_eq!(write_at(codex, &settings, true).unwrap(), Written::Changed);
+        assert!(!ensure_at(codex, &settings).unwrap());
+        let migrated = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(installed(codex, &migrated), codex.events.len());
+        let value: Value = serde_json::from_str(&migrated).unwrap();
+        for (native, event) in codex.events {
+            let hooks: Vec<&Value> = value["hooks"][native]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v["hooks"].as_array().unwrap())
+                .collect();
+            assert_eq!(hooks.len(), 1 + usize::from(*native == "Stop"));
+            assert!(
+                hooks
+                    .iter()
+                    .any(|hook| hook["command"] == command(codex.kind, event))
+            );
+        }
+        let removed = apply(codex, &migrated, false).unwrap();
+        let after: Value = serde_json::from_str(&removed).unwrap();
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"], json!([unrelated]));
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
     #[test]
     fn command_is_guarded() {
         let c = command("claude", "stop");
-        assert!(c.starts_with(r#"[ -n "$THURM_PANE_ID" ]"#));
-        assert!(c.ends_with("; true"));
+        assert!(c.starts_with(r#"/bin/sh -c '[ -n "$THURM_PANE_ID" ]"#));
+        assert!(c.ends_with("; true'"));
         assert_eq!(AGENTS[0].normalize("UserPromptSubmit"), "prompt-submit");
         assert_eq!(AGENTS[0].normalize("stop"), "stop");
     }

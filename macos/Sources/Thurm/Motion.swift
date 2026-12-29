@@ -177,6 +177,23 @@ struct Tween: Sendable {
     }
 }
 
+@MainActor
+private final class MotionDisplayLinkTarget: NSObject {
+    weak var owner: MotionDriver?
+
+    init(owner: MotionDriver) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.tick(link)
+    }
+}
+
 /// Calls `frame` on each display refresh of one short animation, then stops. The display link
 /// exists only while the animation runs: once its deadline passes it is invalidated, so an idle
 /// window keeps no timer. The last call comes at or after the deadline.
@@ -184,26 +201,32 @@ struct Tween: Sendable {
 final class MotionDriver: NSObject {
     // Stopped synchronously in `stop()` on MainActor and invalidated unconditionally in `deinit`.
     private nonisolated(unsafe) var link: CADisplayLink?
+    private var displayLinkTarget: MotionDisplayLinkTarget?
     private var deadline: CFTimeInterval = 0
     private var frame: ((CFTimeInterval) -> Void)?
+
+    var isActiveForTesting: Bool { link != nil }
 
     /// Starts the animation on `view`'s display, replacing any run in progress.
     func run(on view: NSView, for duration: TimeInterval, frame: @escaping (CFTimeInterval) -> Void) {
         stop()
         self.frame = frame
         deadline = CACurrentMediaTime() + duration
-        let link = view.displayLink(target: self, selector: #selector(tick(_:)))
+        let target = MotionDisplayLinkTarget(owner: self)
+        let link = view.displayLink(target: target, selector: #selector(MotionDisplayLinkTarget.tick(_:)))
         link.add(to: .main, forMode: .common)
+        displayLinkTarget = target
         self.link = link
     }
 
     func stop() {
         link?.invalidate()
         link = nil
+        displayLinkTarget = nil
         frame = nil
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    fileprivate func tick(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
         frame?(now)
         if now >= deadline { stop() }

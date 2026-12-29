@@ -1,5 +1,12 @@
 import AppKit
 
+/// Standard AppKit Edit responder actions sent with a `nil` target so `NSWindow`,
+/// `NSTextView`, SwiftUI text inputs, and `WKWebView` handle Undo/Redo via the responder chain.
+@objc private protocol StandardEditActions {
+    @objc func undo(_ sender: Any?)
+    @objc func redo(_ sender: Any?)
+}
+
 /// Programmatic main menu (no nib). Actions are sent to the first responder, so they reach the
 /// focused TerminalView, its TerminalWindowController or the AppDelegate.
 @MainActor
@@ -17,6 +24,17 @@ enum MainMenu {
     private static var changed: [(item: NSMenuItem, key: String, mods: NSEvent.ModifierFlags)] = []
     /// Hidden items `applyKeys` added to keep a built-in key working next to a bound one.
     private static var extraKeys: [NSMenuItem] = []
+    /// Original built-in shortcut assigned in `MainMenu.item(...)` before AppKit mutates
+    /// system-managed items (e.g. rewriting Toggle Full Screen `⌃⌘F` to `🌐F` / `.function`).
+    private final class BuiltInShortcut: NSObject {
+        let key: String
+        let mods: NSEvent.ModifierFlags
+        init(key: String, mods: NSEvent.ModifierFlags) {
+            self.key = key
+            self.mods = mods
+        }
+    }
+    private static let builtInShortcuts = NSMapTable<NSMenuItem, BuiltInShortcut>.weakToStrongObjects()
 
     /// Applies `[keybindings]` and `[[commands]]` keys to the menus, from the built-in keys up, and
     /// returns warnings for what it cannot use. A binding gives its combination to one action
@@ -35,20 +53,55 @@ enum MainMenu {
         extraKeys = []
         var warnings: [String] = []
         if let main {
+            let isKnownExternalAction: (String) -> Bool = { name in
+                commands.contains(where: { $0.name == name }) || Extensions.shared.hasAction(name, on: localHost)
+            }
+            let isValidModeTarget: (String) -> Bool = { name in
+                guard name.hasPrefix("mode:") else { return false }
+                let modeName = String(name.dropFirst("mode:".count)).trimmingCharacters(in: .whitespaces)
+                return modeName == "exit" || KeySequenceParser.isValidModeName(modeName)
+            }
             for (spec, action) in bindings.sorted(by: { $0.key < $1.key }) {
+                let name = action.trimmingCharacters(in: .whitespaces)
+                if KeySequenceParser.splitSteps(spec).count > 1 {
+                    guard let steps = KeySequenceParser.parse(spec) else {
+                        warnings.append("keybindings: cannot read \"\(spec)\"")
+                        continue
+                    }
+                    guard steps.first?.hasPrimaryModifierOrFunctionKey == true else {
+                        warnings.append("keybindings: \"\(spec)\" requires cmd, ctrl, alt, or a function key")
+                        continue
+                    }
+                    if name != "none",
+                       !isValidModeTarget(name),
+                       actionItem(name, in: main) == nil,
+                       !isKnownExternalAction(name) {
+                        warnings.append("keybindings: unknown action \"\(name)\"")
+                    }
+                    continue
+                }
                 guard let (key, mods) = keyEquivalent(spec) else {
                     warnings.append("keybindings: cannot read \"\(spec)\"")
                     continue
                 }
-                let name = action.trimmingCharacters(in: .whitespaces)
+                if let chord = KeySequenceParser.parseChord(spec), !chord.hasPrimaryModifierOrFunctionKey {
+                    warnings.append("keybindings: \"\(spec)\" requires cmd, ctrl, alt, or a function key")
+                    continue
+                }
                 var target: NSMenuItem?
                 if name != "none" {
-                    // A typo, or a blank, leaves the combination's default alone.
-                    guard let found = actionItem(name, in: main) else {
+                    if name.hasPrefix("mode:") {
+                        guard isValidModeTarget(name) else {
+                            warnings.append("keybindings: unknown action \"\(name)\"")
+                            continue
+                        }
+                    } else if let found = actionItem(name, in: main) {
+                        target = found
+                    } else if !isKnownExternalAction(name) {
+                        // A typo, or a blank, leaves the combination's default alone.
                         warnings.append("keybindings: unknown action \"\(name)\"")
                         continue
-                    }
-                    target = found
+                    } // Valid external/command/Lua action without a static menu item: still displace any colliding menu shortcut below.
                 }
                 displace(chord(key, mods), in: main)
                 if let target { bind(target, key, mods) }
@@ -60,10 +113,27 @@ enum MainMenu {
         let host = commandsItem?.menu ?? main?.items.first(where: { $0.submenu != nil })?.submenu
         var submenus: [String: NSMenu] = [:]
         for command in commands {
-            let (key, mods) = keyEquivalent(command.key) ?? ("", [])
+            let (key, mods): (String, NSEvent.ModifierFlags)
+            if !command.key.isEmpty,
+               let chord = KeySequenceParser.parseChord(command.key),
+               !chord.hasPrimaryModifierOrFunctionKey {
+                warnings.append("commands: \"\(command.key)\" requires cmd, ctrl, alt, or a function key")
+                (key, mods) = ("", [])
+            } else {
+                (key, mods) = keyEquivalent(command.key) ?? ("", [])
+            }
             if !key.isEmpty, let main { displace(chord(key, mods), in: main) }
             let entry = item(command.displayTitle, #selector(AppDelegate.runUserCommand(_:)), key, mods)
-            entry.representedObject = command.args.map { ["name": command.name, "args": $0] } ?? command.name
+            let searchExtras = command.searchExtras
+            if command.args != nil || !searchExtras.isEmpty || command.host != nil {
+                var meta: [String: String] = ["name": command.name]
+                if let args = command.args { meta["args"] = args }
+                if !searchExtras.isEmpty { meta["search"] = searchExtras }
+                if let targetHost = command.host { meta["host"] = targetHost }
+                entry.representedObject = meta
+            } else {
+                entry.representedObject = command.name
+            }
             if command.hidden {
                 entry.isHidden = true
                 entry.allowsKeyEquivalentWhenHidden = true
@@ -100,6 +170,94 @@ enum MainMenu {
     /// The main menu's item of a `[keybindings]` action name.
     static func item(forAction name: String, in main: NSMenu? = NSApp.mainMenu) -> NSMenuItem? {
         main.flatMap { actionItem(name, in: $0) }
+    }
+
+    /// Collects every visible menu action with its original built-in shortcut (undoing `applyKeys`
+    /// overrides via `changed`), for the 3-layer Settings inspector.
+    static func defaultBindings(in main: NSMenu? = NSApp.mainMenu) -> [(action: String, title: String, category: String, spec: String)] {
+        guard let main else { return [] }
+        var out: [(action: String, title: String, category: String, spec: String)] = []
+        var seen = Set<String>()
+
+        func walk(_ menu: NSMenu, category: String) {
+            for item in menu.items {
+                if let sub = item.submenu, sub !== commandsMenu {
+                    walk(sub, category: category.isEmpty ? item.title : category)
+                    continue
+                }
+                guard !item.isHidden,
+                      let name = actionName(item.identifier),
+                      seen.insert(name).inserted
+                else { continue }
+                let builtIn = builtInShortcuts.object(forKey: item)
+                let orig = changed.first(where: { $0.item === item })
+                let key = builtIn?.key ?? orig?.key ?? item.keyEquivalent
+                let mods = builtIn?.mods ?? orig?.mods ?? item.keyEquivalentModifierMask
+                let spec = specString(key: key, mods: mods) ?? ""
+                out.append((action: name, title: item.title, category: category, spec: spec))
+            }
+        }
+
+        for top in main.items {
+            if let sub = top.submenu {
+                walk(sub, category: top.title.isEmpty ? "Thurm" : top.title)
+            }
+        }
+        return out
+    }
+
+    /// Converts an AppKit `(keyEquivalent, modifierMask)` back into a canonical `[keybindings]` chord.
+    static func specString(key: String, mods: NSEvent.ModifierFlags) -> String? {
+        guard !key.isEmpty else { return nil }
+        var km = KeyModifiers(flags: mods)
+        let lowerKey: String
+        if key.count == 1, key != key.lowercased() {
+            km.insert(.shift)
+            lowerKey = key.lowercased()
+        } else {
+            lowerKey = key
+        }
+        let reverseNamed: [String: String] = [
+            "+": "plus", "-": "minus", "=": "equal", ",": "comma", ".": "period", "/": "slash",
+            "\\": "backslash", ";": "semicolon", "'": "quote", "`": "grave",
+            "[": "left_bracket", "]": "right_bracket", ">": "greater", "\r": "enter", "\u{1b}": "esc",
+            " ": "space", "\t": "tab", "\u{8}": "backspace",
+            String(UnicodeScalar(NSDeleteFunctionKey)!): "delete",
+            leftArrow: "left", rightArrow: "right", upArrow: "up", downArrow: "down",
+            String(UnicodeScalar(NSPageUpFunctionKey)!): "page_up",
+            String(UnicodeScalar(NSPageDownFunctionKey)!): "page_down",
+            String(UnicodeScalar(NSHomeFunctionKey)!): "home",
+            String(UnicodeScalar(NSEndFunctionKey)!): "end",
+        ]
+        let isFunctionKeyScalar: Bool
+        let keyName: String
+        if let mapped = reverseNamed[lowerKey] {
+            keyName = mapped
+            isFunctionKeyScalar = lowerKey == leftArrow || lowerKey == rightArrow
+                || lowerKey == upArrow || lowerKey == downArrow
+                || lowerKey == String(UnicodeScalar(NSDeleteFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSPageUpFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSPageDownFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSHomeFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSEndFunctionKey)!)
+        } else if let scalar = lowerKey.unicodeScalars.first,
+                  lowerKey.unicodeScalars.count == 1,
+                  Int(scalar.value) >= NSF1FunctionKey,
+                  Int(scalar.value) < NSF1FunctionKey + 35 {
+            keyName = "f\(Int(scalar.value) - NSF1FunctionKey + 1)"
+            isFunctionKeyScalar = true
+        } else {
+            keyName = lowerKey
+            isFunctionKeyScalar = false
+        }
+        // AppKit rewrites system items like Toggle Full Screen to Globe+F (`key="f"`, `mods=[.function]`).
+        // `KeyModifiers` does not represent `.function`, so stripping it would produce bare `"f"`.
+        if mods.contains(.function) && !isFunctionKeyScalar {
+            return nil
+        }
+        let result = KeyChord(mods: km, key: keyName)
+        guard result.hasPrimaryModifierOrFunctionKey else { return nil }
+        return result.canonical
     }
 
     /// The identifier of a `[keybindings]` action's item. Namespaced: AppKit names an item
@@ -195,6 +353,67 @@ enum MainMenu {
         return true
     }
 
+    /// Fallback for Command-modified menu shortcuts that AppKit's `NSMenu.performKeyEquivalent`
+    /// missed (for example Shift-modified letters on synthetic / Screen Sharing events or
+    /// non-Latin keyboard layouts). Invoked only from `keyDown` after the menu already passed on
+    /// the event, and honors `[keybindings]` overrides (including `"none"`) and menu validation.
+    static func commandKeyFallback(
+        _ event: NSEvent,
+        in menu: NSMenu? = NSApp.mainMenu,
+        unshiftedLayoutCharacters: ((NSEvent) -> String?)? = nil
+    ) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        guard mods.contains(.command) else { return false }
+        if event.modifierFlags.contains(.function), fallbackNamedKeys[event.keyCode] == nil {
+            return false
+        }
+        guard let key = fallbackMenuKey(for: event, unshiftedLayoutCharacters: unshiftedLayoutCharacters),
+              let item = keyedItem(key, mods, in: menu),
+              !item.isHidden || item.allowsKeyEquivalentWhenHidden,
+              let action = item.action,
+              let target = NSApp.target(forAction: action, to: item.target, from: item),
+              enabled(item, target: target)
+        else { return false }
+        NSApp.sendAction(action, to: target, from: item)
+        return true
+    }
+
+    private static func fallbackMenuKey(
+        for event: NSEvent,
+        unshiftedLayoutCharacters: ((NSEvent) -> String?)? = nil
+    ) -> String? {
+        if let named = fallbackNamedKeys[event.keyCode] {
+            return named
+        }
+        let rawLayout = unshiftedLayoutCharacters?(event) ?? event.characters(byApplyingModifiers: [])
+        let layoutText = (rawLayout?.isEmpty == false ? rawLayout : nil) ?? event.charactersIgnoringModifiers
+        if let lower = layoutText?.lowercased(),
+           lower.unicodeScalars.count == 1,
+           let scalar = lower.unicodeScalars.first,
+           (scalar.value >= 0x21 && scalar.value <= 0x7E) || (scalar.value >= 0x00C0 && scalar.value <= 0x024F) {
+            return lower
+        }
+        if let ch = KeyMapping.usLayout[event.keyCode] {
+            return String(ch)
+        }
+        return nil
+    }
+
+    private static let fallbackNamedKeys: [UInt16: String] = [
+        0x24: "\r", 0x4C: "\r", // Return, keypad Enter
+        0x30: "\t",             // Tab
+        0x31: " ",              // Space
+        0x33: "\u{8}",          // Backspace
+        0x35: "\u{1b}",         // Escape
+        0x75: String(UnicodeScalar(NSDeleteFunctionKey)!),
+        0x7B: leftArrow, 0x7C: rightArrow, 0x7D: downArrow, 0x7E: upArrow,
+        0x73: String(UnicodeScalar(NSHomeFunctionKey)!),
+        0x77: String(UnicodeScalar(NSEndFunctionKey)!),
+        0x74: String(UnicodeScalar(NSPageUpFunctionKey)!),
+        0x79: String(UnicodeScalar(NSPageDownFunctionKey)!),
+    ]
+
     /// Whether the menu would enable `item` with this target: its validation decides, as when the
     /// menu matches the key itself, so a disabled action stays disabled.
     static func enabled(_ item: NSMenuItem, target: Any) -> Bool {
@@ -204,17 +423,43 @@ enum MainMenu {
         return true
     }
 
+    static func matchesAction(
+        _ action: Selector,
+        event: NSEvent,
+        in menu: NSMenu? = NSApp.mainMenu
+    ) -> Bool {
+        guard event.type == .keyDown,
+              let chars = event.charactersIgnoringModifiers,
+              !chars.isEmpty
+        else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if event.modifierFlags.contains(.function), fallbackNamedKeys[event.keyCode] == nil {
+            return false
+        }
+        return keyedItem(chars, mods, in: menu)?.action == action
+    }
+
     /// The first item under `menu` with this key equivalent, hidden copies included.
     static func keyedItem(_ key: String, _ mods: NSEvent.ModifierFlags, in menu: NSMenu?) -> NSMenuItem? {
         guard let menu else { return nil }
-        let wanted = chord(key, mods)
+        let wanted = explicitChord(key, mods)
         for item in menu.items {
-            if let found = item.submenu.flatMap({ keyedItem(key, mods, in: $0) }) { return found }
-            if !item.keyEquivalent.isEmpty, chord(item.keyEquivalent, item.keyEquivalentModifierMask) == wanted {
+            if item.isHidden && !item.allowsKeyEquivalentWhenHidden { continue }
+            if let sub = item.submenu {
+                if sub === NSApp.servicesMenu || item.title == "Services" { continue }
+                if let found = keyedItem(key, mods, in: sub) { return found }
+            }
+            if !item.keyEquivalent.isEmpty,
+               chord(item.keyEquivalent, item.keyEquivalentModifierMask) == wanted {
                 return item
             }
         }
         return nil
+    }
+
+    private static func explicitChord(_ key: String, _ mods: NSEvent.ModifierFlags) -> String {
+        let m = mods.intersection([.command, .shift, .option, .control])
+        return "\(m.rawValue)+\(key.lowercased())"
     }
 
     /// A key equivalent in one spelling: an uppercase letter is the lowercase one with Shift.
@@ -252,7 +497,7 @@ enum MainMenu {
         let named: [String: String] = [
             "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/",
             "backslash": "\\", "semicolon": ";", "quote": "'", "grave": "`", "backtick": "`",
-            "left_bracket": "[", "right_bracket": "]", "enter": "\r", "return": "\r",
+            "left_bracket": "[", "right_bracket": "]", ">": ">", "greater": ">", "enter": "\r", "return": "\r",
             "esc": "\u{1b}", "escape": "\u{1b}", "space": " ", "tab": "\t", "backspace": "\u{8}",
             "delete": function(NSDeleteFunctionKey), "left": leftArrow, "right": rightArrow,
             "up": upArrow, "down": downArrow, "pageup": function(NSPageUpFunctionKey),
@@ -293,9 +538,13 @@ enum MainMenu {
                              _ modifiers: NSEvent.ModifierFlags = [.command], tag: Int = 0,
                              name: String? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.keyEquivalentModifierMask = key.isEmpty ? [] : modifiers
+        let effectiveMods: NSEvent.ModifierFlags = key.isEmpty ? [] : modifiers
+        item.keyEquivalentModifierMask = effectiveMods
         item.tag = tag
         item.identifier = name.map(actionIdentifier)
+        if name != nil {
+            builtInShortcuts.setObject(BuiltInShortcut(key: key, mods: effectiveMods), forKey: item)
+        }
         return item
     }
 
@@ -344,10 +593,18 @@ enum MainMenu {
         alias.isHidden = true
         alias.allowsKeyEquivalentWhenHidden = true
         menu.addItem(alias)
+        menu.addItem(item("New Agent Task…", #selector(AppDelegate.newAgentTask(_:)), "k", [.command, .shift],
+                          name: "new_agent_task"))
+        menu.addItem(item("Compare Agents in Arena…", #selector(AppDelegate.compareAgentsInArena(_:)),
+                          name: "compare_arena"))
         menu.addItem(item("Switch Workspace…", #selector(AppDelegate.switchWorkspace(_:)), "o", [.command, .shift],
                           name: "switch_workspace"))
         menu.addItem(item("Switch to Agent…", #selector(AppDelegate.switchAgent(_:)), "a", [.command, .shift],
                           name: "switch_agent"))
+        menu.addItem(item("Agent Attention Inbox…", #selector(AppDelegate.showAgentAttentionInbox(_:)), "i",
+                          [.command, .shift], name: "agent_attention_inbox"))
+        menu.addItem(item("Peek Next Waiting Agent", #selector(AppDelegate.peekNextWaitingAgent(_:)), "u",
+                          [.command, .shift], name: "peek_next_waiting_agent"))
         menu.addItem(item("Go to Anything…", #selector(AppDelegate.goToAnything(_:)), "p",
                           name: "go_to_anything"))
         menu.addItem(item("Agent Wall", #selector(TerminalWindowController.toggleAgentWall(_:)), "a",
@@ -358,27 +615,43 @@ enum MainMenu {
         menu.addItem(item("Split Right", #selector(TerminalWindowController.splitRight(_:)), "d", name: "split_right"))
         menu.addItem(item("Split Down", #selector(TerminalWindowController.splitDown(_:)), "d", [.command, .shift],
                           name: "split_down"))
+        menu.addItem(item("New Browser Preview…", #selector(AppDelegate.newBrowserPreview(_:)), "b",
+                          [.command, .shift], name: "new_browser"))
+        menu.addItem(item("Pick Browser Element", #selector(TerminalWindowController.pickBrowserElement(_:)),
+                          name: "browser_pick_element"))
         menu.addItem(item("Copy Pane ID", #selector(TerminalWindowController.copyPaneID(_:)), name: "copy_pane_id"))
+        menu.addItem(item("Copy Session Link", #selector(TerminalWindowController.copySessionLink(_:)),
+                          name: "copy_session_link"))
+        menu.addItem(item("Export Session Replay…", #selector(TerminalView.exportSessionReplay(_:)), name: "export_replay"))
         menu.addItem(.separator())
         menu.addItem(item("Command Palette…", #selector(AppDelegate.showCommandPalette(_:)), "p", [.command, .shift],
                           name: "command_palette"))
         menu.addItem(item("Processes & Ports…", #selector(AppDelegate.showProcesses(_:)), name: "processes"))
         menu.addItem(item("Forward Port…", #selector(AppDelegate.forwardPort(_:)), name: "forward_port"))
+        menu.addItem(item("Close Port Forward…", #selector(AppDelegate.closePortForward(_:)), name: "close_port_forward"))
         let commands = item("Commands", nil)
         commands.submenu = commandsMenu
         commands.isHidden = commandsMenu.items.isEmpty
         commandsItem = commands
         menu.addItem(commands)
         menu.addItem(.separator())
-        menu.addItem(item("Close Pane", #selector(TerminalWindowController.closePane(_:)), "w", name: "close_pane"))
+        menu.addItem(item("Close Pane", #selector(AppDelegate.closeCurrent(_:)), "w", name: "close_pane"))
         menu.addItem(item("Close Tab", #selector(NSWindow.performClose(_:)), "w", [.command, .shift],
                           name: "close_tab"))
+        menu.addItem(item("Undo Close", #selector(AppDelegate.undoClose(_:)), "t", [.command, .shift],
+                          name: "undo_close"))
         return menu
     }
 
     private static func editMenu() -> NSMenu {
         let menu = NSMenu(title: "Edit")
+        menu.addItem(item("Undo", #selector(StandardEditActions.undo(_:)), "z"))
+        menu.addItem(item("Redo", #selector(StandardEditActions.redo(_:)), "z", [.command, .shift]))
+        menu.addItem(.separator())
+        menu.addItem(item("Cut", #selector(NSText.cut(_:)), "x"))
         menu.addItem(item("Copy", #selector(TerminalView.copy(_:)), "c", name: "copy"))
+        menu.addItem(item("Enter Copy Mode", #selector(TerminalView.enterCopyMode(_:)), "c", [.command, .shift],
+                          name: "enter_copy_mode"))
         menu.addItem(item("Paste", #selector(TerminalView.paste(_:)), "v", name: "paste"))
         menu.addItem(item("Insert Path…", #selector(TerminalView.insertPath(_:)), "p", [.command, .option],
                           name: "insert_path"))
@@ -390,6 +663,19 @@ enum MainMenu {
         menu.addItem(item("Clear Scrollback", #selector(TerminalView.clearScrollback(_:)), "k", [.command, .option],
                           name: "clear_scrollback"))
         menu.addItem(item("Explain Last Command", #selector(TerminalView.explainLastCommand(_:)), name: "explain"))
+        menu.addItem(.separator())
+        menu.addItem(item("Jump to Previous Command Block", #selector(TerminalView.jumpPreviousCommandBlock(_:)),
+                          upArrow, [.command, .shift], name: "previous_command_block"))
+        menu.addItem(item("Jump to Next Command Block", #selector(TerminalView.jumpNextCommandBlock(_:)),
+                          downArrow, [.command, .shift], name: "next_command_block"))
+        menu.addItem(item("Copy Command Output", #selector(TerminalView.copyTargetedCommandOutput(_:)),
+                          "y", [.command, .shift], name: "copy_command_output"))
+        menu.addItem(item("Fold/Unfold Command Block", #selector(TerminalView.toggleFoldTargetedCommandBlock(_:)),
+                          "l", [.command, .shift], name: "toggle_fold_command_block"))
+        menu.addItem(item("Pin Command Output", #selector(TerminalView.pinTargetedCommandOutput(_:)),
+                          "y", [.command, .option], name: "pin_command_output"))
+        menu.addItem(item("Send Failure to Agent…", #selector(TerminalView.sendTargetedFailureToAgent(_:)),
+                          "e", [.command, .shift], name: "send_failure_to_agent"))
         menu.addItem(.separator())
         menu.addItem(item("Find…", #selector(TerminalWindowController.showFind(_:)), "f", name: "find"))
         menu.addItem(item("Find Next", #selector(TerminalWindowController.findNext(_:)), "g", name: "find_next"))
@@ -436,10 +722,20 @@ enum MainMenu {
                            name: "toggle_sidebar_usage_claude"))
         usage.addItem(item("Codex", #selector(AppDelegate.toggleSidebarUsageCodex(_:)),
                            name: "toggle_sidebar_usage_codex"))
+        usage.addItem(item("Antigravity", #selector(AppDelegate.toggleSidebarUsageAgy(_:)),
+                           name: "toggle_sidebar_usage_agy"))
         let usageItem = item("Usage Limits in Sidebar", nil)
         usageItem.submenu = usage
         menu.addItem(usageItem)
         menu.addItem(item("Hide Sidebar", #selector(AppDelegate.toggleTabSidebar(_:)), "b", name: "toggle_sidebar"))
+        menu.addItem(item("Show Todo Inspector", #selector(AppDelegate.toggleTodoInspector(_:)), "b",
+                          [.command, .option], name: "toggle_todo_inspector"))
+        menu.addItem(item("Show Agent Chat", #selector(TerminalWindowController.togglePaneChat(_:)), "m",
+                          [.command, .shift], name: "toggle_pane_chat"))
+        menu.addItem(item("Show Terminal Drawer", #selector(TerminalWindowController.toggleChatTerminalDrawer(_:)), "j",
+                          [.command], name: "toggle_chat_terminal_drawer"))
+        menu.addItem(item("Show Diff Inspector", #selector(AppDelegate.toggleDiffInspector(_:)), "g",
+                          [.command, .option], name: "toggle_diff_inspector"))
         let theme = NSMenu(title: "Theme")
         theme.delegate = ThemeMenu.shared
         let themeItem = item("Theme", nil)
@@ -528,13 +824,21 @@ enum MainMenu {
                               tag: n, name: n == 9 ? "select_last_tab" : "select_tab_\(n)"))
         }
         menu.addItem(.separator())
-        menu.addItem(item("Move Tab to New Workspace", #selector(NSWindow.moveTabToNewWindow(_:)),
+        menu.addItem(item("Move Tab to New Window", #selector(NSWindow.moveTabToNewWindow(_:)),
+                          name: "move_tab_to_new_window"))
+        menu.addItem(item("Move Tab to New Workspace", #selector(TerminalWindowController.moveTabToNewWorkspace(_:)),
                           name: "move_tab_to_new_workspace"))
         let moveTo = NSMenu(title: "Move Tab to Workspace")
         moveTo.delegate = MoveTabMenuDelegate.shared
         let moveToItem = item("Move Tab to Workspace", nil)
         moveToItem.submenu = moveTo
         menu.addItem(moveToItem)
+        menu.addItem(item("Merge All Windows", #selector(NSWindow.mergeAllWindows(_:)),
+                          name: "merge_all_windows"))
+        menu.addItem(item("Mute Tab", #selector(TerminalWindowController.toggleMuteTab(_:)),
+                          name: "toggle_mute_tab"))
+        menu.addItem(item("Mark Tab as Unread", #selector(TerminalWindowController.toggleUnreadTab(_:)),
+                          name: "mark_tab_unread"))
         menu.addItem(item("Pin Tab", #selector(TerminalWindowController.togglePinTab(_:)), name: "toggle_pin_tab"))
         menu.addItem(.separator())
         menu.addItem(item("Quick Terminal", #selector(AppDelegate.toggleQuickTerminal(_:)), name: "quick_terminal"))
@@ -553,6 +857,9 @@ enum MainMenu {
     private static func helpMenu() -> NSMenu {
         let menu = NSMenu(title: "Help")
         menu.addItem(item("Open Configuration File", #selector(AppDelegate.openConfig(_:)), name: "open_config_file"))
+        menu.addItem(.separator())
+        menu.addItem(item("Diagnostics…", #selector(AppDelegate.showDiagnostics(_:))))
+        menu.addItem(item("Copy Debug Info", #selector(AppDelegate.copyDebugInfo(_:))))
         return menu
     }
 }

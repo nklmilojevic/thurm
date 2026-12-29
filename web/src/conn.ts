@@ -10,6 +10,7 @@ export type Hello = {
   build?: string;
   compatible?: boolean;
   newer?: boolean;
+  capabilities?: string[];
   error?: string;
 };
 export type Incoming =
@@ -21,15 +22,26 @@ export type Incoming =
 
 export type ConnState = "connecting" | "connected" | "closed";
 
+/** Minimal socket contract satisfied by native WebSocket and the lazy-loaded Iroh transport. */
+export interface TransportSocket {
+  readonly readyState: number;
+  binaryType: string;
+  onopen: ((ev: Event) => unknown) | null;
+  onmessage: ((ev: MessageEvent) => unknown) | null;
+  onclose: ((ev: CloseEvent) => unknown) | null;
+  send(data: Uint8Array<ArrayBuffer>): void;
+  close(code?: number, reason?: string): void;
+}
+
 /** What a connection is made of; tests swap in fakes. */
 export type ConnDeps = {
   url: () => string;
-  socket: (url: string) => WebSocket;
+  socket: (url: string) => TransportSocket;
   client: () => Client;
   now: () => number;
 };
 
-const browserDeps: ConnDeps = {
+export const browserDeps: ConnDeps = {
   url: () => `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/v1/connect`,
   socket: (url) => new WebSocket(url),
   // The terminal's default theme on the page's side of light and dark.
@@ -39,7 +51,7 @@ const browserDeps: ConnDeps = {
 
 export class Conn {
   client: Client | null = null;
-  private ws: WebSocket | null = null;
+  private ws: TransportSocket | null = null;
   private pending = new Map<number, (ok: unknown, error?: string) => void>();
   private backoff = 1000;
   private stopped = false;
@@ -58,9 +70,13 @@ export class Conn {
     await init({ module_or_path: __WASM_URL__ });
   }
 
-  /** Opens the connection, unless one is open or opening: one socket, one session. */
-  connect() {
-    this.stopped = false;
+  /** Opens the connection, unless stopped or one is open/opening: one socket, one session. */
+  connect(options?: { resetStopped?: boolean }) {
+    if (options?.resetStopped) {
+      this.stopped = false;
+    } else if (this.stopped) {
+      return;
+    }
     clearTimeout(this.retry);
     this.retryAt = 0;
     const state = this.ws?.readyState;
@@ -100,6 +116,15 @@ export class Conn {
       this.client = null;
       for (const done of this.pending.values()) done(undefined, "disconnected");
       this.pending.clear();
+      if (
+        ev.reason === "share revoked" ||
+        ev.reason === "access changed" ||
+        ev.code === 1008 ||
+        ev.code === 4403 ||
+        ev.code === 4409
+      ) {
+        this.stopReconnect();
+      }
       this.onState("closed", ev.reason || (ev.code === 1006 ? "the connection was refused or lost" : ""));
       if (!this.stopped) {
         // A hidden tab's timers may be held back for a minute or more; `tick`, which the
@@ -111,10 +136,18 @@ export class Conn {
     };
   }
 
-  disconnect() {
+  isStopped(): boolean {
+    return this.stopped;
+  }
+
+  stopReconnect() {
     this.stopped = true;
     clearTimeout(this.retry);
     this.retryAt = 0;
+  }
+
+  disconnect() {
+    this.stopReconnect();
     this.ws?.close(1000, "disconnected");
   }
 

@@ -66,7 +66,7 @@ fn a_client_provides_an_action_another_runs() {
     let env = Env::new("ext-actions");
     std::fs::write(
         env.dir.join("config/config.toml"),
-        "[terminal]\nshell = [\"/bin/sh\"]\n\n[[commands]]\nname = \"Deploy\"\nexec = [\"true\"]\nkey = \"cmd+shift+d\"\n",
+        "[terminal]\nshell = [\"/bin/sh\"]\n\n[plugins]\ndisabled = [\"leaf\"]\n\n[[commands]]\nname = \"Deploy\"\nexec = [\"true\"]\nkey = \"cmd+shift+d\"\n",
     )
     .unwrap();
     let _d = env.start();
@@ -552,6 +552,11 @@ fn an_invocation_named_sets_the_depth() {
 #[test]
 fn init_lua_provides_actions_and_scripts_run() {
     let env = Env::new("ext-lua");
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins]\ndisabled = [\"leaf\"]\n",
+    )
+    .unwrap();
     let init = env.dir.join("config/init.lua");
     std::fs::write(
         &init,
@@ -2709,8 +2714,8 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     .unwrap();
     assert_eq!(closing.join().unwrap().unwrap()["id"], 11);
 
-    // Tailnet boundary: privileged extension methods remain blocked over Tailscale, while local
-    // Peer callers can still run actions.
+    // Tailnet boundary: plugin mutations remain blocked over Tailscale, while trusted
+    // CAP_MOBILE_EXT_UI clients can run installed plugin actions (without mutating desktop layout).
     call(
         &plugin,
         method::ACTIONS_REGISTER,
@@ -2718,7 +2723,6 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     )
     .unwrap();
     for (m, p) in [
-        (method::ACTIONS_RUN, json!({ "name": "test.ping" })),
         (method::ACTIONS_REGISTER, json!({ "actions": [] })),
         (method::EVENTS_SUBSCRIBE, json!({ "names": ["bell"] })),
         (method::EXEC, json!({ "argv": ["true"] })),
@@ -2735,7 +2739,30 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     }
     assert!(call(&mobile, method::ACTIONS_LIST, Value::Null).is_ok());
 
-    // Local/SSH Peer caller can run registered actions.
+    // Trusted mobile client over Tailscale can run installed plugin actions.
+    let mobile_running = std::thread::spawn({
+        let mobile = mobile.clone();
+        move || {
+            call(
+                &mobile,
+                method::ACTIONS_RUN,
+                json!({ "name": "test.ping" }),
+            )
+        }
+    });
+    let invoke = next(&plugin_rx, notice::ACTION_INVOKE);
+    call(
+        &plugin,
+        method::ACTIONS_RESULT,
+        json!({ "id": invoke["id"], "result": { "pong": "mobile" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        mobile_running.join().unwrap().unwrap(),
+        json!({ "pong": "mobile" })
+    );
+
+    // Local/SSH Peer caller can also run registered actions.
     let (local_caller, _) = ext_client(&env, "local-caller");
     let running = std::thread::spawn(move || {
         call(
@@ -3027,4 +3054,1492 @@ fn desktop_retains_priority_over_mobile_for_ui_and_forwards_even_when_mobile_con
         call(&plugin, method::FORWARDS_LIST, Value::Null).unwrap()[0]["remote_port"],
         5173
     );
+}
+
+#[test]
+fn remote_desktop_over_tailnet_runs_lua_plugin_and_receives_ui_and_layout() {
+    use thurm_proto::tailnet::write_ingress;
+    use thurm_proto::{
+        CAP_FLOATING, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_PASSIVE_UI, CAP_REMOTE_EXT_UI,
+        CAP_UI_LAYOUT, Principal, PrincipalKind, UiCommand,
+    };
+
+    let env = Env::new("ext-remote-desktop-tailnet");
+    let plugin_dir = env.dir.join("config/plugins/remote-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+thurm.action{
+  name = "demo.open",
+  title = "Open Demo",
+  category = "Demo",
+  run = function(ctx)
+    local picked = thurm.ui.pick{
+      title = "Pick doc",
+      items = { { title = "README.md", id = "readme" } },
+      allow_other = true,
+    }
+    if not picked then return nil end
+    local id = thurm.open{
+      command = { "/bin/sh", "-c", "sleep 60" },
+      target = ctx.pane,
+      float = true,
+      cells = { cols = 40, rows = 12, col = 0, row = 0 },
+    }
+    thurm.ui.toast("opened:" .. picked.title, ctx.pane)
+    thurm.focus(id)
+    local link_opened = thurm.ui.open("https://example.com/guide", { pane = ctx.pane, leaf = true })
+    return { pane = id, title = picked.title, target = ctx.pane, link_opened = link_opened }
+  end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    // Local desktop UI is also connected: remote action's UI prompts, toast, float open, and focus
+    // must route back to the remote caller rather than hijacking the local desktop.
+    let (local_ext_tx, local_ext_rx) = unbounded();
+    let (local_ui_tx, local_ui_rx) = unbounded();
+    let local_desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[
+            CAP_EXT,
+            CAP_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| match ev {
+            Event::Ext { name, payload } => {
+                let _ = local_ext_tx.send((name, serde_json::from_str(&payload).unwrap_or(Value::Null)));
+            }
+            Event::Ui(cmd) => {
+                let _ = local_ui_tx.send(cmd);
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+
+    // Wait for the Lua plugin's action to be registered.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = call(&local_desktop, method::ACTIONS_LIST, Value::Null).unwrap();
+        if list["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["name"] == "demo.open"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "demo.open did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Create a target pane on the daemon.
+    let target_pane = match local_desktop
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            cwd: Some(env.dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+    {
+        Response::PaneCreated { pane } => pane,
+        other => panic!("{other:?}"),
+    };
+
+    // Connect a remote desktop UI over Tailscale with CAP_PASSIVE_UI + CAP_REMOTE_EXT_UI.
+    let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+    let mut s = stream.try_clone().unwrap();
+    write_ingress(
+        &mut s,
+        &Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "user@example.com".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (remote_ext_tx, remote_ext_rx) = unbounded();
+    let (remote_ui_tx, remote_ui_rx) = unbounded();
+    let remote_desktop = Client::from_stream(
+        stream,
+        "Thurm.app",
+        true,
+        &[
+            CAP_EXT,
+            CAP_PASSIVE_UI,
+            CAP_REMOTE_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| match ev {
+            Event::Ext { name, payload } => {
+                let _ = remote_ext_tx
+                    .send((name, serde_json::from_str(&payload).unwrap_or(Value::Null)));
+            }
+            Event::Ui(cmd) => {
+                let _ = remote_ui_tx.send(cmd);
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+    assert!(remote_desktop.has_capability(CAP_REMOTE_EXT_UI));
+
+    // Remote desktop still cannot invoke arbitrary exec/script/plugin mutations over tailnet.
+    for forbidden in [
+        (method::EXEC, json!({ "argv": ["true"] })),
+        (method::SCRIPT_RUN, json!({ "source": "return 1" })),
+        (method::ACTIONS_REGISTER, json!({ "actions": [] })),
+        (method::PLUGINS_DISABLE, json!({ "name": "remote-demo" })),
+        (method::UI_OPEN, json!({ "target": "https://example.com" })),
+    ] {
+        let e = call(&remote_desktop, forbidden.0, forbidden.1).unwrap_err();
+        assert!(e.contains("tailnet"), "{}: {e}", forbidden.0);
+    }
+
+    // Remote desktop invokes demo.open for target_pane.
+    let running = std::thread::spawn({
+        let remote = remote_desktop.clone();
+        move || {
+            call(
+                &remote,
+                method::ACTIONS_RUN,
+                json!({ "name": "demo.open", "pane": target_pane }),
+            )
+        }
+    });
+
+    // Pick request arrives on remote_desktop (not local_desktop).
+    let pick_req = next(&remote_ext_rx, notice::UI_REQUEST);
+    assert_eq!(pick_req["kind"], "pick");
+    assert_eq!(pick_req["title"], "Pick doc");
+    assert!(local_ext_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+
+    call(
+        &remote_desktop,
+        method::UI_REPLY,
+        json!({ "id": pick_req["id"], "result": { "index": 0, "id": 1 } }),
+    )
+    .unwrap();
+
+    // OpenFloatingAt, toast, and Focus all route to remote_desktop (not local_desktop).
+    let opened_cmd = remote_ui_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("remote desktop should receive OpenFloatingAt");
+    let opened_pane = match opened_cmd {
+        UiCommand::OpenFloatingAt { pane, target, .. } => {
+            assert_eq!(target, Some(target_pane));
+            pane
+        }
+        other => panic!("expected OpenFloatingAt, got {other:?}"),
+    };
+
+    let toast_req = next(&remote_ext_rx, notice::UI_REQUEST);
+    assert_eq!(toast_req["kind"], "toast");
+    assert_eq!(toast_req["text"], "opened:README.md");
+    assert_eq!(toast_req["pane"], target_pane);
+
+    let focus_cmd = remote_ui_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("remote desktop should receive Focus");
+    assert_eq!(focus_cmd, UiCommand::Focus { pane: opened_pane });
+
+    // `thurm.ui.open` also routes back to remote_desktop (not local_desktop).
+    let open_req = next(&remote_ext_rx, notice::UI_REQUEST);
+    assert_eq!(open_req["kind"], "open");
+    assert_eq!(open_req["target"], "https://example.com/guide");
+    assert_eq!(open_req["pane"], target_pane);
+    assert_eq!(open_req["leaf"], true);
+    call(
+        &remote_desktop,
+        method::UI_REPLY,
+        json!({ "id": open_req["id"], "result": { "opened": true } }),
+    )
+    .unwrap();
+
+    let result = running.join().unwrap().unwrap();
+    assert_eq!(result["pane"], opened_pane);
+    assert_eq!(result["title"], "README.md");
+    assert_eq!(result["target"], target_pane);
+    assert_eq!(result["link_opened"], true);
+
+    // Local desktop did not receive any of the remote action's UI prompts or layout commands.
+    assert!(local_ext_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+    assert!(local_ui_rx.try_iter().next().is_none());
+}
+
+#[test]
+fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. With a fake `leaf` executable (and nothing in config/plugins/), the bundled
+    //    `leaf` plugin starts automatically, reads `[plugins.settings.leaf]`, and registers its
+    //    actions.
+    let env = Env::new("ext-bundled-leaf");
+    let bin_dir = env.dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_leaf = bin_dir.join("leaf");
+    std::fs::write(&fake_leaf, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins.settings.leaf]\nbin = {:?}\n",
+            fake_leaf.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let _d = env.start();
+    let (c, _rx) = ext_client(&env, "e2e");
+
+    let list = until_plugins(&c, "bundled leaf running", |l| {
+        l.as_array().unwrap().iter().any(|p| {
+            p["name"] == "leaf"
+                && p["state"] == "running"
+                && p["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "leaf.open")
+        })
+    });
+    assert_eq!(plugin(&list, "leaf")["path"], "bundled:leaf");
+    assert_eq!(plugin(&list, "leaf")["kind"], "lua");
+
+    // 2. Disabling `leaf` stops it and removes its actions; enabling brings it back.
+    call(&c, method::PLUGINS_DISABLE, json!({ "name": "leaf" })).unwrap();
+    until_plugins(&c, "bundled leaf disabled", |l| {
+        plugin(l, "leaf")["state"] == "disabled"
+    });
+    assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
+
+    call(&c, method::PLUGINS_ENABLE, json!({ "name": "leaf" })).unwrap();
+    until_plugins(&c, "bundled leaf re-enabled", |l| {
+        plugin(l, "leaf")["state"] == "running"
+            && plugin(l, "leaf")["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "leaf.open")
+    });
+
+    // 3. A user plugin at `config/plugins/leaf/` overrides the bundled copy on reload.
+    let user_leaf = env.dir.join("config/plugins/leaf");
+    std::fs::create_dir_all(&user_leaf).unwrap();
+    std::fs::write(
+        user_leaf.join("init.lua"),
+        "thurm.action{ name = 'leaf.custom', title = 'Custom Leaf', run = function() return 'ok' end }\n",
+    )
+    .unwrap();
+    call(&c, method::PLUGINS_RELOAD, json!({ "name": "leaf" })).unwrap();
+    let list = until_plugins(&c, "user override loaded", |l| {
+        plugin(l, "leaf")["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "leaf.custom")
+    });
+    assert_ne!(plugin(&list, "leaf")["path"], "bundled:leaf");
+    assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
+}
+
+#[test]
+fn trusted_mobile_action_opens_pane_without_hijacking_desktop_layout() {
+    use thurm_proto::{CAP_FLOATING, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_UI_LAYOUT};
+
+    let env = Env::new("ext-mobile-open-pane");
+    let plugin_dir = env.dir.join("config/plugins/mobile-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+thurm.action{
+  name = "mobile.open",
+  title = "Open From Mobile",
+  run = function(ctx)
+    local id = thurm.open{
+      command = { "/bin/sh", "-c", "sleep 60" },
+      target = ctx.pane,
+      float = true,
+    }
+    thurm.focus(id)
+    return { pane = id }
+  end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    let (desktop_ui_tx, desktop_ui_rx) = unbounded();
+    let desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[
+            CAP_EXT,
+            CAP_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| {
+            if let Event::Ui(cmd) = ev {
+                let _ = desktop_ui_tx.send(cmd);
+            }
+        },
+        || {},
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if action_names(&desktop).contains(&"mobile.open".to_owned()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mobile.open did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let target_pane = match desktop
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            cwd: Some(env.dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+    {
+        Response::PaneCreated { pane } => pane,
+        other => panic!("{other:?}"),
+    };
+
+    // Real mobile clients advertise CAP_MOBILE_EXT_UI without CAP_EXT.
+    let (mobile, mobile_rx) = tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let listed = call(&mobile, method::ACTIONS_LIST, json!({})).unwrap();
+    assert!(
+        listed["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|item| item["name"] == "mobile.open")),
+        "mobile actions.list should include mobile.open: {listed:?}"
+    );
+
+    // Mobile clients must also receive actions.changed when actions update.
+    call(
+        &desktop,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "desktop.ping", "title": "Ping" }] }),
+    )
+    .unwrap();
+    let changed = next(&mobile_rx, notice::ACTIONS_CHANGED);
+    assert!(changed.is_object(), "expected actions.changed notice: {changed:?}");
+
+    let res = call(
+        &mobile,
+        method::ACTIONS_RUN,
+        json!({ "name": "mobile.open", "pane": target_pane }),
+    )
+    .unwrap();
+    let opened_pane = res["pane"].as_u64().expect("mobile.open returned pane id");
+    assert_ne!(opened_pane, target_pane);
+
+    // Desktop UI must not receive layout or focus commands from a mobile-initiated action.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        desktop_ui_rx.try_iter().next().is_none(),
+        "desktop UI must not be hijacked by mobile action"
+    );
+}
+
+#[test]
+fn plugin_widgets_register_list_caps_rate_limit_and_cleanup_on_disconnect_and_plugin_disable() {
+    use thurm_proto::CAP_WIDGET_ACTIONS;
+    use thurm_proto::ext::{WIDGET_MAX_BADGES_PER_PANE, WIDGET_RATE_BURST};
+
+    let env = Env::new("ext-widgets-lifecycle");
+    let plugin_dir = env.dir.join("config/plugins/widget-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+local ok = thurm.call("ui.badge.set", {
+  id = "lua-status",
+  text = "Lua Ready",
+  tone = "success",
+  target = "both",
+  order = 1,
+})
+local pok = thurm.call("ui.panel.set", {
+  id = "lua-panel",
+  title = "Lua Panel",
+  order = 1,
+  nodes = {
+    { kind = "text", text = "Hello from Lua" },
+  },
+})
+thurm.action{
+  name = "widget_demo.ping",
+  title = "Widget Demo Ping",
+  run = function() return { ok = true } end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    // Watchers: a CAP_MOBILE_EXT_UI client without CAP_EXT, and a CAP_WIDGET_ACTIONS web client.
+    let (mobile_ui, mobile_rx) = tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let (web_ui, web_rx) = tailnet_mobile_ext(&env, &[CAP_EXT, CAP_MOBILE, CAP_WIDGET_ACTIONS]);
+
+    // Wait for the Lua plugin to register its action and widgets.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = call(&web_ui, method::UI_WIDGETS_LIST, json!({})).unwrap();
+        if snap["badges"]
+            .as_array()
+            .is_some_and(|b| b.iter().any(|x| x["plugin"] == "plugin:widget-demo"))
+            && snap["panels"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x["plugin"] == "plugin:widget-demo"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lua widget-demo did not register widgets: {snap}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Disabling the Lua plugin cleans up its badges and panels and broadcasts ui.widgets_changed.
+    let (admin, _) = ext_client(&env, "admin");
+    call(
+        &admin,
+        method::PLUGINS_DISABLE,
+        json!({ "name": "widget-demo" }),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let disable_seq = loop {
+        let snap = call(&mobile_ui, method::UI_WIDGETS_LIST, json!({})).unwrap();
+        if snap["badges"].as_array().unwrap().is_empty()
+            && snap["panels"].as_array().unwrap().is_empty()
+        {
+            break snap["seq"].as_u64().unwrap();
+        }
+        assert!(Instant::now() < deadline, "widgets remained after plugin disable: {snap}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // Skip any earlier startup `badges`/`panels` notices that arrived before `PLUGINS_DISABLE`,
+    // then assert the disable notice matches `kind == "all"` at `disable_seq`.
+    for (label, rx) in [("mobile_rx", &mobile_rx), ("web_rx", &web_rx)] {
+        let notice = loop {
+            let n = next(rx, notice::UI_WIDGETS_CHANGED);
+            if n["seq"].as_u64().unwrap_or(0) >= disable_seq {
+                break n;
+            }
+        };
+        assert_eq!(notice["kind"], "all", "{label}: {notice}");
+        assert_eq!(notice["seq"], disable_seq, "{label}: {notice}");
+        assert_eq!(
+            notice["plugin"], "plugin:widget-demo",
+            "{label}: {notice}"
+        );
+    }
+
+    // Two concurrent non-plugin callers with the same client_name get distinct `#<client_id>` tags.
+    let (cli1, _) = ext_client(&env, "same-cli");
+    let (cli2, _) = ext_client(&env, "same-cli");
+    call(
+        &cli1,
+        method::UI_BADGE_SET,
+        json!({ "id": "b1", "pane": 10, "text": "one", "order": 2 }),
+    )
+    .unwrap();
+    call(
+        &cli2,
+        method::UI_BADGE_SET,
+        json!({ "id": "b1", "pane": 10, "text": "two", "order": 1 }),
+    )
+    .unwrap();
+    call(
+        &cli1,
+        method::UI_BADGE_SET,
+        json!({ "id": "global-b", "text": "global", "order": 0 }),
+    )
+    .unwrap();
+
+    // ui.widgets.list({ pane: 10 }) returns pane 10 + global sorted by (order, plugin, id, pane).
+    let pane10 = call(&web_ui, method::UI_WIDGETS_LIST, json!({ "pane": 10 })).unwrap();
+    let badges10 = pane10["badges"].as_array().unwrap();
+    assert_eq!(badges10.len(), 3);
+    assert_eq!(badges10[0]["id"], "global-b");
+    assert_eq!(badges10[1]["text"], "two");
+    assert_eq!(badges10[2]["text"], "one");
+    assert_ne!(badges10[1]["plugin"], badges10[2]["plugin"]);
+    assert!(badges10[1]["plugin"].as_str().unwrap().starts_with("same-cli#"));
+
+    // Per-pane cap: 4 total on pane 10 (already have 2: cli1/b1, cli2/b1). Add 2 more, 5th fails.
+    call(
+        &cli1,
+        method::UI_BADGE_SET,
+        json!({ "id": "b2", "pane": 10, "text": "three" }),
+    )
+    .unwrap();
+    call(
+        &cli1,
+        method::UI_BADGE_SET,
+        json!({ "id": "b3", "pane": 10, "text": "four" }),
+    )
+    .unwrap();
+    assert_eq!(WIDGET_MAX_BADGES_PER_PANE, 4);
+    let cap_err = call(
+        &cli2,
+        method::UI_BADGE_SET,
+        json!({ "id": "b4", "pane": 10, "text": "five" }),
+    )
+    .unwrap_err();
+    assert!(cap_err.contains("limit exceeded"), "{cap_err}");
+
+    // Upserting existing key at cap succeeds without double-counting.
+    call(
+        &cli1,
+        method::UI_BADGE_SET,
+        json!({ "id": "b2", "pane": 10, "text": "three-updated" }),
+    )
+    .unwrap();
+
+    // Clear removes only caller's matching badge; clearing absent item emits no notice.
+    let cleared_none = call(
+        &cli2,
+        method::UI_BADGE_CLEAR,
+        json!({ "id": "b2", "pane": 10 }),
+    )
+    .unwrap();
+    assert_eq!(cleared_none["removed"], 0);
+    let cleared_one = call(
+        &cli1,
+        method::UI_BADGE_CLEAR,
+        json!({ "id": "b2", "pane": 10 }),
+    )
+    .unwrap();
+    assert_eq!(cleared_one["removed"], 1);
+
+    // Rate limit: the burst succeeds, then a mutation fails cleanly without dropping the
+    // connection. The bucket refills while the test sends, so on a slow machine the refusal can
+    // come a few calls after the burst, but never before it.
+    let (flooder, _) = ext_client(&env, "flooder");
+    let refused = (0..WIDGET_RATE_BURST * 8).find_map(|i| {
+        call(
+            &flooder,
+            method::UI_BADGE_SET,
+            json!({ "id": "rate-badge", "pane": 99, "text": format!("tick-{i}") }),
+        )
+        .err()
+        .map(|err| (i, err))
+    });
+    let (sent, rate_err) = refused.expect("a flood of mutations is rate limited");
+    assert!(sent >= WIDGET_RATE_BURST, "refused after {sent} calls");
+    assert!(rate_err.contains("rate limit"), "{rate_err}");
+    // Connection remains healthy for read queries after rate limit error.
+    assert!(call(&flooder, method::UI_WIDGETS_LIST, json!({})).is_ok());
+
+    // Disconnecting cli1 removes its remaining badges cleanly and notifies watchers.
+    drop(cli1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = call(&web_ui, method::UI_WIDGETS_LIST, json!({})).unwrap();
+        let has_cli1 = snap["badges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["id"] == "global-b" || b["id"] == "b3");
+        if !has_cli1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cli1 badges remained after disconnect: {snap}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn untrusted_local_web_claiming_widget_actions_is_denied_when_trust_env_off() {
+    use thurm_proto::CAP_WIDGET_ACTIONS;
+
+    let env = Env::new("ext-widgets-untrusted-local");
+    let _d = env.start_with(&[("THURM_TRUST_UI_CLIENTS", std::path::Path::new("0"))]);
+
+    let (plugin, _) = ext_client(&env, "provider");
+    call(
+        &plugin,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "plugin.echo", "title": "Echo" }] }),
+    )
+    .unwrap();
+    call(
+        &plugin,
+        method::UI_PANEL_SET,
+        json!({
+            "id": "ctrl",
+            "title": "Controls",
+            "nodes": [
+                {
+                    "kind": "button",
+                    "id": "echo-btn",
+                    "label": "Echo",
+                    "action": "plugin.echo"
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    let plugin_tag = call(&plugin, method::UI_WIDGETS_LIST, json!({}))
+        .unwrap()["panels"][0]["plugin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let untrusted_local_web = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "untrusted-web",
+            ui: false,
+        },
+        &[CAP_EXT, CAP_MOBILE, CAP_WIDGET_ACTIONS],
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    let denied = call(
+        &untrusted_local_web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "echo-btn"
+        }),
+    )
+    .unwrap_err();
+    assert!(denied.contains("not allowed"), "{denied}");
+
+    let untrusted_passive = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "untrusted-passive",
+            ui: true,
+        },
+        &[CAP_EXT, thurm_proto::CAP_PASSIVE_UI],
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    let denied_passive = call(
+        &untrusted_passive,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "echo-btn"
+        }),
+    )
+    .unwrap_err();
+    assert!(denied_passive.contains("not allowed"), "{denied_passive}");
+}
+
+#[test]
+fn plugin_widget_action_auth_resolution_and_web_isolation_from_host_desktop() {
+    use thurm_proto::tailnet::write_ingress;
+    use thurm_proto::{CAP_UI_LAYOUT, CAP_WIDGET_ACTIONS};
+
+    let env = Env::new("ext-widgets-security");
+    let _d = env.start();
+
+    // Connected desktop UI with CAP_EXT_UI registers an `app.ping` action and watches for
+    // unwanted UiCommand / UiRequest / ACTION_INVOKE hijack attempts.
+    let (desktop_tx, desktop_rx) = unbounded();
+    let desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[CAP_EXT, CAP_EXT_UI, CAP_UI_LAYOUT],
+        move |ev| match ev {
+            Event::Ui(cmd) => {
+                let _ = desktop_tx.send(("Ui".to_owned(), serde_json::to_value(cmd).unwrap()));
+            }
+            Event::Ext { name, payload } => {
+                let _ = desktop_tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+    call(
+        &desktop,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "app.ping", "title": "App Ping" }] }),
+    )
+    .unwrap();
+
+    // Local plugin provider registers actions and a panel with:
+    // - action button (`plugin.echo`),
+    // - callback button (`action = null`),
+    // - disabled button,
+    // - desktop-app action button (`app.ping`),
+    // - UI-mutating action (`plugin.try_ui`).
+    let (plugin, plugin_rx) = ext_client(&env, "provider");
+    call(
+        &plugin,
+        method::ACTIONS_REGISTER,
+        json!({
+            "actions": [
+                { "name": "plugin.echo", "title": "Echo" },
+                { "name": "plugin.try_ui", "title": "Try UI" }
+            ]
+        }),
+    )
+    .unwrap();
+
+    let pane_id = create(&plugin, &env.dir);
+    let (plugin_tag, _) = {
+        call(
+            &plugin,
+            method::UI_PANEL_SET,
+            json!({
+                "id": "ctrl",
+                "pane": pane_id,
+                "title": "Controls",
+                "nodes": [
+                    {
+                        "kind": "button",
+                        "id": "echo-btn",
+                        "label": "Echo",
+                        "action": "plugin.echo",
+                        "args": { "secret": "server-stored" }
+                    },
+                    {
+                        "kind": "button",
+                        "id": "notice-btn",
+                        "label": "Notice"
+                    },
+                    {
+                        "kind": "button",
+                        "id": "disabled-btn",
+                        "label": "Disabled",
+                        "disabled": true,
+                        "action": "plugin.echo"
+                    },
+                    {
+                        "kind": "button",
+                        "id": "app-btn",
+                        "label": "App",
+                        "action": "app.ping"
+                    },
+                    {
+                        "kind": "button",
+                        "id": "ui-btn",
+                        "label": "UI",
+                        "action": "plugin.try_ui"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        let snap = call(&plugin, method::UI_WIDGETS_LIST, json!({})).unwrap();
+        (
+            snap["panels"][0]["plugin"].as_str().unwrap().to_owned(),
+            snap,
+        )
+    };
+
+    // Global panel with the same id tests pane fallback vs strict global matching.
+    call(
+        &plugin,
+        method::UI_PANEL_SET,
+        json!({
+            "id": "ctrl",
+            "title": "Global Controls",
+            "nodes": [
+                {
+                    "kind": "button",
+                    "id": "echo-btn",
+                    "label": "Global Echo",
+                    "action": "plugin.echo",
+                    "args": { "scope": "global" }
+                }
+            ]
+        }),
+    )
+    .unwrap();
+
+    // 1. Plain tailnet client ([CAP_EXT] only) can list widgets, CANNOT mutate or invoke actions.
+    let plain_tailnet = {
+        let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+        let mut s = stream.try_clone().unwrap();
+        write_ingress(
+            &mut s,
+            &Principal {
+                kind: PrincipalKind::Tailscale,
+                display: "plain@example.com".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Client::from_stream(stream, "plain-remote", false, &[CAP_EXT], |_| {}, || {}).unwrap()
+    };
+    assert!(call(&plain_tailnet, method::UI_WIDGETS_LIST, json!({})).is_ok());
+    for (m, p) in [
+        (
+            method::UI_BADGE_SET,
+            json!({ "id": "x", "text": "spoof" }),
+        ),
+        (method::UI_BADGE_CLEAR, json!({ "all": true })),
+        (
+            method::UI_PANEL_SET,
+            json!({ "id": "x", "title": "spoof", "nodes": [] }),
+        ),
+        (method::UI_PANEL_CLEAR, json!({ "all": true })),
+        (
+            method::UI_PANEL_ACTION,
+            json!({
+                "plugin": plugin_tag,
+                "panel_id": "ctrl",
+                "button_id": "echo-btn",
+                "pane": pane_id
+            }),
+        ),
+    ] {
+        let err = call(&plain_tailnet, m, p).unwrap_err();
+        assert!(err.contains("tailnet"), "{m}: {err}");
+    }
+
+    // 2. Trusted thurm-web client over Tailscale (CAP_EXT + CAP_MOBILE + CAP_WIDGET_ACTIONS).
+    let (web, web_rx) = tailnet_mobile_ext(&env, &[CAP_EXT, CAP_MOBILE, CAP_WIDGET_ACTIONS]);
+
+    // Disabled button is rejected.
+    let dis_err = call(
+        &web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "disabled-btn",
+            "pane": pane_id
+        }),
+    )
+    .unwrap_err();
+    assert!(dis_err.contains("disabled"), "{dis_err}");
+
+    // Web CANNOT run desktop `app.ping` action via button.
+    let app_err = call(
+        &web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "app-btn",
+            "pane": pane_id
+        }),
+    )
+    .unwrap_err();
+    assert!(app_err.contains("cannot be run remotely"), "{app_err}");
+
+    // Spawn provider responder to handle plugin.echo (twice) and plugin.try_ui (once).
+    let responder = std::thread::spawn({
+        let plugin = plugin.clone();
+        let plugin_tag = plugin_tag.clone();
+        move || {
+            // Call 1: pane-scoped echo-btn
+            let inv1 = next(&plugin_rx, notice::ACTION_INVOKE);
+            assert_eq!(inv1["name"], "plugin.echo");
+            assert_eq!(inv1["args"]["secret"], "server-stored");
+            assert_eq!(inv1["ctx"]["pane"], pane_id);
+            call(
+                &plugin,
+                method::ACTIONS_RESULT,
+                json!({ "id": inv1["id"], "result": { "seen": inv1["args"], "pane": inv1["ctx"]["pane"] } }),
+            )
+            .unwrap();
+
+            // Call 2: global echo-btn (pane = null -> ctx.pane must be null!)
+            let inv2 = next(&plugin_rx, notice::ACTION_INVOKE);
+            assert_eq!(inv2["name"], "plugin.echo");
+            assert_eq!(inv2["args"]["scope"], "global");
+            assert!(inv2["ctx"]["pane"].is_null(), "global panel must pass pane=null: {inv2}");
+            call(
+                &plugin,
+                method::ACTIONS_RESULT,
+                json!({ "id": inv2["id"], "result": { "seen": inv2["args"], "pane": inv2["ctx"]["pane"] } }),
+            )
+            .unwrap();
+
+            // Call 3: plugin.try_ui invoked by web client tries Request::Ui, panes.open, ui.pick, ui.open, ui.toast
+            let inv3 = next(&plugin_rx, notice::ACTION_INVOKE);
+            assert_eq!(inv3["name"], "plugin.try_ui");
+            let id3 = inv3["id"].as_u64().unwrap();
+
+            // Request::Ui -> must succeed as no-op without reaching desktop UI.
+            call(
+                &plugin,
+                method::REQUEST,
+                json!({ "invocation": id3, "request": { "Ui": { "NewTab": { "pane": pane_id, "new_window": false } } } }),
+            )
+            .unwrap();
+
+            // panes.open -> creates pane with shown: false without reaching desktop UI.
+            let opened = call(
+                &plugin,
+                method::PANES_OPEN,
+                json!({ "invocation": id3, "command": ["/bin/sh", "-c", "sleep 5"] }),
+            )
+            .unwrap();
+            assert_eq!(opened["shown"], false, "{opened}");
+
+            // ui.pick -> must fail with web error without falling back to desktop UI!
+            let pick_err = call(
+                &plugin,
+                method::UI_PICK,
+                json!({
+                    "invocation": id3,
+                    "title": "Pick",
+                    "items": [{ "id": "a", "title": "A" }]
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                pick_err.contains("not supported from the web client"),
+                "unexpected ui.pick error: {pick_err}"
+            );
+
+            // ui.open -> must fail with web error without falling back to desktop UI!
+            let open_err = call(
+                &plugin,
+                method::UI_OPEN,
+                json!({
+                    "invocation": id3,
+                    "target": "https://example.com"
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                open_err.contains("not supported from the web client"),
+                "unexpected ui.open error: {open_err}"
+            );
+
+            // ui.toast -> must suppress desktop notification fallback.
+            call(
+                &plugin,
+                method::UI_TOAST,
+                json!({ "invocation": id3, "text": "web toast" }),
+            )
+            .unwrap();
+
+            call(
+                &plugin,
+                method::ACTIONS_RESULT,
+                json!({ "id": id3, "result": { "isolated": true } }),
+            )
+            .unwrap();
+
+            // Call 4: notice-btn (action = None) delivers notice::UI_PANEL_ACTION strictly to owner.
+            let notice = next(&plugin_rx, notice::UI_PANEL_ACTION);
+            assert_eq!(notice["plugin"], plugin_tag);
+            assert_eq!(notice["panel_id"], "ctrl");
+            assert_eq!(notice["button_id"], "notice-btn");
+            assert_eq!(notice["pane"], pane_id);
+        }
+    });
+
+    // Even if client tries to forge `action` or `args` in JSON, server ignores extra fields
+    // and uses server-stored `plugin.echo` + `{ "secret": "server-stored" }`.
+    let res1 = call(
+        &web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "echo-btn",
+            "pane": pane_id,
+            "action": "app.ping",
+            "args": { "secret": "forged" }
+        }),
+    )
+    .unwrap();
+    assert_eq!(res1["ok"], true);
+    assert_eq!(res1["result"]["seen"]["secret"], "server-stored");
+    assert_eq!(res1["result"]["pane"], pane_id);
+
+    // Invoking with pane: null hits ONLY global panel and passes pane: null (never focused pane).
+    let res2 = call(
+        &web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "echo-btn"
+        }),
+    )
+    .unwrap();
+    assert_eq!(res2["ok"], true);
+    assert_eq!(res2["result"]["seen"]["scope"], "global");
+    assert!(res2["result"]["pane"].is_null());
+
+    // Invoking plugin.try_ui confirms full web isolation from desktop UI.
+    let res3 = call(
+        &web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "ui-btn",
+            "pane": pane_id
+        }),
+    )
+    .unwrap();
+    assert_eq!(res3["ok"], true);
+    assert_eq!(res3["result"]["isolated"], true);
+
+    // Invoking notice-btn (action = None) returns { ok: true, dispatched: "notice" }.
+    let res4 = call(
+        &web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "ctrl",
+            "button_id": "notice-btn",
+            "pane": pane_id
+        }),
+    )
+    .unwrap();
+    assert_eq!(res4, json!({ "ok": true, "dispatched": "notice" }));
+
+    responder.join().unwrap();
+
+    // Desktop UI must never have received any UiCommand, UiRequest, or ACTION_INVOKE from web.
+    std::thread::sleep(Duration::from_millis(150));
+    let leaked: Vec<_> = desktop_rx
+        .try_iter()
+        .filter(|(kind, _)| matches!(kind.as_str(), "Ui" | "ui.request" | "action.invoke"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "host desktop UI must not receive web-triggered UI/app commands: {leaked:?}"
+    );
+    // Web client must never receive modal UI_REQUEST prompts.
+    assert!(
+        web_rx
+            .try_iter()
+            .all(|(kind, _)| kind != notice::UI_REQUEST),
+        "web client must never receive modal UI_REQUEST prompts"
+    );
+}
+
+#[test]
+fn loopback_web_client_with_widget_actions_is_isolated_from_host_desktop() {
+    use thurm_proto::{CAP_UI_LAYOUT, CAP_WIDGET_ACTIONS};
+
+    let env = Env::new("ext-widgets-loopback-web");
+    let _d = env.start_with(&[("THURM_TRUST_UI_CLIENTS", std::path::Path::new("1"))]);
+
+    let (desktop_tx, desktop_rx) = unbounded();
+    let desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[CAP_EXT, CAP_EXT_UI, CAP_UI_LAYOUT],
+        move |ev| match ev {
+            Event::Ui(cmd) => {
+                let _ = desktop_tx.send(("Ui".to_owned(), serde_json::to_value(cmd).unwrap()));
+            }
+            Event::Ext { name, payload } => {
+                let _ = desktop_tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+    call(
+        &desktop,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "app.desktop_only" }] }),
+    )
+    .unwrap();
+
+    let (plugin, plugin_rx) = ext_client(&env, "provider");
+    call(
+        &plugin,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "plugin.ui_attempt" }] }),
+    )
+    .unwrap();
+    call(
+        &plugin,
+        method::UI_PANEL_SET,
+        json!({
+            "id": "p",
+            "title": "Loopback Test",
+            "nodes": [
+                { "kind": "button", "id": "app-btn", "label": "App", "action": "app.desktop_only" },
+                { "kind": "button", "id": "ui-btn", "label": "UI", "action": "plugin.ui_attempt" }
+            ]
+        }),
+    )
+    .unwrap();
+    let plugin_tag = call(&plugin, method::UI_WIDGETS_LIST, json!({}))
+        .unwrap()["panels"][0]["plugin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Local loopback web client (client_is_tailnet == false, mobile + widget-actions, !ext_ui).
+    let loopback_web = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "thurm-web",
+            ui: false,
+        },
+        &[CAP_EXT, CAP_MOBILE, CAP_WIDGET_ACTIONS],
+        |_| {},
+        || {},
+    )
+    .unwrap();
+
+    // Cannot run desktop app actions even over loopback.
+    let app_err = call(
+        &loopback_web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "p",
+            "button_id": "app-btn"
+        }),
+    )
+    .unwrap_err();
+    assert!(app_err.contains("cannot be run remotely"), "{app_err}");
+
+    let responder = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            let inv = next(&plugin_rx, notice::ACTION_INVOKE);
+            let id = inv["id"].as_u64().unwrap();
+            let err = call(
+                &plugin,
+                method::UI_CONFIRM,
+                json!({ "invocation": id, "title": "Confirm?" }),
+            )
+            .unwrap_err();
+            assert!(err.contains("not supported from the web client"), "{err}");
+            call(
+                &plugin,
+                method::ACTIONS_RESULT,
+                json!({ "id": id, "result": { "ok": true } }),
+            )
+            .unwrap();
+        }
+    });
+
+    let res = call(
+        &loopback_web,
+        method::UI_PANEL_ACTION,
+        json!({
+            "plugin": plugin_tag,
+            "panel_id": "p",
+            "button_id": "ui-btn"
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    responder.join().unwrap();
+
+    std::thread::sleep(Duration::from_millis(150));
+    let leaked: Vec<_> = desktop_rx
+        .try_iter()
+        .filter(|(kind, _)| matches!(kind.as_str(), "Ui" | "ui.request" | "action.invoke"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+#[test]
+fn plugin_blocks_tailnet_auth_and_lifecycle() {
+    use thurm_proto::tailnet::write_ingress;
+    let env = Env::new("blocks-tailnet");
+    let _d = env.start();
+    let (plugin, plugin_rx) = app_client(&env);
+    let (ui, ui_rx) = app_client(&env);
+    let tailnet = {
+        let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+        let mut s = stream.try_clone().unwrap();
+        write_ingress(
+            &mut s,
+            &Principal {
+                kind: PrincipalKind::Tailscale,
+                display: "alice@example.com".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Client::from_stream(stream, "tailnet-remote", false, &[CAP_EXT], |_| {}, || {}).unwrap()
+    };
+
+    // Tailnet read-only allowed.
+    assert!(call(&tailnet, method::BLOCKS_TYPES, json!({})).is_ok());
+    assert!(call(&tailnet, method::BLOCKS_LIST, json!({})).is_ok());
+
+    // All block mutations denied over tailnet (fail closed).
+    for (m, p) in [
+        (method::BLOCKS_DEFINE, json!({ "id": "b", "title": "B" })),
+        (method::BLOCKS_UNDEFINE, json!({ "id": "b" })),
+        (method::BLOCKS_OPEN, json!({ "kind": "b" })),
+        (method::BLOCKS_CLOSE, json!({ "id": "blk-1" })),
+        (method::BLOCKS_RENDER, json!({ "id": "blk-1", "nodes": [] })),
+        (method::BLOCKS_EVENT, json!({ "id": "blk-1", "kind": "button", "control_id": "x" })),
+        (method::BLOCKS_KEY, json!({ "id": "blk-1", "key": "Enter" })),
+        (method::BLOCKS_STATE_SAVE, json!({ "id": "blk-1", "state": {} })),
+    ] {
+        let err = call(&tailnet, m, p).unwrap_err();
+        assert!(err.contains("tailnet") || err.contains("machine"), "{m}: {err}");
+    }
+
+    // Local plugin defines a block type, UI opens it, plugin renders, event/key/save/close work.
+    call(&plugin, method::BLOCKS_DEFINE, json!({ "id": "overview", "title": "Overview" })).unwrap();
+    let _ = next(&ui_rx, notice::BLOCK_TYPES_CHANGED);
+
+    // Real tailnet mobile client negotiating CAP_MOBILE + CAP_MOBILE_EXT_UI over Hello can open,
+    // interact with, and close blocks; other desktop UI receives neutral metadata without open or
+    // placement hints.
+    let (mobile_ext, mobile_rx) = tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let remote_opened = call(
+        &mobile_ext,
+        method::BLOCKS_OPEN,
+        json!({ "kind": "overview", "id": "blk-remote", "split": "right" }),
+    )
+    .unwrap();
+    assert_eq!(remote_opened["id"], "blk-remote");
+    let remote_init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);
+    assert_eq!(remote_init["id"], "blk-remote");
+    let desktop_upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(desktop_upd["id"], "blk-remote");
+    assert!(
+        desktop_upd.get("open").is_none()
+            && desktop_upd.get("split").is_none()
+            && desktop_upd.get("background").is_none(),
+        "desktop UI must receive neutral metadata on remote open: {desktop_upd}"
+    );
+    let mobile_upd = next(&mobile_rx, notice::BLOCK_UPDATED);
+    assert_eq!(mobile_upd["id"], "blk-remote");
+    assert_eq!(mobile_upd["open"], true);
+    assert_eq!(mobile_upd["split"], "right");
+
+    call(
+        &mobile_ext,
+        method::BLOCKS_EVENT,
+        json!({ "id": "blk-remote", "kind": "button", "control_id": "tap" }),
+    )
+    .unwrap();
+    let remote_ev = next(&plugin_rx, notice::BLOCK_INVOKE_EVENT);
+    assert_eq!(remote_ev["id"], "blk-remote");
+    assert_eq!(remote_ev["event"]["control_id"], "tap");
+
+    call(
+        &mobile_ext,
+        method::BLOCKS_KEY,
+        json!({ "id": "blk-remote", "key": "Enter" }),
+    )
+    .unwrap();
+    let remote_k = next(&plugin_rx, notice::BLOCK_INVOKE_KEY);
+    assert_eq!(remote_k["id"], "blk-remote");
+    assert_eq!(remote_k["key"], "Enter");
+
+    call(&mobile_ext, method::BLOCKS_CLOSE, json!({ "id": "blk-remote" })).unwrap();
+    let remote_close = next(&plugin_rx, notice::BLOCK_INVOKE_CLOSE);
+    assert_eq!(remote_close["id"], "blk-remote");
+    let _ = next(&ui_rx, notice::BLOCK_CLOSED);
+
+    let opened = call(&ui, method::BLOCKS_OPEN, json!({ "kind": "overview", "id": "blk-1" })).unwrap();
+    assert_eq!(opened["id"], "blk-1");
+    let init = next(&plugin_rx, notice::BLOCK_INVOKE_INIT);
+    assert_eq!(init["id"], "blk-1");
+    let opened_upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(opened_upd["title"], "Overview");
+
+    call(
+        &plugin,
+        method::BLOCKS_RENDER,
+        json!({
+            "id": "blk-1",
+            "title": "Live Overview",
+            "nodes": [{ "kind": "badge", "text": "ok", "tone": "success" }],
+        }),
+    )
+    .unwrap();
+    let upd = next(&ui_rx, notice::BLOCK_UPDATED);
+    assert_eq!(upd["title"], "Live Overview");
+    assert_eq!(
+        upd["nodes"],
+        json!([{ "kind": "badge", "text": "ok", "tone": "success" }])
+    );
+
+    // Non-owner cannot render or save state.
+    assert!(call(&ui, method::BLOCKS_RENDER, json!({ "id": "blk-1", "nodes": [] })).is_err());
+    assert!(call(&ui, method::BLOCKS_STATE_SAVE, json!({ "id": "blk-1", "state": {} })).is_err());
+
+    call(&ui, method::BLOCKS_EVENT, json!({ "id": "blk-1", "kind": "button", "control_id": "go" })).unwrap();
+    let ev = next(&plugin_rx, notice::BLOCK_INVOKE_EVENT);
+    assert_eq!(ev["event"]["control_id"], "go");
+
+    call(&ui, method::BLOCKS_KEY, json!({ "id": "blk-1", "key": "j" })).unwrap();
+    let k = next(&plugin_rx, notice::BLOCK_INVOKE_KEY);
+    assert_eq!(k["key"], "j");
+
+    call(&plugin, method::BLOCKS_STATE_SAVE, json!({ "id": "blk-1", "state": { "n": 42 } })).unwrap();
+    call(&ui, method::BLOCKS_CLOSE, json!({ "id": "blk-1" })).unwrap();
+    let _ = next(&plugin_rx, notice::BLOCK_INVOKE_CLOSE);
+    let _ = next(&ui_rx, notice::BLOCK_CLOSED);
+    assert_eq!(call(&ui, method::BLOCKS_LIST, json!({})).unwrap().as_array().unwrap().len(), 0);
+
+    // Managed tailnet mobile clients negotiating CAP_PLUGIN_BLOCK_LAYOUT preserve plugin-only
+    // tabs, mixed pane + plugin_block splits, and floating plugin blocks on GetLayoutVersioned,
+    // while clients without it still receive the projected layout without plugin_block surfaces.
+    let desktop_layout = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "desktop-layout",
+            ui: true,
+        },
+        &[CAP_EXT, CAP_EXT_UI, CAP_PLUGIN_BLOCK_LAYOUT],
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    let pane = create(&desktop_layout, &env.dir);
+    let layout_json = json!({
+        "windows": [{
+            "tabs": [
+                {
+                    "title": "Plugin Only",
+                    "root": {
+                        "type": "plugin_block",
+                        "id": "blk-tab",
+                        "plugin": "plugin:demo",
+                        "kind": "overview",
+                        "title": "Overview",
+                    },
+                    "focused": 0,
+                    "focused_plugin_block": "blk-tab",
+                    "zoomed_plugin_block": "blk-tab",
+                },
+                {
+                    "title": "Mixed",
+                    "root": {
+                        "type": "split",
+                        "dir": "right",
+                        "ratio": 0.5,
+                        "first": { "type": "pane", "id": pane },
+                        "second": {
+                            "type": "plugin_block",
+                            "id": "blk-split",
+                            "plugin": "plugin:demo",
+                            "kind": "overview",
+                            "title": "Split Block",
+                        },
+                    },
+                    "focused": pane,
+                    "floating_plugin_blocks": [{
+                        "id": "blk-float",
+                        "plugin": "plugin:demo",
+                        "kind": "overview",
+                        "title": "Floating Block",
+                        "frame": [0.1, 0.2, 0.4, 0.4],
+                    }],
+                },
+            ],
+        }],
+    })
+    .to_string();
+    desktop_layout
+        .request(Request::SetLayout { json: layout_json })
+        .unwrap();
+
+    let (mobile_with_blocks, _) =
+        tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI, CAP_PLUGIN_BLOCK_LAYOUT]);
+    let Response::LayoutVersioned {
+        json: Some(with_blocks_json),
+        rev: with_blocks_rev,
+    } = mobile_with_blocks
+        .request(Request::GetLayoutVersioned)
+        .unwrap()
+    else {
+        panic!("expected LayoutVersioned with layout JSON");
+    };
+    assert!(with_blocks_rev >= 1);
+    let with_blocks: Layout = serde_json::from_str(&with_blocks_json).unwrap();
+    assert_eq!(with_blocks.windows.len(), 1);
+    let tabs = &with_blocks.windows[0].tabs;
+    assert_eq!(tabs.len(), 2);
+    assert!(matches!(
+        &tabs[0].root,
+        LayoutNode::PluginBlock { id, plugin, kind, .. }
+            if id == "blk-tab" && plugin == "plugin:demo" && kind == "overview"
+    ));
+    assert_eq!(tabs[0].focused_plugin_block.as_deref(), Some("blk-tab"));
+    assert_eq!(tabs[0].zoomed_plugin_block.as_deref(), Some("blk-tab"));
+    assert!(matches!(
+        &tabs[1].root,
+        LayoutNode::Split { first, second, .. }
+            if matches!(first.as_ref(), LayoutNode::Pane { id, .. } if *id == pane)
+                && matches!(
+                    second.as_ref(),
+                    LayoutNode::PluginBlock { id, plugin, kind, .. }
+                        if id == "blk-split" && plugin == "plugin:demo" && kind == "overview"
+                )
+    ));
+    assert_eq!(tabs[1].floating_plugin_blocks.len(), 1);
+    assert_eq!(tabs[1].floating_plugin_blocks[0].id, "blk-float");
+
+    let Response::LayoutVersioned {
+        json: Some(without_blocks_json),
+        rev: without_blocks_rev,
+    } = mobile_ext.request(Request::GetLayoutVersioned).unwrap()
+    else {
+        panic!("expected projected LayoutVersioned with layout JSON");
+    };
+    assert_eq!(without_blocks_rev, with_blocks_rev);
+    assert!(
+        !without_blocks_json.contains("plugin_block"),
+        "client without CAP_PLUGIN_BLOCK_LAYOUT must not receive plugin_block surfaces: {without_blocks_json}"
+    );
+    let without_blocks: Layout = serde_json::from_str(&without_blocks_json).unwrap();
+    assert_eq!(without_blocks.windows.len(), 1);
+    assert_eq!(without_blocks.windows[0].tabs.len(), 1);
+    assert!(matches!(
+        &without_blocks.windows[0].tabs[0].root,
+        LayoutNode::Pane { id, .. } if *id == pane
+    ));
+    assert!(without_blocks.windows[0].tabs[0].floating_plugin_blocks.is_empty());
 }

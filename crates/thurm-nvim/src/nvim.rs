@@ -22,6 +22,8 @@ pub enum Message {
     Request {
         id: u32,
         method: String,
+        #[cfg_attr(not(test), expect(dead_code))]
+        params: Vec<Value>,
     },
 }
 
@@ -85,6 +87,7 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Option<Message>> {
         {
             return Ok(None);
         }
+        Err(rmpv::decode::Error::InvalidMarkerRead(e)) => return Err(e),
         Err(e) => return Err(io::Error::other(e)),
     };
     parse(value).map(Some)
@@ -117,10 +120,17 @@ fn parse(value: Value) -> io::Result<Message> {
             let method = parts[1].as_str().ok_or_else(bad)?.to_owned();
             Ok(Message::Notification { method, params })
         }
-        Some(0) if parts.len() == 4 => Ok(Message::Request {
-            id: parts[1].as_u64().ok_or_else(bad)? as u32,
-            method: parts[2].as_str().unwrap_or("").to_owned(),
-        }),
+        Some(0) if parts.len() == 4 => {
+            let params = match parts.pop() {
+                Some(Value::Array(p)) => p,
+                _ => Vec::new(),
+            };
+            Ok(Message::Request {
+                id: parts[1].as_u64().ok_or_else(bad)? as u32,
+                method: parts[2].as_str().unwrap_or("").to_owned(),
+                params,
+            })
+        }
         _ => Err(bad()),
     }
 }
@@ -189,6 +199,18 @@ mod tests {
             panic!()
         };
         assert_eq!((method.as_str(), params.len()), ("redraw", 1));
+
+        let Message::Request { id, method, params } = roundtrip(Value::Array(vec![
+            0.into(),
+            9.into(),
+            "nvim_exec_lua".into(),
+            Value::Array(vec!["return 1".into(), Value::Array(vec!["arg".into()])]),
+        ])) else {
+            panic!()
+        };
+        assert_eq!(id, 9);
+        assert_eq!(method, "nvim_exec_lua");
+        assert_eq!(params.len(), 2);
 
         assert!(read_message(&mut &[][..]).unwrap().is_none());
     }

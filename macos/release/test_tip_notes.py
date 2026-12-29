@@ -93,6 +93,27 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(len(entries), tip_notes.MAX_ENTRIES + 1)
         self.assertIn("[7 more](https://github.com/owner/thurm/compare/", entries[-1])
 
+    def test_managed_chat_removal_warning_persists_across_migration_window_tips(self):
+        # Transition Tip containing the revert commit includes the export warning.
+        git(self.dir, "commit", "-q", "--allow-empty", "-m",
+            "revert(chat): remove parallel managed chat stack (#723)")
+        transition = git(self.dir, "rev-parse", "HEAD")
+        self.head = transition
+        transition_notes = self.notes(self.previous)
+        self.assertIn("Upgrading from a managed-chat build", transition_notes)
+        self.assertIn("thurm chat list", transition_notes)
+        self.assertIn("thurm --json chat page THREAD --after SEQ", transition_notes)
+        self.assertIn("https://docs.thurm.rs/agents/#upgrading-from-managed-chat", transition_notes)
+
+        # Subsequent Tips after `--since` already includes the removal still keep the warning so
+        # users who skipped the transition Tip see export instructions before upgrading.
+        git(self.dir, "commit", "-q", "--allow-empty", "-m", "feat: later change")
+        self.head = git(self.dir, "rev-parse", "HEAD")
+        after_notes = self.notes(transition)
+        self.assertIn("Upgrading from a managed-chat build", after_notes)
+        self.assertIn("https://docs.thurm.rs/agents/#upgrading-from-managed-chat", after_notes)
+        self.assertIn("later change", after_notes)
+
 
 if __name__ == "__main__":
     unittest.main()

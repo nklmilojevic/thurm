@@ -24,15 +24,29 @@ open macos/build/Thurm.app
 `build.sh`:
 
 1. runs `cargo build --release -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim
-   --target aarch64-apple-darwin` (`libthurm_ffi.a`, `thurmd`, `thurm`, `thurm-nvim`).
-   `SKIP_RUST=1` reuses existing artifacts;
+   --target aarch64-apple-darwin` (`libthurm_ffi.a`, `thurmd`, `thurm`, `thurm-nvim`) and
+   writes the SHA-256 of `crates/thurm-ffi/include/thurm.h` to `libthurm_ffi.a.header-sha256`.
+   `SKIP_RUST=1` reuses existing artifacts only when that checksum matches the current `thurm.h`
+   (rebuild without `SKIP_RUST` after any FFI header change);
 2. copies `thurm.h` into `Sources/CThurm/include/` (a copy, not a symlink, so SwiftPM sees it);
 3. runs `swift build -c release --arch arm64` (SwiftPM fetches Sparkle);
 4. assembles `macos/build/Thurm.app`: `Contents/MacOS/Thurm`,
    `Contents/Helpers/{Thurm Daemon.app,thurm,thurm-nvim}`,
    `Contents/Frameworks/Sparkle.framework`, resources, and `Info.plist` with the version,
    build number and (release builds only) the update feed;
-5. signs the bundle: ad hoc, or with `THURM_SIGN_IDENTITY` (inside out, hardened runtime).
+5. signs the bundle (inside out, hardened runtime): uses `THURM_SIGN_IDENTITY` or
+   `macos/.sign-identity` (gitignored) when set; otherwise local non-CI builds auto-detect a
+   single valid *Developer ID Application* or *Apple Development* certificate from your keychain
+   so macOS privacy grants (Downloads, Automation, etc.) survive rebuilds. Falls back to ad hoc
+   when no matching certificate (or more than one) is found, or when `THURM_SIGN_IDENTITY=-` is
+   set. Without an Apple Developer certificate, you can create a self-signed Code Signing
+   certificate in Keychain Access and put its name in `macos/.sign-identity`.
+
+For a local install, run `./macos/build.sh --install`. The script uses Xcode’s
+macOS SDK and linker even inside `nix develop`. It builds Swift in a temporary
+directory so cleaning `macos/.build` during installation leaves the build intact.
+The directory is removed on exit. Ordinary and distribution builds keep using
+`macos/.build`.
 
 To work on the Swift code, build once with the script, then open `macos/Package.swift` in
 Xcode or run `swift build` in `macos/` (set `THURM_LIB_DIR` if the Rust library lives somewhere

@@ -21,12 +21,13 @@ use parking_lot::{Condvar, Mutex};
 use thurm_mosh::bootstrap::{self, BootstrapError};
 use thurm_mosh::{MoshEvent, MoshSession, Status};
 use thurm_proto::{
-    CAP_ACTIVE_SIZE, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW, PaneId, PaneInfo, PaneSize,
-    ProgramMatch, Request, Response, ServerMessage, codec,
+    CAP_ACTIVE_SIZE, CAP_IDEMPOTENCY, CAP_PANE_UID, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW,
+    PaneId, PaneIdentity, PaneInfo, PaneSize, ProgramMatch, Request, Response, ServerMessage,
+    codec, validate_idempotency_key,
 };
 pub use thurm_ssh::{
-    AuthCallback, AuthOptions, CancelToken, DirectAuth, PromptItem, PromptKind, PromptOutcome,
-    PromptRequest, SecretBytes, SecretString,
+    AuthCallback, AuthOptions, CancelToken, DirectAuth, HostKeyProbe, PromptItem, PromptKind,
+    PromptOutcome, PromptRequest, SecretBytes, SecretString,
 };
 use thurm_ssh::{
     DeviceKey, Session, SessionError, Shell, ShellEvent, Target,
@@ -58,6 +59,12 @@ pub struct DirectTarget {
     /// `Some(false)` disables SSH transport compression).
     #[serde(default)]
     pub ssh_compression: Option<bool>,
+    /// Optional in-app userspace WireGuard tunnel configuration carrying SSH and Mosh traffic.
+    /// When set, all TCP (SSH) and UDP (Mosh) dials go strictly through `WgTunnel`
+    /// (`WgTunnel::connect_tcp` / `WgTunnel::connect_udp`) and OS DNS / raw OS UDP are disabled
+    /// so traffic never leaks outside the WireGuard tunnel.
+    #[serde(default)]
+    pub wireguard: Option<thurm_remote::wireguard::WireGuardSpec>,
 }
 
 /// How new shells reach the host.
@@ -78,6 +85,8 @@ pub enum DirectError {
     UnknownHostKey(String),
     /// The host showed this key, not a trusted one.
     HostKeyChanged(String),
+    /// The host only presented unsupported host key algorithms (e.g. RSA).
+    UnsupportedHostKey(String),
     /// The host presented an OpenSSH host certificate, which is not supported.
     UnsupportedHostCertificate,
     /// The host does not accept the device's key.
@@ -94,6 +103,10 @@ pub enum DirectError {
     UnsupportedKey(String),
     /// The imported private key is malformed.
     InvalidKey(String),
+    /// The local SSH agent socket failed safety checks.
+    UnsafeAgentSocket(String),
+    /// The local SSH agent socket could not be reached or read.
+    AgentUnavailable(String),
     /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
     TailscaleCheckRequired(String),
     /// Authentication was cancelled before completing.
@@ -113,6 +126,7 @@ impl std::fmt::Display for DirectError {
                     "the host's key changed to {k}; it may have been reinstalled"
                 )
             }
+            DirectError::UnsupportedHostKey(m) => f.write_str(m),
             DirectError::UnsupportedHostCertificate => f.write_str(
                 "the host presented an OpenSSH host certificate, which is not supported",
             ),
@@ -127,7 +141,10 @@ impl std::fmt::Display for DirectError {
                 f.write_str("private key is encrypted and requires a passphrase")
             }
             DirectError::BadPassphrase => f.write_str("incorrect private key passphrase"),
-            DirectError::UnsupportedKey(m) | DirectError::InvalidKey(m) => f.write_str(m),
+            DirectError::UnsupportedKey(m)
+            | DirectError::InvalidKey(m)
+            | DirectError::UnsafeAgentSocket(m)
+            | DirectError::AgentUnavailable(m) => f.write_str(m),
             DirectError::TailscaleCheckRequired(url) => {
                 write!(f, "tailscale ssh approval required: {url}")
             }
@@ -144,6 +161,7 @@ impl From<SessionError> for DirectError {
         match e {
             SessionError::UnknownHostKey(k) => DirectError::UnknownHostKey(k),
             SessionError::HostKeyChanged(k) => DirectError::HostKeyChanged(k),
+            SessionError::UnsupportedHostKey(m) => DirectError::UnsupportedHostKey(m),
             SessionError::UnsupportedHostCertificate => DirectError::UnsupportedHostCertificate,
             SessionError::KeyRejected => DirectError::KeyRejected,
             SessionError::PasswordRejected => DirectError::PasswordRejected,
@@ -152,6 +170,8 @@ impl From<SessionError> for DirectError {
             SessionError::BadPassphrase => DirectError::BadPassphrase,
             SessionError::UnsupportedKey(m) => DirectError::UnsupportedKey(m),
             SessionError::InvalidKey(m) => DirectError::InvalidKey(m),
+            SessionError::UnsafeAgentSocket(m) => DirectError::UnsafeAgentSocket(m),
+            SessionError::AgentUnavailable(m) => DirectError::AgentUnavailable(m),
             SessionError::TailscaleCheckRequired(url) => DirectError::TailscaleCheckRequired(url),
             SessionError::AuthCancelled => DirectError::AuthCancelled,
             SessionError::AuthFailed(m) => DirectError::AuthFailed(m),
@@ -207,110 +227,266 @@ impl Drop for Direct {
 type WakeResolver =
     dyn Fn(&str, u16) -> Result<Vec<SocketAddr>, DirectError> + Send + Sync + 'static;
 
-fn spawn_wake_lookup_locked(
+enum WakeAction {
+    Dns {
+        resolve: Arc<WakeResolver>,
+        timeout: Duration,
+    },
+    WgRebind {
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        timeout: Duration,
+    },
+    WgReconnect {
+        spec: thurm_remote::wireguard::WireGuardSpec,
+        old_tunnel: Option<Arc<thurm_wg::WgTunnel>>,
+        timeout: Duration,
+    },
+}
+
+fn spawn_wake_action_locked(
     dns: &mut WakeDnsState,
     inner: &Arc<Inner>,
     my_gen: u64,
-    resolve: Arc<WakeResolver>,
-    timeout: Duration,
+    action: WakeAction,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let Some(rt) = inner.mosh_rt.as_ref() else {
+    let Some(rt) = inner.mosh_rt.lock().as_ref().map(|r| r.handle().clone()) else {
         dns.in_flight = dns.in_flight.saturating_sub(1);
         return None;
     };
     if let Some(prev) = dns.active_task.take() {
         prev.abort();
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let blocking_inner = Arc::clone(inner);
-    let blocking_resolve = Arc::clone(&resolve);
-    rt.spawn_blocking(move || {
-        struct SlotGuard(Arc<Inner>);
-        impl Drop for SlotGuard {
-            fn drop(&mut self) {
-                let mut dns = self.0.wake_dns.lock();
-                dns.in_flight = dns.in_flight.saturating_sub(1);
-                if self.0.closed.load(Ordering::SeqCst) {
-                    dns.pending_resolve = None;
+
+    struct SlotGuard(Arc<Inner>);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            let mut dns = self.0.wake_dns.lock();
+            dns.in_flight = dns.in_flight.saturating_sub(1);
+            if self.0.closed.load(Ordering::SeqCst) {
+                dns.pending_action = None;
+                return;
+            }
+            if dns.latest_gen > dns.started_gen
+                && dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT
+                && let Some(next_action) = dns.pending_action.take()
+            {
+                dns.in_flight += 1;
+                let next_gen = dns.latest_gen;
+                dns.started_gen = next_gen;
+                let _ = spawn_wake_action_locked(&mut dns, &self.0, next_gen, next_action);
+            }
+        }
+    }
+
+    let handle = match action {
+        WakeAction::Dns { resolve, timeout } => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocking_inner = Arc::clone(inner);
+            rt.spawn_blocking(move || {
+                let _slot = SlotGuard(Arc::clone(&blocking_inner));
+                if blocking_inner.closed.load(Ordering::SeqCst) {
                     return;
                 }
-                if dns.latest_gen > dns.started_gen
-                    && dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT
-                    && let Some((next_resolve, next_timeout)) = dns.pending_resolve.take()
-                {
-                    dns.in_flight += 1;
-                    let next_gen = dns.latest_gen;
-                    dns.started_gen = next_gen;
-                    let _ = spawn_wake_lookup_locked(
-                        &mut dns,
-                        &self.0,
-                        next_gen,
-                        next_resolve,
-                        next_timeout,
-                    );
-                }
-            }
-        }
-        let _slot = SlotGuard(Arc::clone(&blocking_inner));
-        if blocking_inner.closed.load(Ordering::SeqCst) {
-            return;
-        }
-        let res = blocking_resolve(&blocking_inner.target.host, blocking_inner.target.port);
-        let _ = tx.send(res);
-    });
-    let waiter_inner = Arc::clone(inner);
-    let handle = rt.spawn(async move {
-        if let Ok(Ok(Ok(addrs))) = tokio::time::timeout(timeout, rx).await {
-            let current = {
-                let mut dns = waiter_inner.wake_dns.lock();
-                if dns.latest_gen == my_gen {
-                    dns.active_task = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if current && !waiter_inner.closed.load(Ordering::SeqCst) {
-                let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
-                for pane in panes {
-                    if let Backend::Mosh { session, .. } = &pane.lock().backend {
-                        let actual_ip = session.peer_ip();
-                        if let Some(ip) =
-                            pick_wake_ip(actual_ip, &addrs).filter(|&ip| ip != actual_ip)
-                        {
-                            // A newer wake (the network changed again) may have registered
-                            // since this lookup was judged current; its address wins. The
-                            // generation is rechecked and the nonblocking retarget queued under
-                            // `wake_dns`, which `wake_with` holds to register a generation, so
-                            // the two cannot interleave. Lock order: pane, then `wake_dns`.
-                            let dns = waiter_inner.wake_dns.lock();
-                            if dns.latest_gen != my_gen
-                                || waiter_inner.closed.load(Ordering::SeqCst)
-                            {
-                                return;
+                let res = resolve(&blocking_inner.target.host, blocking_inner.target.port);
+                let _ = tx.send(res);
+            });
+            let waiter_inner = Arc::clone(inner);
+            rt.spawn(async move {
+                if let Ok(Ok(Ok(addrs))) = tokio::time::timeout(timeout, rx).await {
+                    let current = {
+                        let mut dns = waiter_inner.wake_dns.lock();
+                        if dns.latest_gen == my_gen {
+                            dns.active_task = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current && !waiter_inner.closed.load(Ordering::SeqCst) {
+                        let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
+                        for pane in panes {
+                            if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                                let actual_ip = session.peer_ip();
+                                if let Some(ip) =
+                                    pick_wake_ip(actual_ip, &addrs).filter(|&ip| ip != actual_ip)
+                                {
+                                    // A newer wake (the network changed again) may have registered
+                                    // since this lookup was judged current; its address wins. The
+                                    // generation is rechecked and the nonblocking retarget queued
+                                    // under `wake_dns`, which `wake_with` holds to register a
+                                    // generation, so the two cannot interleave. Lock order: pane,
+                                    // then `wake_dns`.
+                                    let dns = waiter_inner.wake_dns.lock();
+                                    if dns.latest_gen != my_gen
+                                        || waiter_inner.closed.load(Ordering::SeqCst)
+                                    {
+                                        return;
+                                    }
+                                    session.wake_at(ip);
+                                }
                             }
-                            session.wake_at(ip);
                         }
                     }
+                } else {
+                    let mut dns = waiter_inner.wake_dns.lock();
+                    if dns.latest_gen == my_gen {
+                        dns.active_task = None;
+                    }
                 }
-            }
-        } else {
-            let mut dns = waiter_inner.wake_dns.lock();
-            if dns.latest_gen == my_gen {
-                dns.active_task = None;
-            }
+            })
         }
-    });
+        WakeAction::WgRebind { tunnel, timeout } => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocking_inner = Arc::clone(inner);
+            rt.spawn_blocking(move || {
+                let _slot = SlotGuard(Arc::clone(&blocking_inner));
+                if blocking_inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let res = tunnel.rebind();
+                let _ = tx.send(res);
+            });
+            let waiter_inner = Arc::clone(inner);
+            rt.spawn(async move {
+                if let Ok(Ok(Ok(()))) = tokio::time::timeout(timeout, rx).await {
+                    let current = {
+                        let mut dns = waiter_inner.wake_dns.lock();
+                        if dns.latest_gen == my_gen {
+                            dns.active_task = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current && !waiter_inner.closed.load(Ordering::SeqCst) {
+                        let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
+                        for pane in panes {
+                            if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                                let dns = waiter_inner.wake_dns.lock();
+                                if dns.latest_gen != my_gen
+                                    || waiter_inner.closed.load(Ordering::SeqCst)
+                                {
+                                    return;
+                                }
+                                session.wake();
+                            }
+                        }
+                    }
+                } else {
+                    let mut dns = waiter_inner.wake_dns.lock();
+                    if dns.latest_gen == my_gen {
+                        dns.active_task = None;
+                    }
+                }
+            })
+        }
+        WakeAction::WgReconnect {
+            spec,
+            old_tunnel,
+            timeout,
+        } => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocking_inner = Arc::clone(inner);
+            rt.spawn_blocking(move || {
+                let _slot = SlotGuard(Arc::clone(&blocking_inner));
+                if blocking_inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let res = spec.resolve().map_err(DirectError::Failed).and_then(|cfg| {
+                    let key = spec.pool_key(&cfg);
+                    if let Some(old) = old_tunnel.as_ref() {
+                        thurm_remote::wireguard::WgPool::shared().invalidate_if_same(&key, old);
+                    }
+                    thurm_remote::wireguard::WgPool::shared()
+                        .get_or_connect(&key, cfg)
+                        .map_err(|e| DirectError::Failed(e.to_string()))
+                });
+                let _ = tx.send(res);
+            });
+            let waiter_inner = Arc::clone(inner);
+            rt.spawn(async move {
+                if let Ok(Ok(Ok(new_tunnel))) = tokio::time::timeout(timeout, rx).await {
+                    let current = {
+                        let mut dns = waiter_inner.wake_dns.lock();
+                        if dns.latest_gen == my_gen && !waiter_inner.closed.load(Ordering::SeqCst) {
+                            dns.active_task = None;
+                            *waiter_inner.wg_tunnel.lock() = Some(Arc::clone(&new_tunnel));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current {
+                        let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
+                        for pane in panes {
+                            if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                                let dns = waiter_inner.wake_dns.lock();
+                                if dns.latest_gen != my_gen
+                                    || waiter_inner.closed.load(Ordering::SeqCst)
+                                {
+                                    return;
+                                }
+                                session.wake_wg(Arc::clone(&new_tunnel));
+                            }
+                        }
+                    }
+                } else {
+                    let mut dns = waiter_inner.wake_dns.lock();
+                    if dns.latest_gen == my_gen {
+                        dns.active_task = None;
+                    }
+                }
+            })
+        }
+    };
     dns.active_task = Some(handle.abort_handle());
     Some(handle)
 }
 
 impl Direct {
+    /// Cancels in-flight work, closes the internal socket, and waits up to `timeout` (shared
+    /// across creating-pane settle, remote `kill`, SSH disconnect, and Mosh close flush) so
+    /// teardown is bounded for callers like `@MainActor` exit paths.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+        {
+            let mut dl = self.inner.shutdown_deadline.lock();
+            *dl = Some(match *dl {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+        }
+        self.inner.cancel();
+        self.inner.created.notify_all();
+        if self.inner.has_server_thread.load(Ordering::Acquire) {
+            let mut done = self.inner.shutdown_done.lock();
+            while !*done {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if self.inner.shutdown_cv.wait_until(&mut done, deadline).timed_out() {
+                    break;
+                }
+            }
+        } else {
+            self.inner.shutdown();
+        }
+        if let Some(rt) = self.inner.mosh_rt.lock().take() {
+            while rt.metrics().num_alive_tasks() > 0 && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(20)));
+            }
+            rt.shutdown_background();
+        }
+    }
+
     /// Every mosh session moves to a new socket at once (the network changed, or the app came
     /// back from the background). Existing sessions wake immediately so a stalled or failing DNS
     /// lookup never delays UDP recovery; for hostnames, a deadline-bounded, generation-gated
     /// lookup runs on the background runtime so a newer network's wake supersedes a previous
     /// network's stalled lookup without waiting, while concurrency remains strictly bounded.
+    /// For WireGuard connections, OS DNS for `target.host` is never performed; instead `WgTunnel`
+    /// rebinds or reconnects off the 1-worker runtime and retargets mosh sessions over the tunnel.
     pub fn wake(&self) {
         let _ = self.wake_with(Arc::new(resolve_addrs), WAKE_DNS_TIMEOUT);
     }
@@ -320,8 +496,56 @@ impl Direct {
         resolve: Arc<WakeResolver>,
         timeout: Duration,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if self.inner.fd_backed {
+        if self.inner.fd_backed || self.inner.closed.load(Ordering::SeqCst) {
             return None;
+        }
+        if self.inner.has_wireguard() {
+            let action = if self.inner.wg_explicit {
+                self.inner
+                    .wg_tunnel
+                    .lock()
+                    .clone()
+                    .map(|tunnel| WakeAction::WgRebind { tunnel, timeout })
+            } else {
+                let old_tunnel = self.inner.wg_tunnel.lock().clone();
+                self.inner
+                    .target
+                    .wireguard
+                    .clone()
+                    .map(|spec| WakeAction::WgReconnect {
+                        spec,
+                        old_tunnel,
+                        timeout,
+                    })
+            };
+            let my_gen = action.is_some().then(|| {
+                let mut dns = self.inner.wake_dns.lock();
+                dns.latest_gen = dns.latest_gen.saturating_add(1);
+                dns.latest_gen
+            });
+            let panes: Vec<_> = self.inner.panes.lock().values().cloned().collect();
+            for pane in panes {
+                if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                    session.wake();
+                }
+            }
+            let (my_gen, action) = (my_gen?, action?);
+            let mut dns = self.inner.wake_dns.lock();
+            if dns.latest_gen != my_gen || self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            if dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT {
+                dns.in_flight += 1;
+                dns.started_gen = my_gen;
+                dns.pending_action = None;
+                return spawn_wake_action_locked(&mut dns, &self.inner, my_gen, action);
+            } else {
+                if let Some(prev) = dns.active_task.take() {
+                    prev.abort();
+                }
+                dns.pending_action = Some(action);
+                return None;
+            }
         }
         let hostname = self.inner.target.host.parse::<IpAddr>().is_err()
             && !self.inner.closed.load(Ordering::SeqCst);
@@ -345,19 +569,96 @@ impl Direct {
             // A newer wake registered meanwhile and starts (or queues) its own lookup.
             return None;
         }
+        let action = WakeAction::Dns { resolve, timeout };
         if dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT {
             dns.in_flight += 1;
             dns.started_gen = my_gen;
-            dns.pending_resolve = None;
-            spawn_wake_lookup_locked(&mut dns, &self.inner, my_gen, resolve, timeout)
+            dns.pending_action = None;
+            spawn_wake_action_locked(&mut dns, &self.inner, my_gen, action)
         } else {
             if let Some(prev) = dns.active_task.take() {
                 prev.abort();
             }
-            dns.pending_resolve = Some((resolve, timeout));
+            dns.pending_action = Some(action);
             None
         }
     }
+}
+
+/// Probes `target`'s SSH host key during KEX without running userauth (supports Happy Eyeballs
+/// and `WireGuardSpec`).
+pub fn probe_host_key(
+    target: &DirectTarget,
+    cancel: Option<&CancelToken>,
+) -> Result<HostKeyProbe, DirectError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if let Some(spec) = &target.wireguard {
+        let t = Target {
+            host: target.host.clone(),
+            port: target.port,
+            user: target.user.clone(),
+            host_keys: Vec::new(),
+            socket: None,
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ssh_compression: target.ssh_compression,
+            wireguard: Some(spec.clone()),
+        };
+        return Session::probe_host_key(&t, CONNECT_TIMEOUT, cancel).map_err(Into::into);
+    }
+    let addrs = resolve_addrs(&target.host, target.port)?;
+    if addrs.is_empty() {
+        return Err(DirectError::Failed(format!("{}: no address", target.host)));
+    }
+    if addrs.len() == 1 {
+        let addr = addrs[0];
+        let t = Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: target.user.clone(),
+            host_keys: Vec::new(),
+            socket: None,
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ssh_compression: target.ssh_compression,
+            wireguard: None,
+        };
+        return Session::probe_host_key_addr(addr, &t, CONNECT_TIMEOUT, cancel).map_err(Into::into);
+    }
+    let won = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Some(tok) = cancel {
+        // Poll-bridge only until dials finish; individual dials also select on CancelToken.
+        if tok.is_cancelled() {
+            return Err(DirectError::AuthCancelled);
+        }
+    }
+    let gate = Arc::new(AuthGate::new_with_cancel(cancel_flag.clone()));
+    let target_cloned = target.clone();
+    let cancel_token = cancel.cloned();
+    race_candidates_with_cancel(
+        &target.host,
+        &addrs,
+        HAPPY_EYEBALLS_DELAY,
+        won,
+        gate,
+        Some(cancel_flag),
+        move |addr| {
+            let t = Target {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                user: target_cloned.user.clone(),
+                host_keys: Vec::new(),
+                socket: None,
+                allow_tailscale_ssh: target_cloned.allow_tailscale_ssh,
+                ssh_compression: target_cloned.ssh_compression,
+                wireguard: None,
+            };
+            Session::probe_host_key_addr(addr, &t, CONNECT_TIMEOUT, cancel_token.as_ref())
+        },
+        |_| {},
+    )
+    .map(|(probe, _)| probe)
 }
 
 /// Connects to `target` with the device key and serves it; returns the app's end of the socket.
@@ -385,8 +686,65 @@ pub fn serve_with_auth(
         return Err(DirectError::AuthCancelled);
     }
     prepare_direct_auth(&mut auth)?;
+    if target.wireguard.is_some() {
+        let session = connect_wg_spec_with_auth(&target, &auth, None, None)?;
+        let tunnel = session.wg_tunnel().cloned();
+        let ip = tunnel
+            .as_ref()
+            .map(|t| resolve_wg_target_ip(t, &target.host))
+            .transpose()?;
+        return serve_with_session(
+            target,
+            auth,
+            session,
+            ip,
+            false,
+            tunnel.map(|t| (t, false)),
+        );
+    }
     let (session, ip) = connect_with_auth(&target, &auth, None, None)?;
-    serve_with_session(target, auth, session, Some(ip), false)
+    serve_with_session(target, auth, session, Some(ip), false, None)
+}
+
+/// Connects to `target` strictly over an active userspace WireGuard `tunnel` and serves it.
+///
+/// Never dials raw OS TCP/DNS or raw OS UDP sockets: SSH runs over `WgTunnel::connect_tcp` and
+/// Mosh runs over `WgTunnel::connect_udp` (falling back to SSH over `tunnel` when `Mode::Mosh`
+/// receives no WG UDP response). Reconnects continue dialing through `tunnel`.
+pub fn serve_wg(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: DirectTarget,
+    key: Arc<dyn DeviceKey>,
+) -> Result<(UnixStream, Direct), DirectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    serve_wg_with_auth(tunnel, target, auth)
+}
+
+/// Like [`serve_wg`], with explicit [`DirectAuth`] (or [`AuthOptions`]).
+pub fn serve_wg_with_auth(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: DirectTarget,
+    auth: impl Into<DirectAuth>,
+) -> Result<(UnixStream, Direct), DirectError> {
+    let mut auth = auth.into();
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    prepare_direct_auth(&mut auth)?;
+    let ip = resolve_wg_target_ip(&tunnel, &target.host)?;
+    let session = connect_wg_with_auth(&tunnel, &target, &auth, None)?;
+    serve_with_session(
+        target,
+        auth,
+        session,
+        Some(ip),
+        false,
+        Some((tunnel, true)),
+    )
 }
 
 /// Connects to `target` over an already-connected stream socket `fd` and serves it.
@@ -416,6 +774,11 @@ pub fn serve_fd_with_auth(
     if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(DirectError::AuthCancelled);
     }
+    if target.wireguard.is_some() {
+        return Err(DirectError::Failed(
+            "wireguard cannot be combined with an fd connection".into(),
+        ));
+    }
     prepare_direct_auth(&mut auth)?;
     let ssh_target = Target {
         host: target.host.clone(),
@@ -425,6 +788,7 @@ pub fn serve_fd_with_auth(
         socket: None,
         allow_tailscale_ssh: target.allow_tailscale_ssh,
         ssh_compression: target.ssh_compression,
+        wireguard: None,
     };
     let ssh_compression = target.ssh_compression.unwrap_or(true);
     let session = Session::connect_direct_fd_with(
@@ -434,7 +798,7 @@ pub fn serve_fd_with_auth(
         CONNECT_TIMEOUT,
         ssh_compression,
     )?;
-    serve_with_session(target, auth, session, None, true)
+    serve_with_session(target, auth, session, None, true, None)
 }
 
 fn prepare_direct_auth(auth: &mut DirectAuth) -> Result<(), DirectError> {
@@ -462,12 +826,17 @@ fn serve_with_session(
     session: Session,
     ip: Option<IpAddr>,
     fd_backed: bool,
+    wg: Option<(Arc<thurm_wg::WgTunnel>, bool)>,
 ) -> Result<(UnixStream, Direct), DirectError> {
-    let (ours, theirs) =
-        UnixStream::pair().map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
+    let (ours, theirs) = thurm_config::unix_socket_pair()
+        .map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
     let reader = theirs
         .try_clone()
         .map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
+    let (wg_tunnel, wg_explicit) = match wg {
+        Some((t, explicit)) => (Some(t), explicit),
+        None => (None, false),
+    };
     let mosh_rt = if fd_backed {
         None
     } else {
@@ -484,6 +853,8 @@ fn serve_with_session(
         target,
         auth,
         fd_backed,
+        wg_tunnel: Mutex::new(wg_tunnel),
+        wg_explicit,
         session: Mutex::new(SessionSlot {
             current: Some(Arc::new(session)),
             session_id: 1,
@@ -494,12 +865,21 @@ fn serve_with_session(
         session_ready: Condvar::new(),
         panes: Mutex::new(HashMap::new()),
         next_pane: AtomicU64::new(1),
+        pane_uid: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         creating: Mutex::new(0),
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
-        mosh_rt,
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(true),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(mosh_rt),
     });
     let server = inner.clone();
     std::thread::Builder::new()
@@ -539,6 +919,35 @@ fn interleave_addrs(raw: Vec<SocketAddr>) -> Vec<SocketAddr> {
         }
     }
     out
+}
+
+fn resolve_wg_target_ip(tunnel: &thurm_wg::WgTunnel, host: &str) -> Result<IpAddr, DirectError> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let parsed = unbracketed.parse::<IpAddr>().map_err(|_| {
+        DirectError::Failed(format!(
+            "target host {host:?} must be an IPv4 or IPv6 literal when using WireGuard \
+             (OS DNS resolution is disabled inside the tunnel to prevent DNS leaks)"
+        ))
+    })?;
+    let ip = match parsed {
+        IpAddr::V4(_) => parsed,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(parsed),
+    };
+    let is_disallowed_special = match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
+    };
+    let cfg = tunnel.config();
+    if is_disallowed_special || !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
+        return Err(DirectError::Failed(
+            thurm_wg::WgError::AddressNotAllowed(ip).to_string(),
+        ));
+    }
+    Ok(ip)
 }
 
 fn resolve_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, DirectError> {
@@ -1081,6 +1490,88 @@ where
     Err(fatal.unwrap_or(last))
 }
 
+fn connect_wg_with_auth(
+    tunnel: &Arc<thurm_wg::WgTunnel>,
+    target: &DirectTarget,
+    auth: &DirectAuth,
+    cancel: Option<(Arc<AtomicBool>, Arc<CancelToken>)>,
+) -> Result<Session, DirectError> {
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if cancel.as_ref().is_some_and(|(f, _)| f.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
+    }
+    let ssh_compression = target.ssh_compression.unwrap_or(true);
+    let t = Target {
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        host_keys: target.host_keys.clone(),
+        socket: None,
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ssh_compression: target.ssh_compression,
+        wireguard: None,
+    };
+    let mut dial_auth = auth.clone();
+    if let Some((c, token)) = cancel {
+        if let Some(k) = dial_auth.base.device_key.take() {
+            dial_auth.base.device_key = Some(Arc::new(CancelKey {
+                inner: k,
+                cancel: c,
+            }));
+        }
+        dial_auth.base.cancel = Some(token);
+    }
+    Session::connect_direct_wg_with(
+        Arc::clone(tunnel),
+        &t,
+        dial_auth,
+        CONNECT_TIMEOUT,
+        ssh_compression,
+    )
+    .map_err(Into::into)
+}
+
+fn connect_wg_spec_with_auth(
+    target: &DirectTarget,
+    auth: &DirectAuth,
+    cancel: Option<Arc<AtomicBool>>,
+    cancel_token: Option<Arc<CancelToken>>,
+) -> Result<Session, DirectError> {
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
+    }
+    let ssh_compression = target.ssh_compression.unwrap_or(true);
+    let t = Target {
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        host_keys: target.host_keys.clone(),
+        socket: None,
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ssh_compression: target.ssh_compression,
+        wireguard: target.wireguard.clone(),
+    };
+    let mut dial_auth = auth.clone();
+    if let Some(c) = &cancel
+        && let Some(k) = dial_auth.base.device_key.take()
+    {
+        dial_auth.base.device_key = Some(Arc::new(CancelKey {
+            inner: k,
+            cancel: c.clone(),
+        }));
+    }
+    if let Some(token) = cancel_token {
+        dial_auth.base.cancel = Some(token);
+    }
+    Session::connect_direct_with(&t, dial_auth, CONNECT_TIMEOUT, ssh_compression)
+        .map_err(Into::into)
+}
+
 /// Connects over ssh by racing the host's resolved addresses (Happy Eyeballs). The winning
 /// address is kept: mosh-server listens on the address the ssh connection reached (`-s`), so
 /// mosh goes there.
@@ -1169,6 +1660,7 @@ fn connect_addrs_with_auth(
             socket: None,
             allow_tailscale_ssh: target.allow_tailscale_ssh,
             ssh_compression: target.ssh_compression,
+            wireguard: None,
         };
         let mut dial_auth = auth.clone();
         if let Some(c) = &cancel
@@ -1212,6 +1704,7 @@ fn connect_addrs_with_auth(
                 socket: None,
                 allow_tailscale_ssh: target.allow_tailscale_ssh,
                 ssh_compression: target.ssh_compression,
+                wireguard: None,
             };
             let mut dial_auth = auth.clone();
             let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
@@ -1319,8 +1812,29 @@ impl Backend {
     }
 }
 
+fn generate_pane_uid() -> String {
+    use std::io::Read as _;
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_err()
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+        let pid = std::process::id() as u128;
+        let mixed = now ^ (seq.rotate_left(41)) ^ (pid << 96);
+        bytes = mixed.to_be_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct Pane {
     id: PaneId,
+    uid: String,
     term: Terminal,
     backend: Backend,
     subscribed: bool,
@@ -1348,6 +1862,15 @@ impl Pane {
             ..Default::default()
         }
     }
+
+    fn identity(&self, fallback_title: &str) -> PaneIdentity {
+        let shell_title = self
+            .term
+            .title()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        PaneIdentity::from_info(self.info(fallback_title), shell_title, self.uid.clone())
+    }
 }
 
 /// Ends what a pane runs; returns its mosh-server's pid and originating SSH session ID, to end on
@@ -1373,11 +1896,15 @@ fn end_backend(backend: Backend) -> Option<(u32, u64)> {
 
 /// Ends mosh-servers on the host over `session`, when it is still connected.
 fn kill(session: &Session, pids: &[u32]) {
-    if pids.is_empty() || session.is_closed() {
+    kill_with_timeout(session, pids, EXEC_TIMEOUT);
+}
+
+fn kill_with_timeout(session: &Session, pids: &[u32], timeout: Duration) {
+    if pids.is_empty() || session.is_closed() || timeout.is_zero() {
         return;
     }
     let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-    let _ = session.exec(&format!("kill {}", list.join(" ")), EXEC_TIMEOUT);
+    let _ = session.exec(&format!("kill {}", list.join(" ")), timeout);
 }
 
 fn new_terminal(size: PaneSize) -> Terminal {
@@ -1402,9 +1929,10 @@ struct WakeDnsState {
     started_gen: u64,
     in_flight: usize,
     active_task: Option<tokio::task::AbortHandle>,
-    pending_resolve: Option<(Arc<WakeResolver>, Duration)>,
+    pending_action: Option<WakeAction>,
     active_gate: Option<Arc<AuthGate>>,
     cancel_flag: Arc<AtomicBool>,
+    wg_cancel: Arc<CancelToken>,
 }
 
 impl WakeDnsState {
@@ -1414,9 +1942,389 @@ impl WakeDnsState {
             started_gen: 0,
             in_flight: 0,
             active_task: None,
-            pending_resolve: None,
+            pending_action: None,
             active_gate: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            wg_cancel: CancelToken::new(),
+        }
+    }
+}
+
+const DIRECT_IDEMPOTENCY_MAX_ENTRIES: usize = 512;
+const DIRECT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(120);
+const DIRECT_IDEMPOTENCY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirectCreateFingerprint {
+    command: Option<Vec<String>>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    agent_preset: Option<String>,
+    inherit_cwd_from: Option<PaneId>,
+    hold: bool,
+    fork_from: Option<PaneId>,
+}
+
+impl DirectCreateFingerprint {
+    fn from_request(req: &CreatePane) -> Self {
+        let mut env = req.env.clone();
+        env.sort();
+        Self {
+            command: req.command.clone(),
+            cwd: req.cwd.clone(),
+            env,
+            agent_preset: req.agent_preset.clone(),
+            inherit_cwd_from: req.inherit_cwd_from,
+            hold: req.hold,
+            fork_from: req.fork_from,
+        }
+    }
+}
+
+struct DirectInFlightSlot {
+    done: Mutex<Option<Result<PaneId, String>>>,
+    cv: Condvar,
+}
+
+impl DirectInFlightSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn resolve(&self, result: Result<PaneId, String>) {
+        let mut guard = self.done.lock();
+        *guard = Some(result);
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> Result<PaneId, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.done.lock();
+        while guard.is_none() {
+            if self.cv.wait_until(&mut guard, deadline).timed_out() && guard.is_none() {
+                return Err("timed out waiting for in-flight idempotent pane creation".into());
+            }
+        }
+        guard
+            .as_ref()
+            .cloned()
+            .expect("slot resolved before notify")
+    }
+}
+
+enum DirectCacheEntry {
+    InFlight {
+        slot: Arc<DirectInFlightSlot>,
+        fingerprint: DirectCreateFingerprint,
+    },
+    Completed {
+        pane: PaneId,
+        fingerprint: DirectCreateFingerprint,
+        expires_at: Instant,
+        last_used_seq: u64,
+    },
+}
+
+struct DirectCacheInner {
+    entries: HashMap<String, DirectCacheEntry>,
+    next_seq: u64,
+}
+
+impl DirectCacheInner {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| match entry {
+            DirectCacheEntry::InFlight { .. } => true,
+            DirectCacheEntry::Completed { expires_at, .. } => *expires_at > now,
+        });
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        seq
+    }
+
+    fn evict_one_completed(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter_map(|(k, v)| match v {
+                DirectCacheEntry::Completed { last_used_seq, .. } => Some((*last_used_seq, k.clone())),
+                DirectCacheEntry::InFlight { .. } => None,
+            })
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, k)| k);
+        if let Some(k) = oldest {
+            self.entries.remove(&k);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+enum DirectAcquireOutcome {
+    Cached(PaneId),
+    Waiter(Arc<DirectInFlightSlot>),
+    Leader(Arc<DirectInFlightSlot>),
+}
+
+struct DirectInFlightGuard<'a> {
+    cache: &'a DirectIdempotencyCache,
+    key: String,
+    fingerprint: DirectCreateFingerprint,
+    slot: Arc<DirectInFlightSlot>,
+    armed: bool,
+}
+
+impl DirectInFlightGuard<'_> {
+    fn complete(mut self, result: Result<PaneId, String>, now: Instant) -> Result<PaneId, String> {
+        match &result {
+            Ok(pane) => {
+                self.cache
+                    .complete_success(&self.key, &self.slot, &self.fingerprint, *pane, now);
+            }
+            Err(_) => {
+                self.cache.clear_inflight(&self.key, &self.slot);
+            }
+        }
+        self.slot.resolve(result.clone());
+        self.armed = false;
+        result
+    }
+}
+
+impl Drop for DirectInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.clear_inflight(&self.key, &self.slot);
+            self.slot
+                .resolve(Err("direct host hit an internal error".into()));
+        }
+    }
+}
+
+struct DirectIdempotencyCache {
+    inner: Mutex<DirectCacheInner>,
+    max_entries: usize,
+    ttl: Duration,
+    wait_timeout: Duration,
+}
+
+impl DirectIdempotencyCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(DirectCacheInner::new()),
+            max_entries: max_entries.max(1),
+            ttl,
+            wait_timeout: DIRECT_IDEMPOTENCY_WAIT_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn execute<F>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live(key, fingerprint, |_| true, create)
+    }
+
+    fn execute_live<F, L>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live_at(key, fingerprint, Instant::now, is_live, create)
+    }
+
+    #[cfg(test)]
+    fn execute_at<C, F>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        now_fn: C,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        C: Fn() -> Instant,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live_at(key, fingerprint, now_fn, |_| true, create)
+    }
+
+    fn execute_live_at<C, F, L>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        now_fn: C,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        C: Fn() -> Instant,
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        loop {
+            match self.acquire_at(&key, &fingerprint, now_fn())? {
+                DirectAcquireOutcome::Cached(pane) => {
+                    if is_live(pane) {
+                        return Ok(pane);
+                    }
+                    self.invalidate_if_pane(&key, pane);
+                }
+                DirectAcquireOutcome::Waiter(slot) => return slot.wait_timeout(self.wait_timeout),
+                DirectAcquireOutcome::Leader(slot) => {
+                    let guard = DirectInFlightGuard {
+                        cache: self,
+                        key,
+                        fingerprint,
+                        slot,
+                        armed: true,
+                    };
+                    let result = create();
+                    return guard.complete(result, now_fn());
+                }
+            }
+        }
+    }
+
+    fn invalidate_pane(&self, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        inner.entries.retain(|_, entry| {
+            !matches!(entry, DirectCacheEntry::Completed { pane: p, .. } if *p == pane)
+        });
+    }
+
+    fn invalidate_if_pane(&self, key: &str, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        let matches = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::Completed { pane: p, .. }) if *p == pane
+        );
+        if matches {
+            inner.entries.remove(key);
+        }
+    }
+
+    fn acquire_at(
+        &self,
+        key: &str,
+        fingerprint: &DirectCreateFingerprint,
+        now: Instant,
+    ) -> Result<DirectAcquireOutcome, String> {
+        let mut inner = self.inner.lock();
+        inner.sweep_expired(now);
+        let hit_seq = inner.bump_seq();
+        if let Some(entry) = inner.entries.get_mut(key) {
+            return match entry {
+                DirectCacheEntry::Completed {
+                    pane,
+                    fingerprint: existing_fp,
+                    last_used_seq,
+                    ..
+                } => {
+                    if existing_fp != fingerprint {
+                        return Err(
+                            "idempotency_key was already used with different CreatePane parameters"
+                                .into(),
+                        );
+                    }
+                    *last_used_seq = hit_seq;
+                    Ok(DirectAcquireOutcome::Cached(*pane))
+                }
+                DirectCacheEntry::InFlight {
+                    slot,
+                    fingerprint: existing_fp,
+                } => {
+                    if existing_fp != fingerprint {
+                        return Err(
+                            "idempotency_key was already used with different CreatePane parameters"
+                                .into(),
+                        );
+                    }
+                    Ok(DirectAcquireOutcome::Waiter(Arc::clone(slot)))
+                }
+            };
+        }
+        while inner.entries.len() >= self.max_entries {
+            if !inner.evict_one_completed() {
+                return Err("too many concurrent idempotent pane creations in flight".into());
+            }
+        }
+        let slot = DirectInFlightSlot::new();
+        inner.entries.insert(
+            key.to_owned(),
+            DirectCacheEntry::InFlight {
+                slot: Arc::clone(&slot),
+                fingerprint: fingerprint.clone(),
+            },
+        );
+        Ok(DirectAcquireOutcome::Leader(slot))
+    }
+
+    fn complete_success(
+        &self,
+        key: &str,
+        slot: &Arc<DirectInFlightSlot>,
+        fingerprint: &DirectCreateFingerprint,
+        pane: PaneId,
+        now: Instant,
+    ) {
+        let mut inner = self.inner.lock();
+        let still_ours = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::InFlight { slot: current, .. }) if Arc::ptr_eq(current, slot)
+        );
+        if !still_ours {
+            return;
+        }
+        inner.sweep_expired(now);
+        let seq = inner.bump_seq();
+        if let Some(expires_at) = now.checked_add(self.ttl) {
+            inner.entries.insert(
+                key.to_owned(),
+                DirectCacheEntry::Completed {
+                    pane,
+                    fingerprint: fingerprint.clone(),
+                    expires_at,
+                    last_used_seq: seq,
+                },
+            );
+        } else {
+            inner.entries.remove(key);
+        }
+    }
+
+    fn clear_inflight(&self, key: &str, slot: &Arc<DirectInFlightSlot>) {
+        let mut inner = self.inner.lock();
+        let is_ours = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::InFlight { slot: current, .. }) if Arc::ptr_eq(current, slot)
+        );
+        if is_ours {
+            inner.entries.remove(key);
         }
     }
 }
@@ -1425,11 +2333,15 @@ struct Inner {
     target: DirectTarget,
     auth: DirectAuth,
     fd_backed: bool,
+    wg_tunnel: Mutex<Option<Arc<thurm_wg::WgTunnel>>>,
+    wg_explicit: bool,
     session: Mutex<SessionSlot>,
     next_session_id: AtomicU64,
     session_ready: Condvar,
     panes: Mutex<HashMap<PaneId, Arc<Mutex<Pane>>>>,
     next_pane: AtomicU64,
+    /// Client opted into [`CAP_PANE_UID`] in `Hello` and expects `PaneIdentity` snapshots.
+    pane_uid: AtomicBool,
     /// The app closed its end: shells that finish starting now end at once.
     closed: AtomicBool,
     /// Shells being started (`CreatePane` workers), and their end, signalled.
@@ -1438,15 +2350,20 @@ struct Inner {
     out: Mutex<UnixStream>,
     /// Generation-gated, bounded-concurrency state for hostname DNS lookups on `Direct::wake`.
     wake_dns: Mutex<WakeDnsState>,
-    /// Always set; taken on drop.
-    mosh_rt: Option<tokio::runtime::Runtime>,
+    idempotency: DirectIdempotencyCache,
+    has_server_thread: AtomicBool,
+    shutdown_deadline: Mutex<Option<Instant>>,
+    shutdown_done: Mutex<bool>,
+    shutdown_cv: Condvar,
+    /// Always set (unless `fd_backed` or WireGuard); taken on drop or bounded shutdown.
+    mosh_rt: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         // The last reference may be a mosh callback's, on the runtime itself: dropping it
         // there would block (and panic).
-        if let Some(rt) = self.mosh_rt.take() {
+        if let Some(rt) = self.mosh_rt.lock().take() {
             // Closed mosh sessions are still asking their hosts to end (`CLOSE_WAIT` at most):
             // with the ssh session gone (or a newer one that never started them), that is the
             // only way their shells end. Let the runtime finish them off this thread.
@@ -1477,6 +2394,10 @@ impl Drop for Inner {
 }
 
 impl Inner {
+    fn has_wireguard(&self) -> bool {
+        self.wg_explicit || self.target.wireguard.is_some() || self.wg_tunnel.lock().is_some()
+    }
+
     fn title(&self) -> String {
         format!("{}@{}", self.target.user, self.target.host)
     }
@@ -1492,6 +2413,19 @@ impl Inner {
 
     fn event(&self, ev: Event) {
         self.send(&ServerMessage::Event(ev));
+    }
+
+    fn pane_info_event(&self, p: &Pane) -> Event {
+        let title = self.title();
+        if self.pane_uid.load(Ordering::Relaxed) {
+            Event::PaneIdentity(p.identity(&title))
+        } else {
+            Event::PaneInfo(p.info(&title))
+        }
+    }
+
+    fn emit_pane_info(&self, p: &Pane) {
+        self.event(self.pane_info_event(p));
     }
 
     fn pane(&self, id: PaneId) -> Option<Arc<Mutex<Pane>>> {
@@ -1538,15 +2472,16 @@ impl Inner {
                 inner: self,
                 armed: true,
             };
-            let (cancel_flag, gate) = {
+            let (cancel_flag, wg_cancel, gate) = {
                 let mut dns = self.wake_dns.lock();
                 if self.closed.load(Ordering::SeqCst) || dns.cancel_flag.load(Ordering::SeqCst) {
                     return Err("the connection is closing".into());
                 }
                 let cancel_flag = dns.cancel_flag.clone();
+                let wg_cancel = dns.wg_cancel.clone();
                 let gate = Arc::new(AuthGate::new_with_cancel(cancel_flag.clone()));
                 dns.active_gate = Some(gate.clone());
-                (cancel_flag, gate)
+                (cancel_flag, wg_cancel, gate)
             };
             struct ActiveGateGuard<'a>(&'a Inner);
             impl Drop for ActiveGateGuard<'_> {
@@ -1555,7 +2490,41 @@ impl Inner {
                 }
             }
             let _gate_guard = ActiveGateGuard(self);
-            let res = connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate));
+            let res: Result<(Session, Option<IpAddr>), DirectError> = if self.wg_explicit {
+                let maybe_tunnel = self.wg_tunnel.lock().clone();
+                match maybe_tunnel {
+                    Some(tunnel) if tunnel.is_alive() => connect_wg_with_auth(
+                        &tunnel,
+                        &self.target,
+                        &self.auth,
+                        Some((cancel_flag, wg_cancel)),
+                    )
+                    .and_then(|s| {
+                        let wg_ip = resolve_wg_target_ip(&tunnel, &self.target.host)?;
+                        Ok((s, Some(wg_ip)))
+                    }),
+                    _ => Err(DirectError::Failed(
+                        "wireguard tunnel closed; reconnect required".into(),
+                    )),
+                }
+            } else if self.target.wireguard.is_some() {
+                connect_wg_spec_with_auth(
+                    &self.target,
+                    &self.auth,
+                    Some(cancel_flag),
+                    Some(wg_cancel),
+                )
+                .and_then(|s| {
+                    let ip = s
+                        .wg_tunnel()
+                        .map(|t| resolve_wg_target_ip(t, &self.target.host))
+                        .transpose()?;
+                    Ok((s, ip))
+                })
+            } else {
+                connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate))
+                    .map(|(s, ip)| (s, Some(ip)))
+            };
             drop(_gate_guard);
             #[cfg(test)]
             {
@@ -1575,19 +2544,58 @@ impl Inner {
                         s.disconnect();
                         return Err("the connection is closing".into());
                     }
+                    if !self.wg_explicit && self.target.wireguard.is_some() {
+                        *self.wg_tunnel.lock() = s.wg_tunnel().cloned();
+                    }
                     let s = Arc::new(s);
                     let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                     slot.current = Some(s.clone());
                     slot.session_id = id;
-                    slot.ip = Some(ip);
+                    slot.ip = ip;
                     self.session_ready.notify_all();
-                    return Ok((s, id, Some(ip)));
+                    return Ok((s, id, ip));
                 }
                 Err(e) => {
                     self.session_ready.notify_all();
                     return Err(e.to_string());
                 }
             }
+        }
+    }
+
+    fn spawn_create_pane(
+        self: &Arc<Self>,
+        req_id: u64,
+        req: CreatePane,
+        idempotency_key: Option<String>,
+    ) {
+        if let Some(key) = &idempotency_key
+            && let Err(msg) = validate_idempotency_key(key)
+        {
+            self.send(&ServerMessage::Response {
+                id: req_id,
+                result: Err(msg.into()),
+            });
+            return;
+        }
+        // Starting mosh takes a few round trips: other requests go on meanwhile.
+        *self.creating.lock() += 1;
+        let server = self.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("thurm-direct-create".into())
+            .spawn(move || {
+                let result = server.create_with_idempotency(req, idempotency_key);
+                server.send(&ServerMessage::Response { id: req_id, result });
+                *server.creating.lock() -= 1;
+                server.created.notify_all();
+            })
+        {
+            *self.creating.lock() -= 1;
+            self.created.notify_all();
+            self.send(&ServerMessage::Response {
+                id: req_id,
+                result: Err(format!("cannot spawn pane creation worker: {e}")),
+            });
         }
     }
 
@@ -1600,20 +2608,23 @@ impl Inner {
                     continue;
                 }
             };
-            if let Request::CreatePane(req) = env.request {
-                // Starting mosh takes a few round trips: other requests go on meanwhile.
-                *self.creating.lock() += 1;
-                let server = self.clone();
-                std::thread::spawn(move || {
-                    let result = server.create(req);
-                    server.send(&ServerMessage::Response { id: env.id, result });
-                    *server.creating.lock() -= 1;
-                    server.created.notify_all();
-                });
-                continue;
+            match env.request {
+                Request::CreatePane(req) => {
+                    self.spawn_create_pane(env.id, req, None);
+                    continue;
+                }
+                Request::CreatePaneIdempotent {
+                    pane,
+                    idempotency_key,
+                } => {
+                    self.spawn_create_pane(env.id, pane, idempotency_key);
+                    continue;
+                }
+                other => {
+                    let result = self.handle(other);
+                    self.send(&ServerMessage::Response { id: env.id, result });
+                }
             }
-            let result = self.handle(env.request);
-            self.send(&ServerMessage::Response { id: env.id, result });
         }
         self.shutdown();
     }
@@ -1625,15 +2636,16 @@ impl Inner {
             let _slot = self.session.lock();
             self.closed.store(true, Ordering::SeqCst);
         }
-        let gate = {
+        let (gate, wg_cancel) = {
             let mut dns = self.wake_dns.lock();
             dns.cancel_flag.store(true, Ordering::SeqCst);
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
-            dns.pending_resolve = None;
-            dns.active_gate.clone()
+            dns.pending_action = None;
+            (dns.active_gate.clone(), dns.wg_cancel.clone())
         };
+        wg_cancel.cancel();
         if let Some(gate) = gate {
             gate.cancel();
         }
@@ -1644,30 +2656,51 @@ impl Inner {
     /// The app is gone, and with it the only holder of the mosh keys: end the host's shells,
     /// those still starting included (they end themselves once started, seeing `closed`).
     fn shutdown(&self) {
+        self.shutdown_with(CREATING_TIMEOUT, kill_with_timeout);
+    }
+
+    fn shutdown_with(
+        &self,
+        default_creating_timeout: Duration,
+        kill_fn: impl FnOnce(&Session, &[u32], Duration),
+    ) {
         {
             // Sequence setting `closed` with `session` so any reconnect finishing concurrently
             // either sees `closed == true` before storing or is taken and disconnected below.
             let _slot = self.session.lock();
             self.closed.store(true, Ordering::SeqCst);
         }
-        let gate = {
+        let (gate, wg_cancel) = {
             let mut dns = self.wake_dns.lock();
             dns.cancel_flag.store(true, Ordering::SeqCst);
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
-            dns.pending_resolve = None;
-            dns.active_gate.clone()
+            dns.pending_action = None;
+            (dns.active_gate.clone(), dns.wg_cancel.clone())
         };
+        wg_cancel.cancel();
         if let Some(gate) = gate {
             gate.cancel();
         }
         self.session_ready.notify_all();
+        let shutdown_deadline = *self.shutdown_deadline.lock();
+        let creating_deadline = shutdown_deadline.unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(default_creating_timeout)
+                .unwrap_or_else(Instant::now)
+        });
         {
-            let deadline = Instant::now() + CREATING_TIMEOUT;
             let mut creating = self.creating.lock();
             while *creating > 0 {
-                if self.created.wait_until(&mut creating, deadline).timed_out() {
+                if Instant::now() >= creating_deadline {
+                    break;
+                }
+                if self
+                    .created
+                    .wait_until(&mut creating, creating_deadline)
+                    .timed_out()
+                {
                     break;
                 }
             }
@@ -1687,36 +2720,76 @@ impl Inner {
                 .into_iter()
                 .filter_map(|(pid, origin_id)| (origin_id == session_id).then_some(pid))
                 .collect();
-            kill(&session, &matching);
-            session.disconnect();
+            let kill_timeout = match shutdown_deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()).min(EXEC_TIMEOUT),
+                None => EXEC_TIMEOUT,
+            };
+            kill_fn(&session, &matching, kill_timeout);
+            let disc_timeout = match shutdown_deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250)),
+                None => Duration::from_millis(250),
+            };
+            session.disconnect_timeout(disc_timeout);
         }
+        *self.wg_tunnel.lock() = None;
+        *self.shutdown_done.lock() = true;
+        self.shutdown_cv.notify_all();
     }
 
     fn handle(self: &Arc<Self>, req: Request) -> Result<Response, String> {
         let pane_of = |id: PaneId| self.pane(id).ok_or_else(|| format!("no pane {id}"));
         match req {
-            Request::Hello { .. } => Ok(Response::Hello {
-                version: thurm_proto::PROTOCOL_VERSION,
-                daemon_pid: std::process::id(),
-                restored: false,
-                build: thurm_proto::BUILD.into(),
-                capabilities: vec!["hello-capabilities".into(), CAP_ACTIVE_SIZE.into()],
-            }),
+            Request::Hello { capabilities, .. } => {
+                if capabilities.iter().any(|c| c == CAP_PANE_UID) {
+                    self.pane_uid.store(true, Ordering::Relaxed);
+                }
+                Ok(Response::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    restored: false,
+                    build: thurm_proto::BUILD.into(),
+                    capabilities: vec![
+                        "hello-capabilities".into(),
+                        CAP_ACTIVE_SIZE.into(),
+                        CAP_IDEMPOTENCY.into(),
+                        CAP_PANE_UID.into(),
+                    ],
+                })
+            }
             Request::Ping => Ok(Response::Ok),
             Request::ListPanes => {
                 let title = self.title();
-                let mut panes: Vec<PaneInfo> = self
-                    .panes
-                    .lock()
-                    .values()
-                    .map(|p| p.lock().info(&title))
-                    .collect();
-                panes.sort_by_key(|p| p.id);
-                Ok(Response::Panes(panes))
+                if self.pane_uid.load(Ordering::Relaxed) {
+                    let mut panes: Vec<PaneIdentity> = self
+                        .panes
+                        .lock()
+                        .values()
+                        .map(|p| p.lock().identity(&title))
+                        .collect();
+                    panes.sort_by_key(|p| p.info.id);
+                    Ok(Response::PanesWithIdentity(panes))
+                } else {
+                    let mut panes: Vec<PaneInfo> = self
+                        .panes
+                        .lock()
+                        .values()
+                        .map(|p| p.lock().info(&title))
+                        .collect();
+                    panes.sort_by_key(|p| p.id);
+                    Ok(Response::Panes(panes))
+                }
             }
-            Request::PaneInfo { pane } => Ok(Response::PaneInfo(
-                pane_of(pane)?.lock().info(&self.title()),
-            )),
+            Request::PaneInfo { pane } => {
+                let p = pane_of(pane)?;
+                let title = self.title();
+                if self.pane_uid.load(Ordering::Relaxed) {
+                    Ok(Response::PaneIdentity(p.lock().identity(&title)))
+                } else {
+                    Ok(Response::PaneInfo(p.lock().info(&title)))
+                }
+            }
             Request::ClosePane { pane } => {
                 self.close(pane);
                 Ok(Response::Ok)
@@ -1824,6 +2897,7 @@ impl Inner {
         let Some(pane) = self.panes.lock().remove(&id) else {
             return;
         };
+        self.idempotency.invalidate_pane(id);
         // Still starting: its worker sees the pane gone and ends what it started.
         let backend = std::mem::replace(&mut pane.lock().backend, Backend::Ended);
         if let Some((pid, origin_id)) = end_backend(backend) {
@@ -1846,7 +2920,29 @@ impl Inner {
         self.event(Event::PaneClosed { pane: id });
     }
 
-    fn create(self: &Arc<Self>, req: CreatePane) -> Result<Response, String> {
+    fn create_with_idempotency(
+        self: &Arc<Self>,
+        req: CreatePane,
+        idempotency_key: Option<String>,
+    ) -> Result<Response, String> {
+        let Some(key) = idempotency_key else {
+            return self.create(req).map(|pane| Response::PaneCreated { pane });
+        };
+        if let Err(msg) = validate_idempotency_key(&key) {
+            return Err(msg.into());
+        }
+        let fingerprint = DirectCreateFingerprint::from_request(&req);
+        self.idempotency
+            .execute_live(
+                key,
+                fingerprint,
+                |pane| self.pane(pane).is_some(),
+                || self.create(req),
+            )
+            .map(|pane| Response::PaneCreated { pane })
+    }
+
+    fn create(self: &Arc<Self>, req: CreatePane) -> Result<PaneId, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("the connection is closing".into());
         }
@@ -1855,6 +2951,7 @@ impl Inner {
         let (session, session_id, ip) = self.session()?;
         let pane = Arc::new(Mutex::new(Pane {
             id,
+            uid: generate_pane_uid(),
             term: new_terminal(size),
             backend: Backend::Starting,
             subscribed: false,
@@ -1903,9 +3000,12 @@ impl Inner {
             }
             return Err("the pane was closed while it started".into());
         }
-        let info = pane.lock().info(&self.title());
-        self.event(Event::PaneInfo(info));
-        Ok(Response::PaneCreated { pane: id })
+        let ev = {
+            let p = pane.lock();
+            self.pane_info_event(&p)
+        };
+        self.event(ev);
+        Ok(id)
     }
 
     fn start_ssh(
@@ -1953,31 +3053,74 @@ impl Inner {
         pane: &Arc<Mutex<Pane>>,
         size: PaneSize,
     ) -> Result<(), BootstrapError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(BootstrapError::Failed("the connection is closing".into()));
+        }
+        let is_wg = self.has_wireguard();
+        if is_wg && self.wg_tunnel.lock().is_none() {
+            return Err(BootstrapError::Failed("wireguard tunnel closed".into()));
+        }
         let opts = bootstrap::Options {
             server: self.target.mosh_server.clone(),
             ports: self.target.mosh_ports.clone(),
         };
         let exec = |line: &str| session.exec(line, EXEC_TIMEOUT).map_err(|e| e.to_string());
         let connect = bootstrap::start(&exec, &opts)?;
+        let rt_handle = {
+            if self.closed.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.mosh_rt.lock().as_ref().map(|rt| rt.handle().clone())
+            }
+        };
+        let Some(rt_handle) = rt_handle else {
+            if let Some(pid) = connect.pid {
+                kill_with_timeout(session, &[pid], Duration::from_secs(2));
+            }
+            return Err(BootstrapError::Failed("the connection is closing".into()));
+        };
+        let wg_tunnel = if is_wg {
+            let Some(tunnel) = self.wg_tunnel.lock().clone() else {
+                if let Some(pid) = connect.pid {
+                    kill_with_timeout(session, &[pid], Duration::from_secs(2));
+                }
+                return Err(BootstrapError::Failed("wireguard tunnel closed".into()));
+            };
+            Some(tunnel)
+        } else {
+            None
+        };
         let id = pane.lock().id;
         let me = Arc::downgrade(self);
         let (answered, answer) = std::sync::mpsc::sync_channel(1);
         let mut p = pane.lock();
         let initial = p.term.serialize_state();
-        let started = MoshSession::start(
-            self.mosh_rt.as_ref().expect("the mosh runtime").handle(),
-            SocketAddr::new(ip, connect.port),
-            connect.key,
-            (size.cols, size.rows),
-            move |ev| {
-                if ev == MoshEvent::Status(Status::Connected) {
-                    let _ = answered.try_send(());
-                }
-                if let Some(me) = me.upgrade() {
-                    me.on_mosh(id, ev);
-                }
-            },
-        );
+        let peer_addr = SocketAddr::new(ip, connect.port);
+        let on_event = move |ev| {
+            if ev == MoshEvent::Status(Status::Connected) {
+                let _ = answered.try_send(());
+            }
+            if let Some(me) = me.upgrade() {
+                me.on_mosh(id, ev);
+            }
+        };
+        let started = match wg_tunnel {
+            Some(tunnel) => MoshSession::start_wg(
+                &rt_handle,
+                tunnel,
+                peer_addr,
+                connect.key,
+                (size.cols, size.rows),
+                on_event,
+            ),
+            None => MoshSession::start(
+                &rt_handle,
+                peer_addr,
+                connect.key,
+                (size.cols, size.rows),
+                on_event,
+            ),
+        };
         let mosh = match started {
             Ok(m) => m,
             Err(e) => {
@@ -1987,6 +3130,14 @@ impl Inner {
                 return Err(BootstrapError::Failed(format!("udp: {e}")));
             }
         };
+        if self.closed.load(Ordering::SeqCst) {
+            drop(p);
+            mosh.close();
+            if let Some(pid) = connect.pid {
+                kill_with_timeout(session, &[pid], Duration::from_secs(2));
+            }
+            return Err(BootstrapError::Failed("the connection is closing".into()));
+        }
         p.backend = Backend::Mosh {
             session: mosh,
             pid: connect.pid,
@@ -2042,7 +3193,7 @@ impl Inner {
             }
         }
         if info {
-            self.event(Event::PaneInfo(p.info(&self.title())));
+            self.emit_pane_info(p);
         }
     }
 
@@ -2071,6 +3222,7 @@ impl Inner {
                     code: Some(code as i32),
                 });
                 self.panes.lock().remove(&id);
+                self.idempotency.invalidate_pane(id);
                 self.event(Event::PaneClosed { pane: id });
             }
             ShellEvent::Exit(None) => {
@@ -2093,7 +3245,7 @@ impl Inner {
                     pane: id,
                     code: None,
                 });
-                self.event(Event::PaneInfo(p.info(&self.title())));
+                self.emit_pane_info(&p);
             }
         }
     }
@@ -2166,12 +3318,13 @@ impl Inner {
                     code: None,
                 });
                 self.panes.lock().remove(&id);
+                self.idempotency.invalidate_pane(id);
                 self.event(Event::PaneClosed { pane: id });
             }
             MoshEvent::Status(s) => {
                 if *status != s {
                     *status = s;
-                    self.event(Event::PaneInfo(p.info(&self.title())));
+                    self.emit_pane_info(p);
                 }
             }
         }
@@ -2226,6 +3379,7 @@ mod unit_tests {
             mosh_ports: None,
             allow_tailscale_ssh: false,
             ssh_compression: None,
+            wireguard: None,
         };
         let (ours, theirs) = UnixStream::pair().unwrap();
         let inner = Arc::new(Inner {
@@ -2235,6 +3389,8 @@ mod unit_tests {
                 ..Default::default()
             }),
             fd_backed: false,
+            wg_tunnel: Mutex::new(None),
+            wg_explicit: false,
             session: Mutex::new(SessionSlot {
                 current: None,
                 session_id: 1,
@@ -2245,12 +3401,21 @@ mod unit_tests {
             session_ready: Condvar::new(),
             panes: Mutex::new(HashMap::new()),
             next_pane: AtomicU64::new(1),
+            pane_uid: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             creating: Mutex::new(0),
             created: Condvar::new(),
             out: Mutex::new(theirs),
             wake_dns: Mutex::new(WakeDnsState::new()),
-            mosh_rt: None,
+            idempotency: DirectIdempotencyCache::new(
+                DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+                DIRECT_IDEMPOTENCY_TTL,
+            ),
+            has_server_thread: AtomicBool::new(false),
+            shutdown_deadline: Mutex::new(None),
+            shutdown_done: Mutex::new(false),
+            shutdown_cv: Condvar::new(),
+            mosh_rt: Mutex::new(None),
         });
         let _keep_ours = ours;
         let direct = Direct {
@@ -2319,5 +3484,391 @@ mod unit_tests {
         };
         assert!(single_cancel.sign(b"after-drop").is_err());
         assert_eq!(signs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn direct_idempotency_dedup_fingerprint_error_ttl_and_concurrent_waiters() {
+        let cache = DirectIdempotencyCache::new(2, Duration::from_secs(10));
+        let req = CreatePane {
+            command: Some(vec!["sh".into()]),
+            size: PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        };
+        let fp = DirectCreateFingerprint::from_request(&req);
+        let calls = Arc::new(AtomicU64::new(0));
+        let now = Mutex::new(Instant::now());
+
+        let c = calls.clone();
+        let p1 = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(101)
+            })
+            .unwrap();
+        assert_eq!(p1, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Size-only change on retry still hits cache.
+        let mut rotated = req.clone();
+        rotated.size = PaneSize {
+            cols: 40,
+            rows: 50,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let c = calls.clone();
+        let p1_dup = cache
+            .execute_at(
+                "k1".into(),
+                DirectCreateFingerprint::from_request(&rotated),
+                || *now.lock(),
+                move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(999)
+                },
+            )
+            .unwrap();
+        assert_eq!(p1_dup, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Different semantic parameters must fail explicitly.
+        let mut changed = req.clone();
+        changed.cwd = Some("/tmp".into());
+        let err = cache
+            .execute_at(
+                "k1".into(),
+                DirectCreateFingerprint::from_request(&changed),
+                || *now.lock(),
+                || Ok(202),
+            )
+            .unwrap_err();
+        assert!(err.contains("different CreatePane parameters"), "{err}");
+
+        // Errors are never cached so retry succeeds.
+        let err = cache
+            .execute_at("retry".into(), fp.clone(), || *now.lock(), || {
+                Err("transient ssh error".into())
+            })
+            .unwrap_err();
+        assert_eq!(err, "transient ssh error");
+        let ok = cache
+            .execute_at("retry".into(), fp.clone(), || *now.lock(), || Ok(102))
+            .unwrap();
+        assert_eq!(ok, 102);
+
+        // LRU eviction at max_entries=2: k1 is still cached and touched -> retry is oldest and evicted by k3.
+        let k1_cached = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), || {
+                panic!("k1 must still be cached at capacity")
+            })
+            .unwrap();
+        assert_eq!(k1_cached, 101);
+        let p3 = cache
+            .execute_at("k3".into(), fp.clone(), || *now.lock(), || Ok(103))
+            .unwrap();
+        assert_eq!(p3, 103);
+        let k1_still_cached = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), || {
+                panic!("k1 must survive k3 eviction after being touched")
+            })
+            .unwrap();
+        assert_eq!(k1_still_cached, 101);
+        let retry_new = cache
+            .execute_at("retry".into(), fp.clone(), || *now.lock(), || Ok(104))
+            .unwrap();
+        assert_eq!(retry_new, 104);
+
+        // TTL expiry allows clean recreation.
+        *now.lock() += Duration::from_secs(11);
+        let p3_after_ttl = cache
+            .execute_at("k3".into(), fp.clone(), || *now.lock(), || Ok(105))
+            .unwrap();
+        assert_eq!(p3_after_ttl, 105);
+
+        // Concurrent duplicate acquires Waiter synchronously before spawning.
+        let t = *now.lock();
+        let DirectAcquireOutcome::Leader(slot) = cache.acquire_at("conc", &fp, t).unwrap() else {
+            panic!("expected Leader");
+        };
+        let guard = DirectInFlightGuard {
+            cache: &cache,
+            key: "conc".into(),
+            fingerprint: fp.clone(),
+            slot: slot.clone(),
+            armed: true,
+        };
+        let DirectAcquireOutcome::Waiter(waiter_slot) = cache.acquire_at("conc", &fp, t).unwrap()
+        else {
+            panic!("expected Waiter");
+        };
+        let waiter = std::thread::spawn(move || waiter_slot.wait_timeout(Duration::from_secs(5)));
+        assert_eq!(guard.complete(Ok(106), t).unwrap(), 106);
+        assert_eq!(waiter.join().unwrap().unwrap(), 106);
+
+        // Invalidation and defense-in-depth liveness check prevent closed-pane replay.
+        let k_live = cache
+            .execute("live-k".into(), fp.clone(), || Ok(201))
+            .unwrap();
+        assert_eq!(k_live, 201);
+        cache.invalidate_pane(201);
+        let k_recreated = cache
+            .execute("live-k".into(), fp.clone(), || Ok(202))
+            .unwrap();
+        assert_eq!(k_recreated, 202);
+        let k_stale_liveness = cache
+            .execute_live("live-k".into(), fp, |id| id != 202, || Ok(203))
+            .unwrap();
+        assert_eq!(k_stale_liveness, 203);
+    }
+
+    #[test]
+    fn direct_serve_supports_create_pane_idempotent_over_wire() {
+        let key = thurm_ssh::testing::TestKey::new(10);
+        let server = thurm_ssh::testing::serve(&key);
+        let t = thurm_ssh::testing::target(&server);
+        let direct_target = DirectTarget {
+            host: t.host,
+            port: t.port,
+            user: t.user,
+            host_keys: t.host_keys,
+            mode: Mode::Ssh,
+            mosh_server: None,
+            mosh_ports: None,
+            allow_tailscale_ssh: false,
+            ssh_compression: None,
+            wireguard: None,
+        };
+        let (stream, _direct) = crate::serve(direct_target, key).unwrap();
+        let client = thurm_client::Client::from_stream(
+            stream,
+            "ios-direct-test",
+            false,
+            &[thurm_proto::CAP_MOBILE, thurm_proto::CAP_IDEMPOTENCY],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        assert!(client.has_capability(CAP_IDEMPOTENCY));
+
+        let pane_req = CreatePane {
+            size: PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        };
+
+        // Invalid key rejected immediately.
+        let err = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req.clone(),
+                idempotency_key: Some("   ".into()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("idempotency_key"), "{err}");
+
+        // Valid idempotency_key creates once and replays the exact PaneId.
+        let Response::PaneCreated { pane: p1 } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req.clone(),
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        let Response::PaneCreated { pane: p1_dup } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req.clone(),
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!(p1, p1_dup);
+
+        // Reuse with different command fails explicitly.
+        let mut diff = pane_req.clone();
+        diff.cwd = Some("/tmp".into());
+        let err = client
+            .request(Request::CreatePaneIdempotent {
+                pane: diff,
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("different CreatePane parameters"),
+            "{err}"
+        );
+
+        let Response::Panes(panes) = client.request(Request::ListPanes).unwrap() else {
+            panic!("expected Panes");
+        };
+        assert_eq!(panes.len(), 1);
+
+        // Closing the pane invalidates its idempotency entry so a retry creates a fresh pane.
+        let _ = client.request(Request::ClosePane { pane: p1 }).unwrap();
+        let Response::PaneCreated { pane: p2 } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req,
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_ne!(p2, p1);
+        let Response::Panes(panes_after) = client.request(Request::ListPanes).unwrap() else {
+            panic!("expected Panes");
+        };
+        assert_eq!(panes_after.len(), 1);
+        assert_eq!(panes_after[0].id, p2);
+    }
+
+    #[test]
+    fn direct_pane_uid_differs_across_successive_sessions_reusing_pane_id() {
+        let key = thurm_ssh::testing::TestKey::new(11);
+        let server = thurm_ssh::testing::serve(&key);
+        let make_target = || {
+            let t = thurm_ssh::testing::target(&server);
+            DirectTarget {
+                host: t.host,
+                port: t.port,
+                user: t.user,
+                host_keys: t.host_keys,
+                mode: Mode::Ssh,
+                mosh_server: None,
+                mosh_ports: None,
+                allow_tailscale_ssh: false,
+                ssh_compression: None,
+                wireguard: None,
+            }
+        };
+        let pane_req = CreatePane {
+            size: PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        };
+
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let (stream1, _direct1) = crate::serve(make_target(), key.clone()).unwrap();
+        let client1 = thurm_client::Client::from_stream(
+            stream1,
+            "direct-uid-1",
+            false,
+            &[CAP_PANE_UID],
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(client1.has_capability(CAP_PANE_UID));
+        let Response::PaneCreated { pane: p1 } =
+            client1.request(Request::CreatePane(pane_req.clone())).unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!(p1, 1);
+        let Response::PaneIdentity(ident1) =
+            client1.request(Request::PaneInfo { pane: p1 }).unwrap()
+        else {
+            panic!("expected Response::PaneIdentity");
+        };
+        assert!(thurm_proto::is_valid_pane_uid(&ident1.uid));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_creation_identity = false;
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match ev_rx.recv_timeout(rem) {
+                Ok(Event::PaneIdentity(ev_ident)) if ev_ident.info.id == p1 => {
+                    assert_eq!(
+                        ev_ident.uid, ident1.uid,
+                        "direct creation PaneIdentity event must carry the same UID as PaneInfo reply"
+                    );
+                    saw_creation_identity = true;
+                    break;
+                }
+                Ok(Event::PaneInfo(ev_info)) if ev_info.id == p1 => {
+                    panic!(
+                        "opted-in direct client must receive Event::PaneIdentity instead of legacy Event::PaneInfo"
+                    );
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_creation_identity,
+            "expected Event::PaneIdentity for created direct pane {p1}"
+        );
+
+        // Second successive direct SSH client also allocates pane ID 1, with a distinct UID.
+        let (stream2, _direct2) = crate::serve(make_target(), key).unwrap();
+        let client2 = thurm_client::Client::from_stream(
+            stream2,
+            "direct-uid-2",
+            false,
+            &[CAP_PANE_UID],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        let Response::PaneCreated { pane: p2 } =
+            client2.request(Request::CreatePane(pane_req)).unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!(p2, 1);
+        let Response::PanesWithIdentity(list2) = client2.request(Request::ListPanes).unwrap()
+        else {
+            panic!("expected Response::PanesWithIdentity");
+        };
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].info.id, 1);
+        assert!(thurm_proto::is_valid_pane_uid(&list2[0].uid));
+        assert_ne!(
+            list2[0].uid, ident1.uid,
+            "successive direct sessions reusing pane ID 1 must mint distinct UIDs"
+        );
+    }
+
+    #[test]
+    fn direct_pane_identity_preserves_osc_shell_title_distinct_from_fallback() {
+        let mut pane = Pane {
+            id: 1,
+            uid: "0123456789abcdef0123456789abcdef".into(),
+            term: new_terminal(PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            }),
+            backend: Backend::Starting,
+            subscribed: false,
+            alive: true,
+            exit_code: None,
+            held_replies: Vec::new(),
+        };
+        let fallback = pane.identity("user@host");
+        assert_eq!(fallback.info.title, "user@host");
+        assert_eq!(fallback.shell_title, None);
+
+        pane.term.advance(b"\x1b]2;vim Cargo.toml\x07");
+        let titled = pane.identity("user@host");
+        assert_eq!(titled.info.title, "vim Cargo.toml");
+        assert_eq!(titled.shell_title.as_deref(), Some("vim Cargo.toml"));
+        assert_eq!(titled.uid, "0123456789abcdef0123456789abcdef");
     }
 }

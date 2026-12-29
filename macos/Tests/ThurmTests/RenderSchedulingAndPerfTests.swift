@@ -54,10 +54,14 @@ private final class SchedulingTestMetalLayer: CAMetalLayer {
     var presentCount: Int { lock.withLock { $0.presentCount } }
     var available = true
     var lastDrawable: SchedulingTestDrawable?
+    var lastNextDrawableColorspace: CFString?
+    var lastNextDrawableIsOpaque: Bool?
     var simulatedPresentedTime: CFTimeInterval?
 
     override func nextDrawable() -> (any CAMetalDrawable)? {
         guard available, let device, drawableSize.width >= 1, drawableSize.height >= 1 else { return nil }
+        lastNextDrawableColorspace = colorspace?.name
+        lastNextDrawableIsOpaque = isOpaque
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: Int(drawableSize.width),
@@ -291,9 +295,23 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         XCTAssertTrue(layer.isOpaque)
         XCTAssertTrue(view.isOpaque)
         XCTAssertEqual(layer.colorspace?.name, CGColorSpace.displayP3)
+        XCTAssertEqual(layer.lastNextDrawableColorspace, CGColorSpace.displayP3,
+                       "layer.colorspace must be updated before nextDrawable() so mutating it never invalidates a presented drawable")
+        XCTAssertEqual(layer.lastNextDrawableIsOpaque, true,
+                       "layer.isOpaque must be updated before nextDrawable()")
         XCTAssertFalse(view.needsRender)
         let opaqueTex = try XCTUnwrap(layer.lastDrawable?.texture)
         XCTAssertEqual(readPixels(from: opaqueTex)[3], 255)
+    }
+
+    func testBackingLayerInitializesConfiguredDisplayP3Colorspace() throws {
+        try requireMetal()
+        SessionManager.shared.config.displayP3 = true
+        let view = TerminalView(pane: .local(206))
+        defer { view.detach() }
+        let layer = try XCTUnwrap(view.layer as? CAMetalLayer)
+        XCTAssertEqual(layer.colorspace?.name, CGColorSpace.displayP3,
+                       "makeBackingLayer() must match config.displayP3 from frame 0")
     }
 
     // MARK: - 2. Clean-frame skip

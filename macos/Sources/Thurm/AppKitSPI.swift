@@ -37,6 +37,7 @@ enum AppKitSPI {
         /// macOS 27 wraps titlebar accessories in `NSTitlebarAccessoryContainerView`.
         static let tabBarContainerView = "NSTitlebarAccessoryContainerView"
         static let toolbarView = "NSToolbarView"
+        static let toolbarItemViewer = "NSToolbarItemViewer"
         static let newTabButton = "NSTabBarNewTabButton"
         static let tabButton = "NSTabButton"
         static let glassEffectView = "NSGlassEffectView"
@@ -187,6 +188,23 @@ enum AppKitSPI {
             ?? firstAncestor(of: tabBar, className: ClassName.tabBarContainerView)
         (container ?? tabBar).isHidden = hidden
         return true
+    }
+
+    /// Discovers AppKit's `NSToolbarView` inside `titlebarView` when present.
+    static func toolbarView(in titlebarView: NSView) -> NSView? {
+        firstDescendant(in: titlebarView, className: ClassName.toolbarView)
+    }
+
+    /// Returns the enclosing `NSToolbarItemViewer` for `control` when present (macOS 26/27+
+    /// Liquid Glass bounds the capsule slightly past the inner button/control).
+    ///
+    /// - SPI: `NSToolbarItemViewer` superview class check.
+    /// - Fallback: Returns `nil` when `control` is not directly inside an `NSToolbarItemViewer`.
+    static func toolbarItemViewer(for control: NSView) -> NSView? {
+        guard let superview = control.superview,
+              isClass(superview, named: ClassName.toolbarItemViewer)
+        else { return nil }
+        return superview
     }
 
     /// Re-anchors the native `NSTabBar` accessory container into `NSToolbarView` next to the

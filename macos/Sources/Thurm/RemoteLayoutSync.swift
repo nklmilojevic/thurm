@@ -45,6 +45,16 @@ enum RemoteLayoutTransform {
         case .pane(let key):
             guard key.host == expectedHost else { return nil }
             return .pane(PaneKey(targetHost, key.id))
+        case .browser(let spec):
+            guard spec.effectiveHost == expectedHost else { return nil }
+            var next = spec
+            next.host = targetHost == localHost ? nil : targetHost
+            return .browser(next)
+        case .pluginBlock(let spec):
+            guard spec.effectiveHost == expectedHost else { return nil }
+            var next = spec
+            next.host = targetHost == localHost ? nil : targetHost
+            return .pluginBlock(next)
         case .split(let dir, let ratio, let first, let second):
             let a = rewriteNode(first, onlyHost: expectedHost, to: targetHost)
             let b = rewriteNode(second, onlyHost: expectedHost, to: targetHost)
@@ -55,8 +65,8 @@ enum RemoteLayoutTransform {
         }
     }
 
-    /// Rewrites `tab` to keep only panes on `expectedHost`, retargeting them to `targetHost`.
-    /// Returns nil when no panes on `expectedHost` survive.
+    /// Rewrites `tab` to keep only surfaces on `expectedHost`, retargeting them to `targetHost`.
+    /// Returns nil when no surfaces on `expectedHost` survive.
     static func rewriteTab(
         _ tab: TabLayout,
         onlyHost expectedHost: HostId,
@@ -69,17 +79,65 @@ enum RemoteLayoutTransform {
             next.pane = PaneKey(targetHost, card.pane.id)
             return next
         }
+        var floatingBrowsers: [FloatingBrowser] = (tab.floatingBrowsers ?? []).compactMap { card in
+            guard card.spec.effectiveHost == expectedHost else { return nil }
+            var next = card
+            next.host = targetHost == localHost ? nil : targetHost
+            return next
+        }
+        var floatingPluginBlocks: [FloatingPluginBlock] = (tab.floatingPluginBlocks ?? []).compactMap { card in
+            guard card.effectiveHost == expectedHost else { return nil }
+            var next = card
+            next.host = targetHost == localHost ? nil : targetHost
+            return next
+        }
         guard let root = rewriteNode(tab.root, onlyHost: expectedHost, to: targetHost)
             ?? floating.popLast().map({ .pane($0.pane) })
+            ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+            ?? floatingPluginBlocks.popLast().map({ .pluginBlock($0.spec) })
         else { return nil }
 
         let tiledIDs = root.panes.map(\.id)
         var focused = tab.focused
-        if !tiledIDs.contains(focused), !floating.contains(where: { $0.pane.id == focused }),
-           let first = tiledIDs.first {
-            focused = first
+        if !tiledIDs.contains(focused), !floating.contains(where: { $0.pane.id == focused }) {
+            focused = tiledIDs.first ?? floating.first?.pane.id ?? 0
         }
         let zoomed = tab.zoomed.flatMap { tiledIDs.contains($0) ? $0 : nil }
+        let tiledBrowserIDs = Set(root.browserIDs)
+        let allBrowserIDs = tiledBrowserIDs.union(floatingBrowsers.map(\.id))
+        let focusedBrowser = tab.focusedBrowser.flatMap { allBrowserIDs.contains($0) ? $0 : nil }
+        let zoomedBrowser = tab.zoomedBrowser.flatMap { tiledBrowserIDs.contains($0) ? $0 : nil }
+        let rewrittenBlockHost: HostId? = targetHost == localHost ? nil : targetHost
+        let resolveBlock: (String, HostId?, [PluginBlockSpec]) -> PluginBlockSpec? = { id, host, specs in
+            if let host {
+                let target = PluginBlockKey(host: host, id: id)
+                return specs.first(where: { $0.key == target })
+            }
+            // Nil host denotes a local block; never export it to a same-ID remote block.
+            return specs.first(where: { $0.id == id && $0.effectiveHost == localHost })
+        }
+        let resolvedFocusedBlock: PluginBlockSpec? = tab.focusedPluginBlock.flatMap { fpb in
+            resolveBlock(fpb, tab.focusedPluginBlockHost, tab.allPluginBlocks)
+        }
+        let resolvedZoomedBlock: PluginBlockSpec? = tab.zoomedPluginBlock.flatMap { zpb in
+            resolveBlock(zpb, tab.zoomedPluginBlockHost, tab.root.pluginBlocks)
+        }
+        let tiledBlockKeys = Set(root.pluginBlocks.map(\.key))
+        let allBlockKeys = tiledBlockKeys.union(floatingPluginBlocks.map(\.key))
+        let carriedFocus: PluginBlockKey? = resolvedFocusedBlock.flatMap { spec in
+            guard spec.effectiveHost == expectedHost else { return nil }
+            let rewritten = PluginBlockKey(host: rewrittenBlockHost, id: spec.id)
+            return allBlockKeys.contains(rewritten) ? rewritten : nil
+        }
+        let carriedZoom: PluginBlockKey? = resolvedZoomedBlock.flatMap { spec in
+            guard spec.effectiveHost == expectedHost else { return nil }
+            let rewritten = PluginBlockKey(host: rewrittenBlockHost, id: spec.id)
+            return tiledBlockKeys.contains(rewritten) ? rewritten : nil
+        }
+        let focusedPluginBlock = carriedFocus?.id
+        let focusedPluginBlockHost = carriedFocus?.host
+        let zoomedPluginBlock = carriedZoom?.id
+        let zoomedPluginBlockHost = carriedZoom?.host
         let wall: [WallOrigin]? = tab.wall.map { origins in
             origins.compactMap { origin in
                 rewriteTab(origin.tab, onlyHost: expectedHost, to: targetHost, stripHandoff: stripHandoff).map {
@@ -87,6 +145,19 @@ enum RemoteLayoutTransform {
                 }
             }
         }
+        let floatingOrder: [FloatingSurfaceRef]? = tab.floatingOrder?.compactMap { ref in
+            switch ref {
+            case .pane(let pk):
+                guard pk.host == expectedHost else { return nil }
+                return .pane(PaneKey(targetHost, pk.id))
+            case .browser(let id):
+                return .browser(id)
+            case .pluginBlock(let bk):
+                guard bk.effectiveHost == expectedHost else { return nil }
+                return .pluginBlock(PluginBlockKey(host: rewrittenBlockHost, id: bk.id))
+            }
+        }
+        let noFloating = floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty
         return TabLayout(
             title: tab.title,
             root: root,
@@ -95,8 +166,19 @@ enum RemoteLayoutTransform {
             handoff: stripHandoff ? nil : tab.handoff,
             wall: wall?.isEmpty == true ? nil : wall,
             floating: floating.isEmpty ? nil : floating,
-            floatingHidden: floating.isEmpty ? nil : tab.floatingHidden,
-            pinned: tab.pinned
+            floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
+            floatingPluginBlocks: floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks,
+            floatingOrder: floatingOrder?.isEmpty == true ? nil : floatingOrder,
+            floatingHidden: noFloating ? nil : tab.floatingHidden,
+            focusedBrowser: focusedBrowser,
+            zoomedBrowser: zoomedBrowser,
+            focusedPluginBlock: focusedPluginBlock,
+            focusedPluginBlockHost: focusedPluginBlockHost,
+            zoomedPluginBlock: zoomedPluginBlock,
+            zoomedPluginBlockHost: zoomedPluginBlockHost,
+            pinned: tab.pinned,
+            muted: tab.muted,
+            unread: tab.unread
         )
     }
 
@@ -224,7 +306,12 @@ enum RemoteLayoutTransform {
 
         for bw in base?.windows ?? [] {
             let isThirdPartyRemoteWindow = (bw.workspace != 0 && otherRemoteIDs.contains(bw.workspace))
-                || (!bw.tabs.isEmpty && bw.tabs.allSatisfy { $0.panes.allSatisfy(\.isRemote) })
+                || (!bw.tabs.isEmpty && bw.tabs.allSatisfy {
+                    !$0.surfaces.isEmpty
+                        && $0.panes.allSatisfy(\.isRemote)
+                        && $0.allBrowsers.allSatisfy { $0.host != nil && $0.host != localHost }
+                        && $0.allPluginBlocks.allSatisfy { $0.host != nil && $0.host != localHost }
+                })
             if isThirdPartyRemoteWindow {
                 outWindows.append(bw)
                 continue
@@ -330,7 +417,7 @@ extension SessionManager {
     /// Triggered by `Event::LayoutChanged` from a remote daemon (`host != localHost`): fetches
     /// and reconciles that host's layout into this Mac's remote workspaces without echoing back.
     func handleExternalRemoteLayoutChanged(host: HostId) {
-        guard host != localHost, sessionReady, Core.shared.isConnected(host) else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host), sessionReady, Core.shared.isConnected(host) else { return }
         if remoteLayoutStates[host]?.saveInFlight == true || remoteLayoutStates[host]?.fetchInFlight == true {
             remoteLayoutStates[host, default: RemoteLayoutSyncState()].pendingExternalSync = true
             return
@@ -339,7 +426,7 @@ extension SessionManager {
     }
 
     func syncExternalRemoteLayout(host: HostId) {
-        guard host != localHost, sessionReady, Core.shared.isConnected(host) else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host), sessionReady, Core.shared.isConnected(host) else { return }
         guard remoteLayoutStates[host]?.fetchInFlight != true else { return }
         remoteLayoutStates[host, default: RemoteLayoutSyncState()].fetchInFlight = true
         let epoch = Core.shared.connectionEpoch(for: host)
@@ -379,7 +466,7 @@ extension SessionManager {
                   Core.shared.isConnected(host),
                   Core.shared.connectionEpoch(for: host) == epoch,
                   let v = JSON.variant(resp),
-                  ["Panes", "PanesWithActivity"].contains(v.name),
+                  PaneInfo.listVariantNames.contains(v.name),
                   let list = v.payload as? [Any]
             else { return }
             let infos = list.compactMap { PaneInfo(json: $0, host: host) }
@@ -400,7 +487,7 @@ extension SessionManager {
         host: HostId,
         livePanes: Set<PaneKey>? = nil
     ) {
-        guard host != localHost else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host) else { return }
         var state = remoteLayoutStates[host] ?? RemoteLayoutSyncState()
         if let revision {
             if state.synced && revision <= state.revision { return }
@@ -511,7 +598,11 @@ extension SessionManager {
 
                 // Reconcile each imported remote workspace in place (or create a new hidden workspace).
                 for (ii, imp) in imported.enumerated() {
-                    let tabsWithHandoff = imp.tabs.map { tab -> TabLayout in
+                    let matchedExistingTabs = matches[ii].map { matched in
+                        matched.cachedTabs?.map { $0.tabLayout() } ?? matched.hiddenTabs
+                    } ?? []
+                    let preservedTabs = Self.preservingLocalFlags(imp.tabs, from: matchedExistingTabs)
+                    let tabsWithHandoff = preservedTabs.map { tab -> TabLayout in
                         var next = tab
                         if next.handoff == nil,
                            let handoff = tab.panes.compactMap({ preservedHandoffs[$0] }).first {
@@ -649,6 +740,7 @@ extension SessionManager {
                 invalidateLiveTabIndex()
                 refreshSidebars()
                 for c in liveControllers { c.updateTitle() }
+                BringToMiddleCoordinator.shared.refresh()
             }
         }
 
@@ -772,9 +864,9 @@ extension SessionManager {
         guard sessionReady, !isReconcilingExternalLayout else { return }
         let hosts: [HostId]
         if onRemoteLayoutSaveForTesting != nil {
-            hosts = remoteLayoutStates.keys.sorted()
+            hosts = remoteLayoutStates.keys.filter { !Core.shared.isDirectHost($0) }.sorted()
         } else {
-            hosts = Core.shared.connectedRemotes.sorted()
+            hosts = Core.shared.connectedRemotes.filter { !Core.shared.isDirectHost($0) }.sorted()
         }
         for host in hosts {
             saveRemoteLayout(for: host, force: blocking ? false : force, blocking: blocking)
@@ -782,7 +874,7 @@ extension SessionManager {
     }
 
     func saveRemoteLayout(for host: HostId, force: Bool = false, blocking: Bool = false) {
-        guard host != localHost, sessionReady, !isReconcilingExternalLayout else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host), sessionReady, !isReconcilingExternalLayout else { return }
         guard var state = remoteLayoutStates[host], state.synced else { return }
         guard let layout = buildRemoteLayout(for: host), let json = layout.jsonString() else { return }
         if !force && json == state.lastLayoutJSON { return }

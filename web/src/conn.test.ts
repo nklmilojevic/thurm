@@ -106,8 +106,14 @@ test("the session ends with its socket, and the next socket starts a new one", (
   conn.disconnect();
   expect(conn.client).toBeNull();
   expect(conn.open).toBe(false);
+  expect(conn.isStopped()).toBe(true);
   expect(states.at(-1)).toBe("closed");
+  // Passive reconnect (e.g. visibilitychange) does not override disconnect/stopped.
   conn.connect();
+  expect(FakeSocket.all.length).toBe(1);
+  // Explicit user Connect resets stopped and opens a new socket.
+  conn.connect({ resetStopped: true });
+  expect(conn.isStopped()).toBe(false);
   expect(FakeSocket.all.length).toBe(2);
   FakeSocket.all[1].open();
   expect(clients).toBe(2);
@@ -138,4 +144,69 @@ test("no retry after Disconnect", () => {
   clock.now += 60_000;
   conn.tick();
   expect(FakeSocket.all.length).toBe(1);
+});
+
+test("stops reconnect loop on share revocation, auth close codes, or stopReconnect", () => {
+  const { conn, clock } = setup();
+  conn.connect();
+  FakeSocket.all[0].open();
+  FakeSocket.all[0].readyState = WebSocket.CLOSED;
+  FakeSocket.all[0].onclose?.({ code: 1001, reason: "share revoked" });
+  expect(conn.isStopped()).toBe(true);
+  clock.now += 60_000;
+  conn.tick();
+  conn.connect(); // Passive connect (e.g. visibilitychange) must stay stopped.
+  expect(FakeSocket.all.length).toBe(1);
+
+  for (const closeEv of [
+    { code: 1008, reason: "" },
+    { code: 4403, reason: "" },
+    { code: 1000, reason: "access changed" },
+  ]) {
+    const before = FakeSocket.all.length;
+    conn.connect({ resetStopped: true });
+    expect(FakeSocket.all.length).toBe(before + 1);
+    FakeSocket.all[before].open();
+    FakeSocket.all[before].readyState = WebSocket.CLOSED;
+    FakeSocket.all[before].onclose?.(closeEv);
+    expect(conn.isStopped()).toBe(true);
+    clock.now += 60_000;
+    conn.tick();
+    conn.connect();
+    expect(FakeSocket.all.length).toBe(before + 1);
+  }
+
+  const beforeManual = FakeSocket.all.length;
+  conn.connect({ resetStopped: true });
+  FakeSocket.all[beforeManual].open();
+  conn.stopReconnect();
+  expect(conn.isStopped()).toBe(true);
+  FakeSocket.all[beforeManual].readyState = WebSocket.CLOSED;
+  FakeSocket.all[beforeManual].onclose?.({ code: 1006, reason: "" });
+  clock.now += 60_000;
+  conn.tick();
+  conn.connect();
+  expect(FakeSocket.all.length).toBe(beforeManual + 1);
+});
+
+test("isStopped is already true when onState closed fires for terminal share close", () => {
+  let stoppedAtClose = false;
+  FakeSocket.all = [];
+  const conn = new Conn(
+    () => {},
+    (s) => {
+      if (s === "closed") stoppedAtClose = conn.isStopped();
+    },
+    {
+      url: () => "ws://test/v1/connect",
+      socket: () => new FakeSocket() as unknown as WebSocket,
+      client: fakeClient,
+      now: () => 0,
+    },
+  );
+  conn.connect();
+  FakeSocket.all[0].open();
+  FakeSocket.all[0].readyState = WebSocket.CLOSED;
+  FakeSocket.all[0].onclose?.({ code: 4403, reason: "" });
+  expect(stoppedAtClose).toBe(true);
 });

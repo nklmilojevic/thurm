@@ -5,6 +5,13 @@
 # written, then raises this. Leave it as it is.
 config_version = 9
 
+# SSH agent used for remote connections and `thurm remote forward --ssh-agent`:
+# "system" ($SSH_AUTH_SOCK / ~/.ssh/config), "1password", "secretive", "bitwarden",
+# "yubikey_agent", "gpg_agent", or "custom".
+ssh_agent = "system"
+# Custom SSH agent Unix socket path (used when `ssh_agent = "custom"`, supports leading `~/`).
+ssh_agent_socket = ""
+
 [font]
 # A family or a face name ("TX-02 Retina ExtraCondensed"). JetBrains Mono ships with Thurm.
 family = "JetBrains Mono"
@@ -42,6 +49,11 @@ nerd_font_symbols = true
 padding_x = 8.0
 # Space above and below the cells, in points.
 padding_y = 6.0
+# Extend edge cells' background colors into the padding: "automatic" (in full-screen
+# programs on the alternate screen), "always", or "off".
+padding_extend = "automatic"
+# Tint a split pane's header to match the top-edge program background when padding extends.
+program_header_color = false
 # Background opacity (0 to 1).
 opacity = 1.0
 # Blur what is behind the window when opacity < 1 (any value > 0 turns it on).
@@ -49,7 +61,7 @@ blur = 0
 # The backdrop of the chrome when opacity < 1: "theme" (the terminal background), "system" (blur),
 # "blend" (blur with the background over it) or "modern" (blur tinted as glass).
 material = "theme"
-# Treat Option as Alt/Meta: "none", "left", "right" or "both".
+# Treat Option as Alt/Meta: "none", "left", "right", "both", or "automatic".
 option_as_alt = "none"
 # Initial size of new windows, in cells.
 columns = 110
@@ -59,6 +71,8 @@ rows = 32
 confirm_close = true
 # Quit when the last window closes (like most macOS terminals, off: the app stays in the Dock).
 quit_after_last_window = false
+# Where Thurm shows its icon on macOS: "dock_only", "dock_and_menu_bar", or "menu_bar_only".
+app_icon_visibility = "dock_only"
 # Dim unfocused split panes (0 = off, 1 = fully).
 unfocused_split_dim = 0.25
 # Outline the focused split pane in the theme's accent color. View > Show Active Pane Border.
@@ -66,10 +80,16 @@ active_pane_border = false
 # Give the panes of a tab the same space again whenever one opens or closes (dragged dividers
 # stay until then). View > Equalize Splits does it on demand.
 auto_balance = true
-# Show the per-pane header strip with agent status in splits.
-pane_headers = true
+# Show the per-pane header strip with agent status in splits: "always", "hover", or "hidden".
+pane_headers = "always"
+# Show the top toolbar and tab strip: "always", "hover", or "hidden".
+toolbar_visibility = "always"
 # Space between split panes when pane headers show, in points.
 pane_gap = 6.0
+# Focus the split pane under the mouse pointer inside the active window.
+focus_follows_mouse = false
+# Zoom the terminal font size with trackpad pinch gestures.
+pinch_to_zoom = true
 # How fast panes open, close, move and zoom, and the sidebar, tab strip and toasts ease:
 # "normal", "slow" or "slower". macOS's Reduce motion turns them off whatever this says.
 animation_speed = "normal"
@@ -86,7 +106,7 @@ sidebar_all_workspaces = false
 # List the tabs of every host in the sidebar, under a header each: this Mac first, then each
 # remote host, with their workspaces under them. The hosts button at the top of the sidebar,
 # View > Tabs by Host.
-sidebar_by_host = false
+sidebar_by_host = true
 # With sidebar_by_host, list one host only: "" for every host, "local" for this Mac, or the
 # name of a remote host.
 sidebar_host = ""
@@ -97,13 +117,15 @@ sidebar_host = ""
 sidebar_active_only = false
 # Single-line rows in the sidebar: icon and title only, hiding the branch or directory line.
 # View > Compact Tabs.
-sidebar_compact = false
+sidebar_compact = true
 # Show what is left of a subscription's limits (the 5-hour and weekly windows) at the bottom of
 # the sidebar. View > Usage Limits in Sidebar.
 # Claude Code: read from Anthropic with Claude Code's sign-in.
 sidebar_usage_claude = false
 # Codex: read from its latest session log.
 sidebar_usage_codex = false
+# Antigravity: read via `agy usage --json`.
+sidebar_usage_agy = false
 # The mouse's back and forward buttons go back and forward through the tabs visited, as
 # Window > Back / Forward do, even while a program uses the mouse. Off, the program gets them.
 mouse_navigation_buttons = true
@@ -115,6 +137,13 @@ style = "block"   # block | beam | underline
 blink = false
 # Beam and underline thickness in points.
 thickness = 2.0
+# Animated cursor trail shader preset: "none", "warp", "sweep", "comet", "blaze",
+# "blaze_tapered", "blaze_no_trail", "rainbow", "gradient", or "frozen".
+shader = "none"
+# Optional path to a custom Shadertoy-compatible GLSL fragment shader (.glsl).
+shader_custom_path = ""
+# Minimum same-line horizontal cursor jump (in cells) that triggers the trail shader (0 = animate every move).
+shader_min_distance = 2
 
 [colors]
 # Built-in: thurm, thurm-light, tokyo-night, catppuccin-mocha, catppuccin-latte,
@@ -148,6 +177,10 @@ theme_palette = false
 blend_backgrounds = false
 # Read theme and program colors as wide-gamut Display P3 instead of sRGB (macOS).
 display_p3 = false
+# Blend text glyphs in linear color space with perceptual luminance correction.
+linear_blending = false
+# Theme neutral terminal and process icon tiles to match the active color theme.
+theme_icons = true
 
 [terminal]
 # Scrollback lines kept per pane.
@@ -170,13 +203,35 @@ image_memory_mib = 320
 word_separators = ",│`|:\"' ()[]{}<>\t"
 # Copy to the clipboard as soon as a selection is made.
 copy_on_select = false
+# Corner radius in points for text selection highlights (0 = square).
+selection_corner_radius = 3.0
+# Briefly sweep a specular highlight across selected text when copied.
+copy_pulse = true
 # Lines scrolled per line of wheel/trackpad movement.
 scroll_multiplier = 3.0
 # Trackpad scrolling moves by fractions of a line (primary screen, no mouse reporting).
 smooth_scroll = true
+# Smoothly animate reflowed rows and cross-fade from the previous frame during resize.
+smooth_resize = true
 # Tab at a prompt opens Thurm's completion menu (needs shell integration); otherwise the
 # shell's own completion runs.
 tab_completion = true
+# Policy for OSC 8 custom-scheme hyperlinks (plus `mailto:` / `ftp:` links): "ask", "always", or "never".
+custom_url_schemes = "ask"
+# Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
+trusted_url_schemes = []
+# Where primary-screen output anchors when there are empty rows: "top" or "bottom".
+terminal_anchor = "top"
+# When command block left gutter rails are shown: "quiet" (failed, folded, or hovered), "always", or "off".
+command_blocks_gutter = "quiet"
+# When the sticky command header docks at the top edge: "scrollback" (only when scrolled up), "always", or "off".
+command_blocks_sticky_header = "scrollback"
+# Show right-aligned duration and exit-code badges on finished command prompt rows.
+command_blocks_badges = true
+# Enable declarative command lenses over finished OSC 133 command blocks.
+command_lenses = true
+# Lens IDs to disable (e.g. ["files.ls", "search.rg"]).
+disabled_lenses = []
 
 # Variables for every shell and the programs it starts.
 [terminal.env]
@@ -184,8 +239,13 @@ tab_completion = true
 
 [session]
 # Keep layout, working directories and agents across app restarts and reboots.
-# Scrollback is never written to disk: after a reboot, panes start empty.
+# Scrollback stays in memory unless `persist_scrollback_encrypted` is enabled.
 persist = true
+# Opt-in: encrypt pane scrollback with a Keychain/keyring key so it survives reboots.
+# Plaintext scrollback is never written to disk.
+persist_scrollback_encrypted = false
+# Lifetime in seconds for encrypted persistent scrollback on disk (0 = disabled, max 2592000).
+persist_scrollback_ttl_secs = 86400
 # Seconds between snapshots of the session.
 snapshot_interval_secs = 15
 # "detach": quitting the app leaves shells running and reattaches next launch.
@@ -196,10 +256,16 @@ resume_agents = true
 # Re-run programs that reported a resume command with OSC 7577: "rules" (only commands matching
 # a trust rule), "all" (any verified report from an unwrapped process), or "off".
 resume_programs = "rules"
-# Include Thurm's built-in trust rules for OSC 7577 program resume (claude, codex, opencode, pi, agy).
+# Include Thurm's built-in trust rules for OSC 7577 program resume (claude, codex, gemini,
+# opencode, aider, pi, agy, nvim, vim, htop, btop, lazygit, ssh).
 resume_default_rules = true
+# Allow resuming programs whose resume rule sets `detect = true` from their live foreground
+# process when they did not emit an OSC 7577 report.
+resume_detect_foreground = true
 # Exit the daemon this many seconds after the last pane closed (0 = never).
 daemon_idle_exit_secs = 0
+# Park idle detached panes and suspend scrollback to encrypted temp files after this many seconds (0 = never).
+idle_suspend_secs = 1800
 
 # Trust an OSC 7577 resume command, or override/disable a built-in rule by `name`:
 # [[session.resume_rules]]
@@ -208,6 +274,12 @@ daemon_idle_exit_secs = 0
 # command = ["mytool", "resume", "<id>"]
 # dirs = ["~/code"]                 # optional: restrict where the program may resume
 # match_process = true              # require the owning process to match command[0]
+# drop_flags = ["--yolo"]           # strip dangerous or unwanted flags on resume
+# drop_value_flags = ["--token"]    # strip flag and its value (`--flag val` or `--flag=val`)
+# keep_flags = ["--model"]          # optional allowlist: keep only these extra flags
+# env_allowlist = ["LC_*"]          # bounded env vars / prefixes to preserve on resume
+# detect = false                    # also detect live foreground process without OSC 7577
+# resume_args = ["--continue"]      # extra args when resumed via foreground detection
 
 [security]
 # Enable Secure Keyboard Entry while a password prompt is detected (echo off).
@@ -244,11 +316,31 @@ idle_after_ms = 1500
 # Name tabs after what the agent session is about (Claude Code's own session title, or the
 # name given with /rename). Needs `thurm hooks install`.
 session_titles = true
+# Default view for panes running a supported coding agent: "terminal" or "chat".
+default_view = "terminal"
+# Surface background agents waiting for permission or input in a centered overlay stack.
+bring_to_middle = true
+# Milliseconds to wait after the last keystroke before surfacing a waiting agent (200 to 5000).
+bring_to_middle_pause_ms = 800
+# Order minimized floating pane chips by urgency (permission, question, failed, done, working).
+parked_urgency_sort = true
 # Launch presets for the command palette (default: every detected agent CLI on PATH).
 # presets = [{ name = "Claude (plan mode)", command = ["claude", "--permission-mode", "plan"] }]
 # Add Thurm's status hooks to Claude Code's / Codex's settings when one is launched without
 # them (what `thurm hooks install` does).
 install_hooks = true
+# Allow launching agents in `full_access` mode (bypassing approval prompts or sandboxes) from
+# the in-chat agent launcher. Host-only (`config.toml` only, ignored in `settings.toml`).
+launcher_allow_full_access = false
+# Allow remote callers (Tailscale, WireGuard, Iroh, SSH, mobile) to use `full_access` mode.
+# Also requires `launcher_allow_full_access = true`. Host-only (`config.toml` only).
+launcher_allow_remote_full_access = false
+
+# Optional per-provider model ID suggestions for launcher discovery (host-only, `config.toml`
+# only; does not restrict model IDs accepted on launch):
+# [agents.launcher_models]
+# claude = ["sonnet", "opus", "haiku"]
+# codex = ["gpt-5.4", "gpt-5.3-codex"]
 
 # Teach Thurm about another agent:
 # [[agents.define]]
@@ -261,12 +353,53 @@ install_hooks = true
 # launch = ["mybot"]
 # resume = ["mybot", "--continue"]
 
+# Declarative permission policy for coding agents (defaults to "ask" with no auto-allow rules).
+# [agents.policy]
+# What happens when no rule matches: "ask", "escalate", or "deny".
+# default = "ask"
+# Record permission policy decisions in the local audit log.
+# audit_enabled = true
+# Maximum number of permission audit log entries retained on disk (10 to 10000).
+# audit_max_entries = 1000
+
+# Ordered first-match permission policy rules for coding agents:
+# [[agents.policy.rules]]
+# name = "allow-cargo-test"
+# action = "allow"                  # "allow", "deny", "escalate", or "ask"
+# agents = ["claude"]               # optional: agent kinds (e.g. "claude", "codex")
+# tools = ["Bash"]                  # optional: tool name globs (e.g. "Bash", "Edit", "Read")
+# command_glob = "cargo test*"      # optional: shell command glob
+# command_regex = "^cargo test( |$)" # optional: bounded regex on command
+# path_glob = "src/**/*.rs"         # optional: path glob (repo-relative when within_repo = true)
+# workspace = "*"                   # optional: Thurm workspace name glob
+# repo = "*"                        # optional: git repo directory name glob
+# within_repo = true                # optional: defaults to true for "allow" rules
+# allow_outside_repo = false        # opt-in: allow paths outside the git repo
+# allow_shell_operators = false     # opt-in: allow pipes, &&, ;, redirections, subshells
+# allow_destructive = false         # opt-in: allow destructive commands or wrappers
+
+# Host-only ACP (Agent Client Protocol) agent chat settings.
+# Protected: only read from `config.toml`; ignored in `settings.toml` overlays.
+# [agents.acp]
+# auto_intercept = false            # opt-in: wrap agent CLIs in new Thurm shells to open ACP chat
+# keep_tui = []                     # agent ids kept in their native TUI when auto_intercept is true
+#
+# Define custom ACP-speaking agent adapters (ids must be unique and not collide with built-ins):
+# [[agents.acp.custom]]
+# id = "my-acp-agent"
+# name = "My ACP Agent"
+# program = "my-acp-agent"
+# args = ["--acp"]
+# env = { MY_FLAG = "1" }           # optional environment overrides
+
 [programs]
 # Show known programs (Neovim, Node, htop…) with an icon for their kind in pane headers and
 # the sidebar.
 detect = true
 # Show the program's name in place of its process name in titles ("Neovim" for "nvim").
 names = true
+# Delegate Cmd+D / Cmd+Shift+D splits to Neovim when focused inside a `thurm-nvim` pane.
+nvim_split_delegation = true
 
 # Teach Thurm about another program, or override a built-in one by its id:
 # [[programs.define]]
@@ -281,10 +414,25 @@ names = true
 #   files docs; marks: neovim vim sofka
 
 [ai]
-# Apple Intelligence's on-device model (macOS 26+, Apple silicon, Apple Intelligence turned
-# on in System Settings). Nothing leaves the Mac. Off until enabled; the switches below pick
-# the features.
+# AI features for agent tab titles, waiting detection, notification summaries, and command
+# explanations. Off until `enabled = true`.
 enabled = false
+# Backend provider: "apple" (on-device Apple Intelligence, macOS 26+), "ollama", "mlx", or
+# "openai_compatible".
+provider = "apple"
+# Base URL for HTTP providers (default: "http://127.0.0.1:11434" for ollama,
+# "http://127.0.0.1:8080" for mlx; required for openai_compatible).
+endpoint = ""
+# Model identifier for HTTP providers (e.g. "llama3.2", "gpt-4o-mini").
+model = ""
+# Optional inline API key for HTTP providers (prefer `api_key_env` instead; written 0600 when set).
+# api_key = ""
+# Environment variable holding the API key for HTTP providers (e.g. "OPENAI_API_KEY").
+api_key_env = ""
+# HTTP request timeout in seconds (1 to 120).
+timeout_secs = 30
+# Allow sending terminal and agent text to non-loopback endpoints (requires https://).
+allow_remote_send = false
 # Name agent tabs after the task when the agent gives the session no title.
 titles = true
 # For agents without hooks: ask the model whether a quiet agent waits for an answer that no
@@ -302,6 +450,13 @@ enabled = true
 relay = ""
 # Optional registration code for a custom relay; Pair iPhone puts it in the pairing code.
 code = ""
+
+[ios]
+# `thurm ios run` installs iOS builds on your phone from anywhere. iOS needs a small manifest from
+# an https:// address that is not the phone; see the docs for how to host one (empty: off).
+manifest_url = ""
+# Loopback port of the install pages (0: any free one). Another free port is used while it is taken.
+port = 47811
 
 [tailscale]
 # Serve the daemon over Tailscale as its own device on your tailnet, so your phone and other
@@ -328,6 +483,10 @@ serve_socket = false
 # Serve the browser client on the node's HTTPS address, at https://HOSTNAME.YOUR-TAILNET.ts.net/.
 # Needs enabled.
 web = false
+# Explicit https:// relay and discovery origins permitted in the browser client's CSP
+# `connect-src` for `#iroh=` connections (e.g. ["https://relay.example.com", "https://dns.iroh.link"]).
+# Empty preserves the strict WebSocket-only same-origin CSP.
+web_iroh_connect_origins = []
 # A coordination server to sign in to instead of Tailscale's, e.g. a headscale:
 # "https://headscale.example.com". Empty is Tailscale's. Changing it signs the node in again.
 control_url = ""
@@ -335,6 +494,14 @@ control_url = ""
 # tailnet address without TLS, e.g. ":7297". The tailnet's WireGuard encrypts the hop, and the
 # same caller checks apply. Empty is off.
 plain_listen = ""
+
+[iroh.listen]
+# Serve the daemon over peer-to-peer Iroh QUIC with automatic NAT traversal and relay fallback.
+enabled = false
+# Publish and resolve peer addresses via public Pkarr/DNS discovery.
+discovery = true
+# Optional custom https:// relay URL (leave unset to use default relays).
+# relay_url = "https://relay.example.com"
 
 [plugins]
 # Run plugins: init.lua beside this file, and those in plugins/ (`thurm plugin list`).
@@ -354,6 +521,8 @@ channel = "auto"
 check_automatically = true
 # Download updates in the background and install them when Thurm quits.
 download_automatically = false
+# Relaunch quietly to install downloaded updates when idle (needs download_automatically).
+quiet_update_relaunch = false
 
 [quick_terminal]
 # A terminal that slides in from a screen edge on a global shortcut, from any app or Space.
@@ -399,13 +568,52 @@ animation_duration = 0.2
 # exec = ["~/bin/agent-done"]
 # min_secs = 0                 # command_finished only: commands that ran at least this long
 
+# Userspace WireGuard tunnels (`[wireguard.<name>]`): connect to remote hosts over an in-app
+# WireGuard tunnel without root or a system VPN profile. Reference a profile from [[remote]]
+# with `wireguard = "home"`.
+# [wireguard]
+# [wireguard.home]
+# endpoint = "vpn.example.com:51820"
+# server_public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# private_key_file = "~/.config/thurm/wg-home.key"
+# preshared_key_file = "~/.config/thurm/wg-home.psk"   # optional
+# address = "10.0.10.2/24"
+# mtu = 1280
+# persistent_keepalive_secs = 25
+# allowed_ips = ["10.0.10.0/24"]
+# config_file = "~/.config/thurm/home.conf"          # optional wg-quick .conf
+#
+# Direct userspace WireGuard daemon listener (`[wireguard.listen]`): accept authenticated
+# WireGuard peers directly without Tailscale.
+# [wireguard.listen]
+# enabled = false
+# listen = "0.0.0.0:51820"
+# port = 7297
+# private_key_file = "~/.config/thurm/wg-listen.key"
+# address = "10.77.0.1/24"
+# mtu = 1280
+# [[wireguard.listen.peers]]
+# name = "phone"
+# public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# preshared_key_file = "~/.config/thurm/wg-phone.psk"   # optional
+# allowed_ips = ["10.77.0.2/32"]
+
 # Remote workspaces: thurmd on another machine (a Linux devbox, another Mac), reached with
-# the system ssh and shown next to local panes. `thurm remote add devbox devbox` writes one.
+# the system ssh and shown next to local panes (`mode = "thurmd"`), or plain SSH/Mosh hosts
+# without thurmd (`mode = "direct"`). `thurm remote add devbox devbox` writes one.
 # [[remote]]
 # name = "devbox"          # shown in the sidebar; `thurm --remote devbox agents`
 # host = "devbox"          # ssh target: a Host alias, user@host, or ssh://user@host:port
-# socket = "/run/user/1000/thurm-1000/thurmd.sock"   # optional; discovered otherwise
+# mode = "thurmd"          # "thurmd" (default) or "direct" (pure-Rust SSH/Mosh without thurmd)
+# socket = "/run/user/1000/thurm-1000/thurmd.sock"   # thurmd only; discovered otherwise
 # enabled = true
 # clipboard_read = "ask"   # OSC 52 reads by remote programs: "ask", "always" or "never"
-# forward_links = true     # open its localhost links through a forward to this Mac
+# forward_links = true     # thurmd only: open localhost links through a forward to this Mac
 # icon = "mac-studio"      # sidebar icon: mac-studio, mac-mini, macbook, imac, mac-pro, pc, server, cloud, cpu, drive, terminal, or an SF Symbol
+# wireguard = "home"       # optional [wireguard.<name>] tunnel profile
+# transport = "mosh"       # direct only: "mosh" (SSH fallback), "mosh_only", or "ssh"
+# user = "deploy"          # direct only: optional SSH username override
+# identity_file = "~/.ssh/id_ed25519"   # direct only: optional private key path
+# host_keys = ["SHA256:..."]            # direct only: pinned host key fingerprints (else known_hosts)
+# mosh_server = "/opt/homebrew/bin/mosh-server"   # direct only: optional remote mosh-server path
+# mosh_ports = "60000:61000"            # direct only: optional UDP port or START:END range

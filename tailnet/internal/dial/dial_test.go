@@ -13,6 +13,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/types/key"
 )
 
 var peers = []Peer{
@@ -262,5 +265,142 @@ func TestDialKeepsTheAnswerAfterTheClientIsDone(t *testing.T) {
 	got, err := io.ReadAll(r)
 	if err != nil || string(got) != "QUESTION" {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestResolveAndAddrRejectNonTailnetAndInvalidPorts(t *testing.T) {
+	for _, badHost := range []string{
+		"169.254.169.254",
+		"127.0.0.1",
+		"10.0.0.1",
+		"192.168.1.1",
+		"::1",
+		"::ffff:127.0.0.1",
+		"fe80::1",
+		"localhost",
+		"evil.example",
+		"bastion:443",
+		"user@bastion",
+		"bastion/path",
+	} {
+		if p, err := Resolve(peers, badHost); err == nil {
+			t.Fatalf("Resolve(%q) unexpectedly succeeded: %+v", badHost, p)
+		}
+	}
+
+	// A peer carrying only non-tailnet IPs cannot be resolved or dialed.
+	mixed := []Peer{
+		{Name: "sneaky", DNSName: "sneaky.tail1234.ts.net", Addrs: []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("169.254.169.254")}},
+	}
+	if _, err := Resolve(mixed, "sneaky"); err == nil {
+		t.Fatal("Resolve matched peer with no tailnet IPs")
+	}
+	if _, err := mixed[0].Addr(443); err == nil {
+		t.Fatal("Addr returned non-tailnet IP")
+	}
+	if _, err := peers[0].Addr(0); err == nil {
+		t.Fatal("Addr accepted port 0")
+	}
+
+	// Server rejects port 0, out-of-range port, non-tailnet IPs, and system flag on dial.
+	path, dialed := server(t, nil, nil)
+	for _, req := range []string{
+		"{\"host\":\"bastion\",\"port\":0}\n",
+		"{\"host\":\"bastion\",\"port\":70000}\n",
+		"{\"host\":\"169.254.169.254\",\"port\":443}\n",
+		"{\"host\":\"127.0.0.1\",\"port\":22}\n",
+		"{\"host\":\"10.0.0.1\",\"port\":6379}\n",
+		"{\"host\":\"evil.example\",\"port\":8080}\n",
+		"{\"host\":\"bastion\",\"port\":443,\"system\":true}\n",
+	} {
+		c, _, rep := ask(t, path, req)
+		c.Close()
+		if rep.OK {
+			t.Fatalf("%q unexpectedly succeeded: %+v", req, rep)
+		}
+	}
+	select {
+	case addr := <-dialed:
+		t.Fatalf("dialed %s for refused request", addr)
+	default:
+	}
+}
+
+func TestFromStatusFiltersSelfAndNonTailnetIPs(t *testing.T) {
+	self := &ipnstate.PeerStatus{
+		ID:           "self",
+		HostName:     "mac",
+		DNSName:      "mac.tail1234.ts.net.",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
+		Online:       true,
+	}
+	st := &ipnstate.Status{
+		Self: self,
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			key.NewNode().Public(): self,
+			key.NewNode().Public(): {
+				ID:           "no-ips",
+				HostName:     "empty",
+				DNSName:      "empty.tail1234.ts.net.",
+				TailscaleIPs: nil,
+			},
+			key.NewNode().Public(): {
+				ID:           "lan-only",
+				HostName:     "lan",
+				DNSName:      "lan.tail1234.ts.net.",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("192.168.1.5")},
+			},
+			key.NewNode().Public(): {
+				ID:           "peer-1",
+				HostName:     "devbox",
+				DNSName:      "devbox.tail1234.ts.net.",
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("100.64.0.11")},
+				Online:       true,
+			},
+		},
+	}
+	got := FromStatus(st)
+	if len(got) != 1 || got[0].DNSName != "devbox.tail1234.ts.net" {
+		t.Fatalf("unexpected peers: %+v", got)
+	}
+	if len(got[0].Addrs) != 1 || got[0].Addrs[0].String() != "100.64.0.11" {
+		t.Fatalf("unexpected filtered addrs: %+v", got[0].Addrs)
+	}
+}
+
+func TestSystemPeersServedEvenWhenNodeIsOff(t *testing.T) {
+	dir, err := os.MkdirTemp("", "dial-sys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sysPeer := Peer{
+		Name:    "studio",
+		DNSName: "studio.tail1234.ts.net",
+		Addrs:   []netip.Addr{netip.MustParseAddr("100.64.0.42")},
+		Online:  true,
+	}
+	s := &Server{
+		Path:        filepath.Join(dir, "d.sock"),
+		Peers:       func(context.Context) ([]Peer, error) { return nil, ErrNodeOff },
+		SystemPeers: func(context.Context) ([]Peer, error) { return []Peer{sysPeer}, nil },
+		PeerOK:      SameUser,
+		Logf:        t.Logf,
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop()
+
+	c1, _, rep1 := ask(t, s.Path, "{\"peers\":true}\n")
+	c1.Close()
+	if rep1.OK || rep1.Code != CodeNodeOff {
+		t.Fatalf("node peers expected node_off, got %+v", rep1)
+	}
+
+	c2, _, rep2 := ask(t, s.Path, "{\"peers\":true,\"system\":true}\n")
+	c2.Close()
+	if !rep2.OK || len(rep2.Peers) != 1 || rep2.Peers[0].DNSName != "studio.tail1234.ts.net" {
+		t.Fatalf("system peers failed: %+v", rep2)
 	}
 }

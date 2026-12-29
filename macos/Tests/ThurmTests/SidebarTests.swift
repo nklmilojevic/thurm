@@ -108,9 +108,11 @@ final class SidebarTests: XCTestCase {
         XCTAssertEqual(TabSidebarViewController.listingOrder(tabs) { _ in nil }, tabs)
     }
 
-    /// Off, or with every workspace listed (under the workspace), tabs keep their tab order.
+    /// Off, or with every workspace listed (under the workspace or host), tabs keep their tab order.
     func testGroupingByRepositoryFollowsTheSettings() {
         let config = AppConfig()
+        XCTAssertFalse(TabSidebarViewController.groupsByRepo(config))
+        config.sidebarByHost = false
         XCTAssertTrue(TabSidebarViewController.groupsByRepo(config))
         config.sidebarGroupByRepo = false
         XCTAssertFalse(TabSidebarViewController.groupsByRepo(config))
@@ -446,6 +448,7 @@ final class CompactTabSidebarTests: XCTestCase {
         manager.workspaces = []
         manager.panes = [:]
         manager.config.sidebarTabs = true
+        manager.config.sidebarByHost = false
         manager.config.sidebarGroupByRepo = false
     }
 
@@ -604,9 +607,28 @@ final class CompactTabSidebarTests: XCTestCase {
         XCTAssertEqual(cell.shownShortcut, "updated 20s ago")
     }
 
+    /// `AppConfig` defaults to compact, all-hosts sidebar mode with no usage panels enabled.
+    func testAppConfigSidebarDefaults() {
+        let cfg = AppConfig()
+        XCTAssertTrue(cfg.sidebarTabs)
+        XCTAssertTrue(cfg.sidebarCompact)
+        XCTAssertTrue(cfg.sidebarByHost)
+        XCTAssertNil(cfg.sidebarHost)
+        XCTAssertTrue(cfg.sidebarUsage.isEmpty)
+
+        cfg.apply([:])
+        XCTAssertTrue(cfg.sidebarTabs)
+        XCTAssertTrue(cfg.sidebarCompact)
+        XCTAssertTrue(cfg.sidebarByHost)
+        XCTAssertNil(cfg.sidebarHost)
+        XCTAssertTrue(cfg.sidebarUsage.isEmpty)
+    }
+
     /// `AppConfig` parses `window.sidebar_compact`, and `View > Compact Tabs` validates properly.
     func testConfigParsingAndMenuValidation() throws {
         let cfg = AppConfig()
+        XCTAssertTrue(cfg.sidebarCompact)
+        cfg.apply(["config": ["window": ["sidebar_compact": false]]])
         XCTAssertFalse(cfg.sidebarCompact)
         cfg.apply(["config": ["window": ["sidebar_compact": true]]])
         XCTAssertTrue(cfg.sidebarCompact)

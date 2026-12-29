@@ -24,11 +24,12 @@ extension SessionManager {
             }
             return
         }
-        let saved = fetched.layout
+        let saved = TabFlagPersistence.applyingSavedFlags(to: fetched.layout)
         layoutRevision = fetched.rev
         restoreFailures = 0
         panes = panes.filter { $0.key.isRemote }
         for info in infos { panes[info.key] = info }
+        AgentStreamStore.shared.noteHostResynced(localHost)
         let listed = Set(infos.map(\.key))
         // Remote tabs come back as they were and attach once their host connects (tabs of a
         // host no longer configured go).
@@ -38,7 +39,9 @@ extension SessionManager {
         // earlier window of the layout claimed (a layout saved after a double restore lists
         // them twice).
         var placed = Set(liveTabs.flatMap { $0.content.paneIds })
+        var placedBrowsers = Set(liveTabs.flatMap { $0.content.browserIds })
         var layout = saved
+        layout.sanitizeBrowsers()
         layout.retainPanes { key in
             !placed.contains(key) && (key.isRemote ? remotes.contains(key.host) : listed.contains(key))
         }
@@ -46,24 +49,30 @@ extension SessionManager {
         if let quick = layout.quick {
             QuickTerminal.shared.restore(quick)
             placed.formUnion(quick.panes)
+            placedBrowsers.formUnion(quick.allBrowsers.map(\.id))
         }
 
         // Hidden workspaces' panes are in use too (they run until a window shows them), and
         // the quick terminal's.
         var used = Set(layout.workspaces.flatMap { $0.tabs.flatMap { $0.panes } })
         used.formUnion(layout.quick?.panes ?? [])
+        var frontWindow: NSWindow?
         for var w in layout.windows {
-            w.tabs = w.tabs.filter { tab in tab.panes.allSatisfy { !placed.contains($0) } }
+            w.tabs = w.tabs.filter { tab in
+                !tab.surfaces.isEmpty
+                    && tab.panes.allSatisfy { !placed.contains($0) }
+                    && tab.allBrowsers.allSatisfy { !placedBrowsers.contains($0.id) }
+            }
+            guard !w.tabs.isEmpty else { continue }
             placed.formUnion(w.tabs.flatMap { $0.panes })
-            // Thurm has one window: the front one of the layout. Older layouts' other windows
-            // come back as workspaces in the background.
-            if regularControllers.isEmpty {
-                restoreWindow(w)
-            } else {
-                hideWindowLayout(w)
+            placedBrowsers.formUnion(w.tabs.flatMap { $0.allBrowsers.map(\.id) })
+            let restored = restoreWindow(w)
+            if frontWindow == nil {
+                frontWindow = restored
             }
             used.formUnion(w.tabs.flatMap { $0.panes })
         }
+        frontWindow?.makeKeyAndOrderFront(nil)
 
         // Panes that exist but are not in the layout: tabs of a workspace in the background.
         let orphans = infos.filter { !used.contains($0.key) }.map { $0.key }
@@ -80,38 +89,37 @@ extension SessionManager {
             }
         }
         sessionReady = true
+        PendingPermissionStore.shared.syncFromPanes(Array(panes.values), hostFilter: localHost)
         prewarmHiddenWorkspaces()
         TailscaleService.shared.refresh()
+        TodoStore.shared.syncAll(host: localHost)
+        Task { @MainActor [weak self] in
+            _ = try? await TasksStore.shared.listTasks()
+            self?.reconcileCompareGroups()
+        }
         syncUiWindowState(force: true)
         saveLayoutNow(force: true)
         focusChanged()
         onSessionReady?()
     }
 
-    /// A saved window's tabs as a workspace in the background.
-    private func hideWindowLayout(_ w: WindowLayout) {
-        guard !w.tabs.isEmpty else { return }
-        var ws = workspace(w.workspace)
-        if ws == nil || (ws.map { isShown($0) || !$0.hiddenTabs.isEmpty } ?? false) {
-            ws = makeWorkspace(host: w.tabs.first?.focusedKey.host ?? localHost)
-        }
-        ws?.hiddenTabs = w.tabs
-        ws?.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
-    }
-
-    private func restoreWindow(_ w: WindowLayout) {
+    @discardableResult
+    func restoreWindow(_ w: WindowLayout) -> NSWindow? {
         var frame: NSRect?
         if let f = w.frame, f.count == 4, f[2] > 50, f[3] > 50 {
             frame = clampToScreens(NSRect(x: f[0], y: f[1], width: f[2], height: f[3]))
         }
         // Older layouts have no workspaces, and two windows can't show the same one.
         var ws = workspace(w.workspace)
+        let firstHost = w.tabs.first.flatMap { tab in
+            tab.panes.first?.host ?? tab.allBrowsers.first?.effectiveHost
+        } ?? localHost
         if ws == nil || (ws.map { isShown($0) } ?? false) {
-            ws = makeWorkspace(host: w.tabs.first?.focusedKey.host ?? localHost)
+            ws = makeWorkspace(host: firstHost)
         }
         if config.sidebarTabs {
             let items = w.tabs.map { TabItem(layout: $0) }
-            guard !items.isEmpty else { return }
+            guard !items.isEmpty else { return nil }
             let selectedIndex = min(max(0, w.selectedTab), items.count - 1)
             let c = makeController(tabs: items, selectedIndex: selectedIndex, frame: frame)
             c.workspaceID = ws?.id ?? 0
@@ -120,16 +128,13 @@ extension SessionManager {
             if w.fullscreen, let win = c.window, !win.styleMask.contains(.fullScreen) {
                 win.toggleFullScreen(nil)
             }
-            return
+            return c.window
         }
         var created: [TerminalWindowController] = []
         withWorkspaceSwitchBatch {
             for tab in w.tabs {
-                let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
-                                       title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingHidden: tab.floatingHidden)
+                let c = makeController(tabs: [TabItem(layout: tab)], frame: frame)
                 c.workspaceID = ws?.id ?? 0
-                c.adopt(tab)
                 if let prev = created.last {
                     attachAsTab(c, to: prev)
                 } else {
@@ -138,7 +143,7 @@ extension SessionManager {
                 created.append(c)
             }
         }
-        guard !created.isEmpty else { return }
+        guard !created.isEmpty else { return nil }
         let selected = created[min(max(0, w.selectedTab), created.count - 1)]
         selected.window?.makeKeyAndOrderFront(nil)
         for c in created { c.updateTitle() }
@@ -146,6 +151,7 @@ extension SessionManager {
         if w.fullscreen, let win = selected.window, !win.styleMask.contains(.fullScreen) {
             win.toggleFullScreen(nil)
         }
+        return selected.window
     }
 
     /// Keeps restored windows on a connected screen.
@@ -220,8 +226,10 @@ extension SessionManager {
             return
         }
         guard Core.shared.isConnected else { return }
-        guard let json = buildLayout().jsonString() else { return }
+        let built = buildLayout()
+        guard let json = built.jsonString() else { return }
         if !force && json == lastLayoutJSON { return }
+        TabFlagPersistence.save(built)
         lastLayoutJSON = json
         if blocking {
             // At quit: a daemon that stopped answering must not hold up Quit (or an update).
@@ -380,9 +388,11 @@ extension SessionManager {
                     let incomingDate = Date(timeIntervalSince1970: TimeInterval(wsLayout.lastActive))
                     if incomingDate > existing.lastActive { existing.lastActive = incomingDate }
                     if !isShown(existing) {
-                        let clampedSel = wsLayout.tabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), wsLayout.tabs.count - 1)
-                        if existing.hiddenTabs != wsLayout.tabs || existing.hiddenSelectedTab != clampedSel {
-                            existing.hiddenTabs = wsLayout.tabs
+                        let existingTabs = existing.cachedTabs?.map { $0.tabLayout() } ?? existing.hiddenTabs
+                        let adjustedTabs = Self.preservingLocalFlags(wsLayout.tabs, from: existingTabs)
+                        let clampedSel = adjustedTabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), adjustedTabs.count - 1)
+                        if existing.hiddenTabs != adjustedTabs || existing.hiddenSelectedTab != clampedSel {
+                            existing.hiddenTabs = adjustedTabs
                             existing.hiddenSelectedTab = clampedSel
                         }
                     }
@@ -405,7 +415,8 @@ extension SessionManager {
                         ws = workspaces.first(where: { $0.host == host && !retainedWsIDs.contains($0.id) })
                             ?? makeWorkspace(host: host)
                     }
-                    ws.hiddenTabs = w.tabs
+                    let existingTabs = ws.cachedTabs?.map { $0.tabLayout() } ?? ws.hiddenTabs
+                    ws.hiddenTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
                     ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
                     retainedWsIDs.insert(ws.id)
                 }
@@ -427,7 +438,8 @@ extension SessionManager {
                         if w.workspace != 0 {
                             let host = w.tabs.first?.focusedKey.host ?? localHost
                             let ws = ensureWorkspace(id: w.workspace, host: host)
-                            ws.hiddenTabs = w.tabs
+                            let existingTabs = ws.cachedTabs?.map { $0.tabLayout() } ?? ws.hiddenTabs
+                            ws.hiddenTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
                             ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
                             retainedWsIDs.insert(ws.id)
                         }
@@ -464,9 +476,26 @@ extension SessionManager {
 
             invalidateLiveTabIndex()
             refreshSidebars()
+            reconcileCompareGroups()
             for c in liveControllers { c.updateTitle() }
+            BringToMiddleCoordinator.shared.refresh()
         }
         lastLayoutJSON = buildLayout().jsonString()
+    }
+
+    static func preservingLocalFlags(_ incomingTabs: [TabLayout], from existingTabs: [TabLayout]) -> [TabLayout] {
+        incomingTabs.map { tab in
+            guard tab.muted == nil || tab.unread == nil else { return tab }
+            let surfaceSet = Set(tab.surfaces)
+            guard !surfaceSet.isEmpty,
+                  let match = existingTabs.first(where: { !Set($0.surfaces).isDisjoint(with: surfaceSet) }) else {
+                return tab
+            }
+            var next = tab
+            if next.muted == nil { next.muted = match.muted }
+            if next.unread == nil { next.unread = match.unread }
+            return next
+        }
     }
 
     private func ensureWorkspace(id: UInt64, host: HostId) -> Workspace {
@@ -486,23 +515,25 @@ extension SessionManager {
         preserveExistingHandoff: Bool = false
     ) {
         let oldTabs = c.tabs
+        let oldBrowserIDs = Set(oldTabs.flatMap(\.content.browserIds))
         var usedOld = Set<Int>()
         var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
-        // First pass: exact pane-set match.
+        // First pass: exact surface-set match.
         for (ni, newTab) in windowLayout.tabs.enumerated() {
-            let newSet = Set(newTab.panes)
-            if let oi = oldTabs.indices.first(where: { !usedOld.contains($0) && Set(oldTabs[$0].content.paneIds) == newSet }) {
+            let newSet = Set(newTab.surfaces)
+            guard !newSet.isEmpty else { continue }
+            if let oi = oldTabs.indices.first(where: { !usedOld.contains($0) && Set(oldTabs[$0].content.surfaceIds) == newSet }) {
                 usedOld.insert(oi)
                 matches[ni] = oi
             }
         }
-        // Second pass: overlapping panes (splits added or removed).
+        // Second pass: overlapping surfaces (splits added or removed).
         for (ni, newTab) in windowLayout.tabs.enumerated() where matches[ni] == nil {
-            let newSet = Set(newTab.panes)
+            let newSet = Set(newTab.surfaces)
             let best = oldTabs.indices
                 .filter { !usedOld.contains($0) }
                 .compactMap { oi -> (Int, Int)? in
-                    let overlap = Set(oldTabs[oi].content.paneIds).intersection(newSet).count
+                    let overlap = Set(oldTabs[oi].content.surfaceIds).intersection(newSet).count
                     return overlap > 0 ? (oi, overlap) : nil
                 }
                 .max { $0.1 < $1.1 }
@@ -528,7 +559,7 @@ extension SessionManager {
                 let existing = oldTabs[oi]
                 let priorHandoff = existing.handoffID
                 existing.titleOverride = newTab.title
-                existing.adopt(newTab)
+                existing.adopt(newTab, preserveLocalTabFlags: true)
                 if preserveExistingHandoff && newTab.handoff == nil {
                     existing.handoffID = priorHandoff
                 }
@@ -537,6 +568,10 @@ extension SessionManager {
             } else {
                 reconciled.append(TabItem(layout: newTab))
             }
+        }
+        let liveBrowsers = Set(reconciled.flatMap(\.content.browserIds))
+        for orphan in oldBrowserIDs.subtracting(liveBrowsers) {
+            BrowserManager.shared.closeSurface(id: orphan)
         }
         guard !reconciled.isEmpty else { return }
         let selIdx = min(max(0, windowLayout.selectedTab), reconciled.count - 1)
@@ -559,24 +594,26 @@ extension SessionManager {
     ) {
         guard let anchor = controllers.first else { return }
         var used = Set<Int>()
+        let oldBrowserIDs = Set(controllers.flatMap(\.selectedTab.content.browserIds))
         var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
-        // First pass: exact pane-set match.
+        // First pass: exact surface-set match.
         for (ni, newTab) in windowLayout.tabs.enumerated() {
-            let newSet = Set(newTab.panes)
+            let newSet = Set(newTab.surfaces)
+            guard !newSet.isEmpty else { continue }
             if let ci = controllers.indices.first(where: {
-                !used.contains($0) && Set(controllers[$0].selectedTab.content.paneIds) == newSet
+                !used.contains($0) && Set(controllers[$0].selectedTab.content.surfaceIds) == newSet
             }) {
                 used.insert(ci)
                 matches[ni] = ci
             }
         }
-        // Second pass: overlapping panes.
+        // Second pass: overlapping surfaces.
         for (ni, newTab) in windowLayout.tabs.enumerated() where matches[ni] == nil {
-            let newSet = Set(newTab.panes)
+            let newSet = Set(newTab.surfaces)
             let best = controllers.indices
                 .filter { !used.contains($0) }
                 .compactMap { ci -> (Int, Int)? in
-                    let overlap = Set(controllers[ci].selectedTab.content.paneIds).intersection(newSet).count
+                    let overlap = Set(controllers[ci].selectedTab.content.surfaceIds).intersection(newSet).count
                     return overlap > 0 ? (ci, overlap) : nil
                 }
                 .max { $0.1 < $1.1 }
@@ -606,7 +643,7 @@ extension SessionManager {
                     let tab = controller.selectedTab
                     let priorHandoff = tab.handoffID
                     tab.titleOverride = newTab.title
-                    tab.adopt(newTab)
+                    tab.adopt(newTab, preserveLocalTabFlags: true)
                     if preserveExistingHandoff && newTab.handoff == nil {
                         tab.handoffID = priorHandoff
                     }
@@ -615,22 +652,17 @@ extension SessionManager {
                     reconciled.append(controller)
                     previous = controller
                 } else {
-                    let created = makeController(
-                        root: SplitNode(layout: newTab.root),
-                        focused: newTab.focusedKey,
-                        zoomed: newTab.zoomedKey,
-                        title: newTab.title,
-                        frame: nil,
-                        floating: newTab.floating,
-                        floatingHidden: newTab.floatingHidden
-                    )
+                    let created = makeController(tabs: [TabItem(layout: newTab)], frame: nil)
                     created.workspaceID = wsID
-                    created.adopt(newTab)
                     attachAsTab(created, to: previous)
                     created.updateTitle()
                     reconciled.append(created)
                     previous = created
                 }
+            }
+            let liveBrowsers = Set(reconciled.flatMap(\.selectedTab.content.browserIds))
+            for orphan in oldBrowserIDs.subtracting(liveBrowsers) {
+                BrowserManager.shared.closeSurface(id: orphan)
             }
             if !reconciled.isEmpty {
                 for ci in controllers.indices where !used.contains(ci) {
@@ -718,8 +750,76 @@ extension SessionManager {
     /// Shows `name` in every window without saving it (nil: back to the configured theme).
     /// Only colors change, so this is cheap enough to follow the arrow keys.
     func previewTheme(_ name: String?) {
-        guard let json = Core.shared.previewTheme(name),
-              let t = JSON.decode(json) as? [String: Any] else { return }
+        if let name {
+            if prePreviewTheme == nil {
+                prePreviewTheme = config.theme
+            }
+            guard let json = Core.shared.previewTheme(name),
+                  let t = JSON.decode(json) as? [String: Any] else { return }
+            applyPreviewThemeJSON(t)
+            return
+        }
+        let fallback = prePreviewTheme
+        prePreviewTheme = nil
+        if let json = Core.shared.previewTheme(nil),
+           let t = JSON.decode(json) as? [String: Any] {
+            applyPreviewThemeJSON(t)
+        } else {
+            let restored = fallback ?? AppConfig.load().theme
+            applyPreviewThemeJSON(restored.jsonObject())
+        }
+    }
+
+    /// Shows an in-memory `Theme` draft across every open pane without writing to disk (`nil`
+    /// restores the active configured theme).
+    func previewCustomTheme(_ draft: Theme?) {
+        guard let draft else {
+            let fallback = prePreviewTheme
+            prePreviewTheme = nil
+            if let raw = Core.shared.previewCustomTheme(nil),
+               let t = JSON.decode(raw) as? [String: Any] {
+                applyPreviewThemeJSON(t)
+            } else if let json = Core.shared.previewTheme(nil),
+                      let t = JSON.decode(json) as? [String: Any] {
+                applyPreviewThemeJSON(t)
+            } else {
+                let restored = fallback ?? AppConfig.load().theme
+                applyPreviewThemeJSON(restored.jsonObject())
+            }
+            return
+        }
+        if prePreviewTheme == nil {
+            prePreviewTheme = config.theme
+        }
+        if let raw = Core.shared.previewCustomTheme(draft),
+           let t = JSON.decode(raw) as? [String: Any] {
+            applyPreviewThemeJSON(t)
+        } else {
+            applyPreviewThemeJSON(draft.jsonObject())
+        }
+    }
+
+    /// Writes `draft` to `<config_dir>/themes/<name>.toml` atomically, reloads themes, and
+    /// activates it as the configured theme. Returns an error string on failure.
+    func saveAndSelectCustomTheme(_ draft: Theme) -> String? {
+        if let err = Core.shared.saveCustomTheme(draft) {
+            return err
+        }
+        prePreviewTheme = nil
+        _ = Core.shared.previewCustomTheme(nil)
+        ThemeCatalog.shared.invalidate(name: draft.name)
+        ThemeCatalog.shared.update(theme: draft)
+        config.themes = AppConfig.load().themes
+        guard chooseTheme(draft.name) else {
+            return "Could not activate custom theme '\(draft.name)'."
+        }
+        // Reload config quietly so `config.themes` includes the newly saved TOML and
+        // `forceThemeReload` ensures icons/panes redraw even if overwriting the active theme.
+        reloadConfig(notifyDaemon: false, showToast: false, forceThemeReload: true)
+        return nil
+    }
+
+    private func applyPreviewThemeJSON(_ t: [String: Any]) {
         config.theme = Theme(json: t)
         configGeneration &+= 1
         for c in liveControllers {
@@ -729,6 +829,9 @@ extension SessionManager {
                 for view in tab.content.views.values { view.needsRender = true }
             }
         }
+        SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        BringToMiddleCoordinator.shared.refreshTheme()
     }
 
     /// View > Theme > Browse Themes…: every theme in a filterable list. Moving through it shows
@@ -786,10 +889,24 @@ extension SessionManager {
 
     // MARK: - Config, fonts, and sidebar settings
 
-    func reloadConfig(notifyDaemon: Bool) {
+    func reloadConfig(notifyDaemon: Bool, showToast: Bool? = nil, forceThemeReload: Bool = false) {
+        prePreviewTheme = nil
         if notifyDaemon {
-            Core.shared.request("\"ReloadConfig\"")
+            let epoch = Core.shared.connectionEpoch(for: localHost)
+            Core.shared.requestAsync(object: "ReloadConfig", timeout: Core.mainThreadTimeout) { resp in
+                guard Core.shared.connectionEpoch(for: localHost) == epoch else { return }
+                if resp == nil {
+                    tlog("ReloadConfig failed: daemon did not answer")
+                    IrohService.shared.noteReloadFailure("Thurm's daemon did not answer.")
+                } else if let dict = resp as? [String: Any], let err = dict["error"] as? String {
+                    tlog("ReloadConfig failed: \(err)")
+                    IrohService.shared.noteReloadFailure(err)
+                } else {
+                    IrohService.shared.refreshStatus()
+                }
+            }
         }
+        let previousConfig = config
         config = AppConfig.load()
         config.loadWarnings += applyKeys()
         if let o = sidebarTabsOverride { config.sidebarTabs = o }
@@ -799,7 +916,17 @@ extension SessionManager {
         for (p, on) in sidebarUsageOverride {
             if on { config.sidebarUsage.insert(p) } else { config.sidebarUsage.remove(p) }
         }
-        applyConfigToUI()
+        var impact = ConfigReloadImpact.diff(old: previousConfig, new: config)
+        if forceThemeReload {
+            impact = ConfigReloadImpact(
+                invalidateFontShaper: impact.invalidateFontShaper,
+                updatePaneMetrics: impact.updatePaneMetrics,
+                invalidatePaneIcons: true,
+                themeChanged: true
+            )
+        }
+        applyConfigToUI(impact: impact)
+        TodoStore.shared.bumpTheme()
         UsageLimits.shared.configChanged()
         Core.shared.reloadRemoteEngines()
         Remotes.shared.configChanged()
@@ -807,27 +934,45 @@ extension SessionManager {
         TailscaleService.shared.configChanged()
         let quickError = QuickTerminal.shared.configChanged()
         let view = currentController?.content.focusedView
+        let shouldShowToast = showToast ?? notifyDaemon
         if let err = config.loadError {
             view?.showToast("Config error: \(err)", duration: 8)
         } else if let err = quickError {
             view?.showToast(err, duration: 8)
         } else if let warning = config.warningSummary {
             view?.showToast(warning, duration: 8)
-        } else if notifyDaemon {
+        } else if shouldShowToast {
             view?.showToast("Configuration reloaded")
         }
     }
 
-    func applyConfigToUI() {
-        FontShaper.invalidateAll()
+    func applyConfigToUI(impact: ConfigReloadImpact = .all) {
+        if impact.invalidateFontShaper {
+            FontShaper.invalidateAll()
+        }
+        if impact.invalidatePaneIcons {
+            PaneIcon.invalidateCache()
+        }
         configGeneration &+= 1
         reconcileTabStyleMode()
+        if impact.themeChanged || impact.invalidateFontShaper || impact.updatePaneMetrics {
+            AgentStreamStore.shared.bumpThemeRevision()
+        }
         for c in liveControllers {
             c.applyConfig()
             for tab in c.tabs {
                 tab.appliedConfigGeneration = configGeneration
-                for view in tab.content.views.values {
-                    view.metricsChanged()
+                if impact.updatePaneMetrics {
+                    for view in tab.content.views.values {
+                        view.metricsChanged()
+                    }
+                } else {
+                    for view in tab.content.views.values {
+                        if impact.themeChanged {
+                            view.updateMarkedTextOverlay()
+                        }
+                        view.needsRender = true
+                    }
                 }
                 tab.content.needsDisplay = true
             }
@@ -836,6 +981,11 @@ extension SessionManager {
         refreshSidebars()
         updateDockBadge()
         updateSecureInput()
+        MenuBarController.shared.applyConfig(config)
+        BringToMiddleCoordinator.shared.applyConfig()
+        SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        SettingsWindow.shared.reload()
     }
 
     /// Converts multi-tab live windows cleanly between single-window hosted tabs
@@ -916,31 +1066,44 @@ extension SessionManager {
         applyConfigToUI()
     }
 
-    /// Asks this Mac's daemon to run the `[[commands]]` entry `name`, for the focused pane when
-    /// it is one of this Mac's (a remote pane's id means nothing to it). A failure to start shows
-    /// in the pane; one later comes as a notification.
-    func runUserCommand(_ name: String, args: String? = nil) {
+    /// Asks the target daemon (`explicitHost`, or the focused host when it provides `name`, else
+    /// this Mac's daemon) to run action `name`. When running on the focused pane's daemon, passes
+    /// that pane's id, selection, and pointed file; when running a local action while focused on a
+    /// remote host, passes `no_pane = true` and `remote = focused.host`.
+    func runUserCommand(_ name: String, args: String? = nil, host explicitHost: HostId? = nil) {
         let view = currentController?.content.focusedView
-        var pane: Any = NSNull()
-        if let focused = currentController?.focusedPane, focused.host == localHost { pane = focused.id }
-        if Extensions.shared.available {
-            let focused = currentController?.focusedPane
-            let remote = focused.map { $0.host != localHost } ?? false
-            // What the action learns of where it runs: another host's pane by its host's name;
-            // in one of this Mac's, the selection and the file under the pointer.
+        let focused = currentController?.focusedPane
+        let targetHost: HostId
+        if let explicitHost {
+            targetHost = explicitHost
+        } else if let focused, focused.host != localHost, Extensions.shared.hasAction(name, on: focused.host) {
+            targetHost = focused.host
+        } else {
+            targetHost = localHost
+        }
+        if Extensions.shared.isAvailable(for: targetHost) {
+            let sameHost = focused.map { $0.host == targetHost } ?? false
+            let paneId: UInt64? = sameHost ? focused?.id : nil
+            let remoteMismatch = focused.map { $0.host != targetHost } ?? false
             var context: [String: Any] = [:]
-            if remote, let host = focused?.host {
-                context["remote"] = host
-            } else if let view {
+            if sameHost, let view {
                 if let text = view.selectedText() { context["selection"] = text }
                 if let file = view.pointedFile() { context["file"] = file }
+            } else if targetHost == localHost, let host = focused?.host, host != localHost {
+                context["remote"] = host
             }
-            Extensions.shared.run(name, args: args, pane: pane as? UInt64, noPane: remote,
-                                  context: context) { error in
+            Extensions.shared.run(name, args: args, pane: paneId, noPane: remoteMismatch,
+                                  context: context, host: targetHost) { error in
                 if let error { view?.showToast("\(name): \(error)", duration: 5) }
             }
             return
         }
+        if targetHost != localHost {
+            view?.showToast("\(name): \(targetHost) does not support plugin actions or is disconnected", duration: 5)
+            return
+        }
+        var pane: Any = NSNull()
+        if let focused, focused.host == localHost { pane = focused.id }
         Core.shared.requestAsync(object: ["RunCommand": ["name": name, "pane": pane]], timeout: 10) { resp in
             let error = (resp as? [String: Any]).flatMap { jsonString($0["error"]) }
                 ?? (resp == nil ? "Thurm's daemon is not connected" : nil)
@@ -953,7 +1116,9 @@ extension SessionManager {
     @discardableResult
     func applyKeys() -> [String] {
         let (keys, commands) = Extensions.shared.menuInput(keybindings: config.keybindings, commands: config.commands)
-        return MainMenu.applyKeys(keys, commands: commands)
+        let warnings = MainMenu.applyKeys(keys, commands: commands)
+        KeySequenceRegistry.shared.reload(configKeybindings: config.keybindings, commands: config.commands)
+        return warnings
     }
 
     func openConfigFile() {
@@ -976,16 +1141,96 @@ extension SessionManager {
 
     // MARK: - Command palette
 
+    /// Cached `SettingsDocument` keyed by `configGeneration` so opening the Command Palette or
+    /// filtering settings never performs synchronous disk I/O per keystroke.
+    func cachedSettingsDoc() -> SettingsDocument? {
+        if let cached = cachedSettingsDocument, cachedSettingsDocGeneration == configGeneration {
+            return cached
+        }
+        let raw = thurm_settings_json()
+        let text = raw.map { String(cString: $0) } ?? ""
+        if let raw { thurm_string_free(raw) }
+        guard let doc = SettingsDocument(json: text) else { return cachedSettingsDocument }
+        cachedSettingsDocument = doc
+        cachedSettingsDocGeneration = configGeneration
+        return doc
+    }
+
+    private func applyPaletteSetting(key: String, value: SettingPaletteValue) {
+        if let err = Core.shared.setSetting(key, value: value.anyValue) {
+            currentController?.content.focusedView?.showToast("\(key): \(err)", duration: 5)
+            return
+        }
+        cachedSettingsDocGeneration = .max
+    }
+
+    static func browserPaletteItems(in content: TabContentView) -> [CommandPalette.Item] {
+        let targets: [BrowserPaneController]
+        if let focused = content.focusedBrowserController {
+            targets = [focused]
+        } else {
+            targets = content.browserIds.compactMap { content.browserControllers[$0] }
+        }
+        let multi = targets.count > 1
+        var items: [CommandPalette.Item] = []
+        for browser in targets {
+            let sid = browser.surfaceID
+            let label = multi ? "Browser (\(sid))" : "Browser"
+            let urlDetail = multi ? "\(sid) · \(browser.logicalURLString)" : browser.logicalURLString
+            items.append(CommandPalette.Item(title: "\(label): Reload", detail: urlDetail) {
+                browser.reload(hard: false)
+            })
+            items.append(CommandPalette.Item(title: "\(label): Hard Reload", detail: urlDetail) {
+                browser.reload(hard: true)
+            })
+            items.append(CommandPalette.Item(title: "\(label): Focus Address Bar", detail: sid) {
+                content.focusSurface(.browser(sid))
+                browser.focusAddressBar()
+            })
+            items.append(CommandPalette.Item(title: "\(label): Toggle Console & Network", detail: sid) {
+                content.focusSurface(.browser(sid))
+                browser.toggleConsolePopover()
+            })
+            items.append(CommandPalette.Item(title: "\(label): Close Preview", detail: sid) {
+                SessionManager.shared.userCloseBrowser(sid)
+            })
+        }
+        return items
+    }
+
     /// ⌘⇧P: every command of the main menu (as enabled for the front window, with its
-    /// shortcut), plus agent launch presets and forking the focused agent's session.
+    /// shortcut), action-unified Settings toggles/pickers, live Theme Tweaker, plus agent launch
+    /// presets and forking the focused agent's session.
     func showCommandPalette() {
         var items = CommandPalette.menuCommands(NSApp.mainMenu)
+        if let c = currentController {
+            items.append(contentsOf: Self.browserPaletteItems(in: c.content))
+        }
         if let c = currentController, let agent = panes[c.focusedPane]?.agent, agent.sessionId != nil {
             items.append(CommandPalette.Item(title: "Fork \(agent.name) Session", detail: "in a split") {
                 SessionManager.shared.splitFocused(in: c, direction: .right, fork: true)
             })
         }
+        items.append(CommandPalette.Item(
+            title: "Customize Theme\u{2026}",
+            detail: "Appearance \u{00B7} Live Theme Tweaker",
+            searchText: "Customize Theme Live Theme Tweaker Colors Custom TOML",
+            navigate: { SettingsWindow.shared.open(highlighting: "colors.theme") },
+            action: { ThemeTweakerWindowController.shared.show() }
+        ))
+        if Core.shared.supportsProgramResumeV2() {
+            items.append(CommandPalette.Item(
+                title: "Program Resume\u{2026}",
+                detail: "Inspect or run resumable commands from restored panes",
+                searchText: "Program Resume Restore Command OSC 7577",
+                navigate: { SettingsWindow.shared.open(highlighting: "session.resume_programs") },
+                action: { [weak self] in
+                    self?.showProgramResumePicker()
+                }
+            ))
+        }
         items += remotePaletteItems()
+        items += taskAndHandoffPaletteItems()
         for preset in presets(for: currentHost) {
             let name = preset.name
             let detail = preset.command.joined(separator: " ")
@@ -1000,7 +1245,63 @@ extension SessionManager {
                 }
             })
         }
-        CommandPalette.shared.show(items: items, over: currentController?.window)
+        if let doc = cachedSettingsDoc() {
+            for desc in SettingsPaletteActions.generate(from: doc) {
+                switch desc.operation {
+                case .setValue(let key, let value):
+                    items.append(CommandPalette.Item(
+                        title: desc.title,
+                        detail: desc.detail,
+                        searchText: desc.searchText,
+                        shortcut: desc.shortcut,
+                        navigate: { SettingsWindow.shared.open(highlighting: key) },
+                        action: { [weak self] in
+                            self?.applyPaletteSetting(key: key, value: value)
+                        }
+                    ))
+                case .openInSettings(let key):
+                    items.append(CommandPalette.Item(
+                        title: desc.title,
+                        detail: desc.detail,
+                        searchText: desc.searchText,
+                        shortcut: desc.shortcut,
+                        navigate: { SettingsWindow.shared.open(highlighting: key) },
+                        action: { SettingsWindow.shared.open(highlighting: key) }
+                    ))
+                }
+            }
+        }
+        let blockHost: HostId = {
+            guard let tab = currentController?.selectedTab else { return localHost }
+            switch tab.content.focusedSurface {
+            case .pane(let key):
+                return key.host
+            case .browser(let id):
+                return tab.content.browserControllers[id]?.host
+                    ?? tab.content.root.browsers.first(where: { $0.id == id })?.effectiveHost
+                    ?? tab.content.floating.compactMap(\.browserSpec).first(where: { $0.id == id })?.effectiveHost
+                    ?? tab.host
+            case .pluginBlock(let key):
+                return key.effectiveHost
+            }
+        }()
+        for blockType in Extensions.shared.pluginBlockTypes(for: blockHost) {
+            items.append(CommandPalette.Item(
+                title: "New \(blockType.title) block",
+                detail: blockType.plugin,
+                searchText: "\(blockType.id) \(blockType.description ?? "") block plugin",
+                action: {
+                    Extensions.shared.openBlock(
+                        host: blockHost,
+                        plugin: blockType.plugin,
+                        kind: blockType.id,
+                        title: blockType.title
+                    )
+                }
+            ))
+        }
+        CommandPalette.shared.show(items: items, over: currentController?.window,
+                                   footer: "\u{21A9} run \u{00B7} \u{2318}, open setting")
     }
 
     /// View > Tabs in Sidebar: switch `window.tab_style` (every window follows). Saved to the
@@ -1093,5 +1394,51 @@ extension SessionManager {
     /// control characters escaped, so any host name saves as itself.
     static func tomlString(_ s: String) -> String {
         SessionStringLogic.tomlString(s)
+    }
+}
+
+/// Sidecar persistence for per-tab `muted` and `unread` flags in `UserDefaults` so restarts
+/// preserve them even if the daemon re-serializes `Layout` without optional UI fields.
+enum TabFlagPersistence {
+    private static let mutedKey = "ThurmMutedTabPanes"
+    private static let unreadKey = "ThurmUnreadTabPanes"
+
+    private static func keyString(_ pane: PaneKey) -> String { "\(pane.host):\(pane.id)" }
+
+    static func save(_ layout: Layout, defaults: UserDefaults = .standard) {
+        let allTabs = layout.windows.flatMap(\.tabs) + layout.workspaces.flatMap(\.tabs)
+        let muted = Array(Set(allTabs.filter { $0.muted == true }.flatMap(\.panes).map(keyString))).sorted()
+        let unread = Array(Set(allTabs.filter { $0.unread == true }.flatMap(\.panes).map(keyString))).sorted()
+        if (defaults.stringArray(forKey: mutedKey) ?? []) != muted {
+            defaults.set(muted, forKey: mutedKey)
+        }
+        if (defaults.stringArray(forKey: unreadKey) ?? []) != unread {
+            defaults.set(unread, forKey: unreadKey)
+        }
+    }
+
+    static func applyingSavedFlags(to layout: Layout, defaults: UserDefaults = .standard) -> Layout {
+        let muted = Set(defaults.stringArray(forKey: mutedKey) ?? [])
+        let unread = Set(defaults.stringArray(forKey: unreadKey) ?? [])
+        guard !muted.isEmpty || !unread.isEmpty else { return layout }
+        func apply(_ tab: TabLayout) -> TabLayout {
+            var copy = tab
+            let keys = tab.panes.map(keyString)
+            if copy.muted == nil && keys.contains(where: muted.contains) {
+                copy.muted = true
+            }
+            if copy.unread == nil && keys.contains(where: unread.contains) {
+                copy.unread = true
+            }
+            return copy
+        }
+        var out = layout
+        for i in out.windows.indices {
+            out.windows[i].tabs = out.windows[i].tabs.map(apply)
+        }
+        for i in out.workspaces.indices {
+            out.workspaces[i].tabs = out.workspaces[i].tabs.map(apply)
+        }
+        return out
     }
 }

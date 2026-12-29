@@ -4,19 +4,33 @@
 //! (`$THURM_PANE_ID`), prints plain text, supports `--json`, and uses exit codes
 //! (0 ok, 1 error, 124 wait timeout).
 
+mod acp;
 mod agent;
 mod agent_prompt;
 mod attach;
+mod browser;
 mod clip;
 mod cp;
+mod diff;
+mod emit;
 mod events;
 mod ext;
 mod hook_pgrp;
+mod ios;
+mod iroh;
 mod layouts;
+mod mcp;
+mod migrate;
+mod open;
 mod pair;
 mod remote;
+mod replay;
+mod share;
 mod skill;
 mod tailscale;
+mod task;
+mod todo;
+mod wireguard;
 
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -54,9 +68,9 @@ struct Cli {
 static REMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long `thurm send` waits between the text and its Enter.
-const SEND_ENTER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+pub(crate) const SEND_ENTER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
-fn remote_mode() -> bool {
+pub(crate) fn remote_mode() -> bool {
     REMOTE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -72,18 +86,54 @@ enum WorkspaceCmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliRemoteMode {
+    Thurmd,
+    Direct,
+}
+
+impl From<CliRemoteMode> for thurm_config::RemoteMode {
+    fn from(m: CliRemoteMode) -> Self {
+        match m {
+            CliRemoteMode::Thurmd => Self::Thurmd,
+            CliRemoteMode::Direct => Self::Direct,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliDirectTransport {
+    Mosh,
+    #[value(name = "mosh_only", alias = "mosh-only")]
+    MoshOnly,
+    Ssh,
+}
+
+impl From<CliDirectTransport> for thurm_config::DirectTransport {
+    fn from(t: CliDirectTransport) -> Self {
+        match t {
+            CliDirectTransport::Mosh => Self::Mosh,
+            CliDirectTransport::MoshOnly => Self::MoshOnly,
+            CliDirectTransport::Ssh => Self::Ssh,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum RemoteCmd {
     /// Add a host: checks the connection, offers to install Thurm there, writes `[[remote]]`.
     /// The address says how: user@host, a Host alias or ssh://user@host:port is ssh; a
     /// *.ts.net name or a wss:// or ws://ADDR:PORT address is the tailnet, with no ssh target
     /// (no install offer: give it one later with `thurm remote edit NAME --ssh`).
+    /// Pass `--mode direct` for plain SSH/Mosh hosts without `thurmd`.
     Add {
         name: String,
-        /// The host's address. With --tailnet, its ssh target, still used to install, check
-        /// and hand off; its host is the peer's name when --tailnet has none.
-        #[arg(value_name = "ADDRESS")]
-        address: String,
+        /// The host's address. Required unless `--iroh` is set. With `--tailnet` or `--iroh`,
+        /// its ssh target, still used to install, check and hand off; its host is the peer's name
+        /// when `--tailnet` has none. With `--mode direct`, user@host, host:port, [::1]:port,
+        /// ssh://user@host:port, or an ssh Host alias.
+        #[arg(value_name = "ADDRESS", required_unless_present = "iroh")]
+        address: Option<String>,
         /// The daemon's socket there (default: what `thurm socket-path` prints there).
         #[arg(long)]
         socket: Option<String>,
@@ -93,10 +143,40 @@ enum RemoteCmd {
         /// this Mac's Tailscale.
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PEER|URL")]
         tailnet: Option<String>,
+        /// Reach the daemon peer-to-peer over Iroh QUIC using its 64-char hex EndpointId.
+        #[arg(long, value_name = "ENDPOINT_ID", conflicts_with = "tailnet")]
+        iroh: Option<String>,
+        /// Optional custom `https://` Iroh relay URL (requires `--iroh`).
+        #[arg(long, value_name = "URL", requires = "iroh")]
+        iroh_relay: Option<String>,
         /// Sidebar icon for this host (e.g. mac-studio, mac-mini, macbook, server, or an SF Symbol).
         #[arg(long, value_name = "ICON")]
         icon: Option<String>,
-        /// Answer yes to every question.
+        /// Route SSH connections to this host through a `[wireguard.<profile>]` tunnel.
+        #[arg(long, value_name = "PROFILE", conflicts_with_all = ["tailnet", "iroh"])]
+        wireguard: Option<String>,
+        /// Connection mode: `thurmd` (remote daemon, default) or `direct` (pure-Rust SSH/Mosh).
+        #[arg(long, value_enum, default_value_t = CliRemoteMode::Thurmd)]
+        mode: CliRemoteMode,
+        /// Transport for `--mode direct` (`mosh`, `mosh_only`, or `ssh`; default: `mosh`).
+        #[arg(long, value_enum)]
+        transport: Option<CliDirectTransport>,
+        /// SSH username override for `--mode direct`.
+        #[arg(long, value_name = "USER")]
+        user: Option<String>,
+        /// Private key path for `--mode direct`.
+        #[arg(long, value_name = "PATH")]
+        identity_file: Option<String>,
+        /// Pinned server host key fingerprint (`SHA256:<base64>`) for `--mode direct` (repeatable).
+        #[arg(long = "host-key", value_name = "SHA256:...")]
+        host_keys: Vec<String>,
+        /// Remote `mosh-server` binary path for `--mode direct`.
+        #[arg(long, value_name = "PATH")]
+        mosh_server: Option<String>,
+        /// UDP port or `START:END` range for Mosh in `--mode direct`.
+        #[arg(long, value_name = "PORT|START:END")]
+        mosh_ports: Option<String>,
+        /// Answer yes to every question (never auto-trusts unknown host keys in `--mode direct`).
         #[arg(long, short = 'y', conflicts_with = "no")]
         yes: bool,
         /// Answer no to every question.
@@ -109,18 +189,62 @@ enum RemoteCmd {
     /// Forget a host (its daemon and panes keep running there).
     #[command(alias = "rm")]
     Remove { name: String },
-    /// Change a host's ssh target or sidebar icon.
+    /// Change a host's ssh target, sidebar icon, WireGuard profile, or direct SSH/Mosh options.
+    #[command(group(clap::ArgGroup::new("edit_fields").required(true).multiple(true)))]
     Edit {
         name: String,
-        /// The ssh target: a Host alias, user@host, or ssh://user@host:port.
-        #[arg(long, value_name = "TARGET", required_unless_present = "icon")]
+        /// The ssh target: a Host alias, user@host, host:port, or ssh://user@host:port.
+        #[arg(long, value_name = "TARGET", group = "edit_fields")]
         ssh: Option<String>,
         /// Sidebar icon (e.g. mac-studio, mac-mini, macbook, server, an SF Symbol, or "" for default).
-        #[arg(long, value_name = "ICON", required_unless_present = "ssh")]
+        #[arg(long, value_name = "ICON", group = "edit_fields")]
         icon: Option<String>,
+        /// Route SSH connections through a `[wireguard.<profile>]` tunnel.
+        #[arg(
+            long,
+            value_name = "PROFILE",
+            conflicts_with = "clear_wireguard",
+            group = "edit_fields"
+        )]
+        wireguard: Option<String>,
+        /// Detach the host's WireGuard tunnel profile.
+        #[arg(long, conflicts_with = "wireguard", group = "edit_fields")]
+        clear_wireguard: bool,
+        /// Direct transport for `mode = "direct"` hosts (`mosh`, `mosh_only`, or `ssh`).
+        #[arg(long, value_enum, group = "edit_fields")]
+        transport: Option<CliDirectTransport>,
+        /// SSH username override for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "USER", group = "edit_fields")]
+        user: Option<String>,
+        /// Private key path for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "PATH", group = "edit_fields")]
+        identity_file: Option<String>,
+        /// Pinned server host key fingerprints (`SHA256:<base64>`) for `mode = "direct"` hosts (replaces existing pins).
+        #[arg(
+            long = "host-key",
+            value_name = "SHA256:...",
+            conflicts_with = "clear_host_keys",
+            group = "edit_fields"
+        )]
+        host_keys: Vec<String>,
+        /// Clear pinned `host_keys` on a `mode = "direct"` host (falls back to `known_hosts`).
+        #[arg(long, conflicts_with = "host_keys", group = "edit_fields")]
+        clear_host_keys: bool,
+        /// Remote `mosh-server` binary path for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "PATH", group = "edit_fields")]
+        mosh_server: Option<String>,
+        /// UDP port or `START:END` range for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "PORT|START:END", group = "edit_fields")]
+        mosh_ports: Option<String>,
     },
     /// Connection state of one host (or all).
-    Status { name: Option<String> },
+    Status {
+        name: Option<String>,
+        /// For `mode = "direct"` hosts: probe live SSH reachability and host key trust without
+        /// needing `thurmd`.
+        #[arg(long)]
+        probe: bool,
+    },
     /// Install this build of Thurm on a host, and upgrade its daemon in place.
     Install {
         name: String,
@@ -148,19 +272,48 @@ enum RemoteCmd {
     /// The forwards the Thurm app has open (of one host, or all), with the connections each
     /// carries.
     Forwards { name: Option<String> },
-    /// Open a host's port on this machine (127.0.0.1) until interrupted, and print its URL.
+    /// Open a host's port on this machine (127.0.0.1), or forward the configured local SSH agent
+    /// socket to the host (`--ssh-agent`), until interrupted.
     Forward {
         name: String,
         /// The host's port, or a link to its localhost (`http://localhost:5173/app`).
-        #[arg(value_name = "PORT|URL")]
-        target: String,
+        #[arg(
+            value_name = "PORT|URL",
+            required_unless_present = "ssh_agent",
+            conflicts_with = "ssh_agent"
+        )]
+        target: Option<String>,
         /// The local port (default: the host's port number when free, else one remembered or
         /// free).
-        #[arg(long, value_name = "PORT")]
+        #[arg(long, value_name = "PORT", conflicts_with = "ssh_agent")]
         local: Option<u16>,
         /// Print the URL without opening it in the browser.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ssh_agent")]
         no_open: bool,
+        /// Forward the configured local SSH agent socket safely on demand until interrupted.
+        #[arg(long)]
+        ssh_agent: bool,
+    },
+    /// Discover peers on the tailnet and probe their Thurm daemons
+    Discover {
+        /// Show all netmap peers, including ones without a reachable Thurm daemon.
+        #[arg(long)]
+        all: bool,
+        /// Also probe plain ws://...:7297 over the embedded tailnet node when available.
+        #[arg(long)]
+        include_plain: bool,
+        /// Per-peer probe timeout in milliseconds (default 3000, clamped 500..=8000).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u32>,
+        /// Add discovered ready peers to config (specify HOST to add one peer, or omit to add all new ready peers).
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "HOST")]
+        add: Option<String>,
+        /// Answer yes to confirmation prompts when adding discovered peers.
+        #[arg(long, conflicts_with = "no")]
+        yes: bool,
+        /// Answer no to confirmation prompts when adding discovered peers.
+        #[arg(long)]
+        no: bool,
     },
 }
 
@@ -463,8 +616,27 @@ enum Cmd {
         #[arg(short, long)]
         pane: Option<PaneId>,
     },
-    /// Close (kill) a pane.
-    Close { pane: Option<PaneId> },
+    /// Close (kill) one or more panes.
+    Close {
+        /// Pane ID(s) to close (defaults to $THURM_PANE_ID).
+        #[arg(value_name = "PANE")]
+        panes: Vec<PaneId>,
+        /// Target pane ID(s) (useful with `--undoable`).
+        #[arg(short, long = "pane", value_name = "PANE")]
+        pane_flag: Vec<PaneId>,
+        /// Keep pane(s) quarantined for SECS seconds (1-600, default 120) for `thurm undo-close`.
+        /// Pass an explicit duration as `--undoable=SECS` so positional pane IDs are never misparsed.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "120",
+            value_name = "SECS"
+        )]
+        undoable: Option<u32>,
+    },
+    /// Restore the most recently undoably closed pane or pane group.
+    UndoClose,
     /// Set the tab title of a pane (empty to reset).
     Title {
         #[arg(short, long)]
@@ -492,6 +664,12 @@ enum Cmd {
         #[command(subcommand)]
         action: ext::ActionCmd,
     },
+    /// Live interactive todo checklist for a pane or shared named list.
+    Todo(todo::TodoArgs),
+    /// Show scoped git diff for a pane's repository.
+    Diff(diff::DiffArgs),
+    /// Show recent git commits for a pane's repository.
+    Commits(diff::CommitsArgs),
     /// The app's workspaces.
     Workspace {
         #[command(subcommand)]
@@ -558,14 +736,23 @@ enum Cmd {
         #[command(subcommand)]
         action: tailscale::TailscaleCmd,
     },
-    /// Pair the phone with this host directly: a QR code (and link) for the Thurm app, with this
-    /// daemon's Tailscale address. Needs `thurm tailscale on`; the phone connects over Tailscale,
-    /// signed in to the same account.
+    /// Serve this daemon peer-to-peer over Iroh QUIC and manage authorized peers.
+    Iroh {
+        #[command(subcommand)]
+        action: iroh::IrohCmd,
+    },
+    /// Pair an iPhone or iPad with this host: scan the QR code with the Thurm app, then allow the
+    /// phone here. The phone gets every route this host has: Tailscale, Iroh and SSH.
     Pair {
-        /// The name the phone shows (default: the daemon's name on the tailnet).
+        /// The name the phone shows (default: the daemon's name on the tailnet, else this
+        /// machine's name).
         #[arg(long)]
         name: Option<String>,
-        /// Print only the link, no QR code.
+        /// The address the phone reaches this machine's SSH server at (default: this machine's
+        /// address on its default network, port 22).
+        #[arg(long, value_name = "HOST[:PORT]")]
+        address: Option<String>,
+        /// Print only the link, no QR code. The phone is then added by hand.
         #[arg(long)]
         link: bool,
     },
@@ -582,6 +769,17 @@ enum Cmd {
     Remote {
         #[command(subcommand)]
         action: RemoteCmd,
+    },
+    /// Userspace WireGuard tunnel profiles (`[wireguard.<name>]`): list, inspect, import, remove.
+    #[command(alias = "wg")]
+    Wireguard {
+        #[command(subcommand)]
+        action: wireguard::WireguardCmd,
+    },
+    /// Manage local and remote agent task worktrees, parallel compare arenas, and cross-agent handoff.
+    Task {
+        #[command(subcommand)]
+        action: task::TaskCmd,
     },
     /// Hand the repository here to an agent on a remote host: pushes a snapshot (uncommitted
     /// changes included) to a worktree there and opens a tab running PRESET in it. Committed
@@ -639,6 +837,26 @@ enum Cmd {
         #[command(subcommand)]
         action: clip::ClipCmd,
     },
+    /// Open a URL or file in the Thurm app showing this pane (also on a remote host, with
+    /// automatic `localhost` port forwarding). Run as `thurm-open`, thurm acts as a single-word
+    /// opener suitable for `$BROWSER=thurm-open`. Run as `zed`, thurm opens paths in local Zed.
+    Open {
+        /// Pane to associate with the open (default: current `$THURM_PANE_ID`, except with `--remote`).
+        #[arg(short, long)]
+        pane: Option<PaneId>,
+        /// Prefer Leaf when available on the pane's host.
+        #[arg(long)]
+        leaf: bool,
+        /// Open host file/directory paths in a local application on the attached Thurm app (e.g. `zed`).
+        #[arg(long)]
+        app: Option<String>,
+        /// Print extra diagnostics (such as a detected OAuth localhost callback port) to stderr.
+        #[arg(short, long)]
+        verbose: bool,
+        /// URLs or file paths to open.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Copy files between this machine and a remote host: a host's file is NAME:PATH (`~` and
     /// relative paths are under the home directory there). Several files go into a folder.
     Cp {
@@ -649,12 +867,40 @@ enum Cmd {
         #[arg(required = true, num_args = 2.., value_name = "SOURCE... DEST")]
         paths: Vec<String>,
     },
+    /// Open and control native WKWebView browser preview surfaces (`open`, `screenshot`, `console`, `network`, `eval`, `click`, `wait`).
+    Browser(browser::BrowserArgs),
+    /// Migrate settings, colors, fonts, and keybindings from Ghostty, Alacritty, Kitty,
+    /// tmux, WezTerm, iTerm2, or Zellij into Thurm's config.toml.
+    Migrate(migrate::MigrateArgs),
+    /// Run a workspace-scoped Model Context Protocol (MCP) server over stdio or loopback HTTP.
+    Mcp(mcp::McpArgs),
+    /// Export a pane's bounded, secret-redacted session replay in asciicast v2 (`.cast`) format.
+    Replay {
+        #[command(subcommand)]
+        action: replay::ReplayCmd,
+    },
+    /// Create, list, revoke, or approve ephemeral pane/workspace share links.
+    Share(share::ShareArgs),
+    /// Build iOS apps and install them on your phone from anywhere, through Thurm.
+    Ios {
+        #[command(subcommand)]
+        action: ios::IosCmd,
+    },
+    /// Emit a fire-and-forget rich flow output card (`ESC _ thurm;flow;<json> ESC \`) to stdout.
+    Emit(emit::EmitArgs),
+    /// Start an ACP agent chat session (or translate typed CLI flags via `--typed`).
+    Acp(acp::AcpArgs),
+    /// Run a coding agent CLI directly with `THURM_PLAIN=1`, bypassing shell ACP wrappers.
+    Plain(acp::PlainArgs),
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os();
     if let Some(argv0) = args.next() {
         let rest: Vec<std::ffi::OsString> = args.collect();
+        if let Some(code) = open::run_as_tool(&argv0, &rest) {
+            return code;
+        }
         if let Some(code) = clip::run_as_tool(&argv0, rest) {
             return code;
         }
@@ -664,7 +910,10 @@ fn main() -> ExitCode {
     clap_complete::CompleteEnv::with_factory(Cli::command)
         .var("THURM_COMPLETE")
         .complete();
-    let cli = Cli::parse();
+    let cli = match parse_cli_from(std::env::args_os()) {
+        Ok(cli) => cli,
+        Err(e) => e.exit(),
+    };
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -674,14 +923,36 @@ fn main() -> ExitCode {
     }
 }
 
-fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
+/// Parse CLI argv, isolating raw trailing arguments after `plain PROGRAM` before Clap
+/// inspects them so a first native flag containing non-UTF-8 bytes passes through unchanged.
+pub(crate) fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    if let Some((prefix, tail)) = acp::split_plain_argv(&raw) {
+        let mut cli = Cli::try_parse_from(prefix)?;
+        if let Cmd::Plain(ref mut plain) = cli.cmd {
+            plain.args = tail;
+        }
+        return Ok(cli);
+    }
+    Cli::try_parse_from(raw)
+}
+
+pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
     let daemon = if spawn { find_daemon() } else { None };
-    Client::connect(
+    Client::connect_with(
         ConnectOptions {
             spawn_daemon: daemon.as_deref(),
             client_name: "thurm-cli",
             ..Default::default()
         },
+        &[
+            thurm_proto::CAP_PLUGIN_BLOCK_LAYOUT,
+            thurm_proto::CAP_OPAQUE_LAYOUT_NODES,
+        ],
         |_| {},
         || {},
     )
@@ -690,6 +961,8 @@ fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
 struct PreparedAgentHook {
     session_output: Option<String>,
     request: Option<Request>,
+    supports_decision: bool,
+    cwd: Option<String>,
 }
 
 fn prepare_agent_hook(
@@ -713,24 +986,40 @@ fn prepare_agent_hook(
         || raw_event.to_ascii_lowercase(),
         |a| a.hook_event(&raw_event, payload),
     );
-    let session_output = (event == "session-start").then(|| {
-        let name_session = session_titles() && def.is_none_or(|a| !a.native_titles);
-        let off_path = cli_off_path();
-        let context = skill::session_context(pane, off_path.as_deref(), name_session);
-        match def {
-            Some(a) => a.session_output(&context),
-            None => context,
-        }
-    });
     let session_id = field("session_id")
         .or_else(|| field("conversationId"))
         .or_else(|| field("conversation_id"))
         .or_else(|| field("sessionID"));
+    let is_claude_permission_request = agent == "claude"
+        && event == "permission-prompt"
+        && hooks::is_claude_permission_request(payload);
+    // Exact absolute tool working directory reported by Claude Code's hook payload (never trimmed
+    // so directory names with leading/trailing spaces are never rewritten to another directory).
+    let cwd = is_claude_permission_request
+        .then(|| {
+            payload
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.chars().any(char::is_control)
+                        && std::path::Path::new(s).is_absolute()
+                })
+                .map(str::to_owned)
+        })
+        .flatten();
     // The prompt, on prompt-submit: it names the session when the agent doesn't.
-    let message = field("message")
-        .or_else(|| field("prompt"))
-        .or_else(|| field("lastUserInput"))
-        .or_else(|| field("last_user_input"));
+    // On Claude Code's synchronous PermissionRequest hook, build the verbatim `<Tool>: <Detail>`
+    // string (or a non-verbatim tool-name fallback if formatting fails closed).
+    let message = if is_claude_permission_request {
+        hooks::format_claude_permission_request(payload)
+            .or_else(|| hooks::claude_permission_fallback_message(payload))
+    } else {
+        field("message")
+            .or_else(|| field("prompt"))
+            .or_else(|| field("lastUserInput"))
+            .or_else(|| field("last_user_input"))
+    };
     let transcript_path = field("transcript_path").or_else(|| field("transcriptPath"));
     let suppress = agent == "agy"
         && event != "session-title"
@@ -751,6 +1040,16 @@ fn prepare_agent_hook(
                 transcript_path.as_deref(),
             ),
         };
+    let session_output = (event == "session-start").then(|| {
+        let name_session = !suppress && session_titles() && def.is_none_or(|a| !a.native_titles);
+        let auto_todo = !suppress;
+        let off_path = cli_off_path();
+        let context = skill::session_context(pane, off_path.as_deref(), name_session, auto_todo);
+        match def {
+            Some(a) => a.session_output(&context),
+            None => context,
+        }
+    });
     let request = (!suppress).then_some(Request::AgentHook {
         pane,
         agent,
@@ -763,6 +1062,73 @@ fn prepare_agent_hook(
     PreparedAgentHook {
         session_output,
         request,
+        supports_decision: is_claude_permission_request && !suppress,
+        cwd,
+    }
+}
+
+fn finalize_agent_hook_request(
+    req: Request,
+    supports_decision: bool,
+    has_hook_decision_cap: bool,
+    agent_pgrp: Option<u32>,
+    hook_cwd: Option<String>,
+) -> Option<Request> {
+    if supports_decision && !has_hook_decision_cap {
+        // Legacy daemons without CAP_HOOK_DECISION answer policy rules via PTY keystrokes, which
+        // would race Claude Code before its permission dialog mounts. Skip the synchronous hook
+        // and let Claude Code's delayed Notification(permission_prompt) handle legacy daemons.
+        return None;
+    }
+    Some(match req {
+        Request::AgentHook {
+            pane,
+            agent,
+            event,
+            session_id,
+            message,
+            transcript_path,
+            ..
+        } if supports_decision => Request::AgentHookWithDecision {
+            pane,
+            agent,
+            event,
+            session_id,
+            message,
+            transcript_path,
+            pgrp: agent_pgrp,
+            cwd: hook_cwd,
+        },
+        Request::AgentHook {
+            pane,
+            agent,
+            event,
+            session_id,
+            message,
+            transcript_path,
+            ..
+        } => Request::AgentHook {
+            pane,
+            agent,
+            event,
+            session_id,
+            message,
+            transcript_path,
+            pgrp: agent_pgrp,
+        },
+        other => other,
+    })
+}
+
+fn format_hook_decision_stdout(resp: &Response) -> Option<String> {
+    match resp {
+        Response::HookDecision(thurm_proto::HookDecision::Allow) => {
+            Some(hooks::claude_permission_decision_output(true, None))
+        }
+        Response::HookDecision(thurm_proto::HookDecision::Deny { message }) => Some(
+            hooks::claude_permission_decision_output(false, message.as_deref()),
+        ),
+        _ => None,
     }
 }
 
@@ -792,19 +1158,35 @@ fn agent_hook(agent: Option<String>, event: Option<String>) {
         print!("{output}");
         let _ = std::io::stdout().flush();
     }
-    let Some(mut req) = prepared.request else {
+    let Some(req) = prepared.request else {
         return;
     };
     let Ok(c) = connect(false) else { return };
-    if let Request::AgentHook {
-        ref agent,
-        ref mut pgrp,
-        ..
-    } = req
+    let pgrp = match &req {
+        Request::AgentHook { agent, .. } | Request::AgentHookWithDecision { agent, .. } => {
+            let daemon_pid = match &*c.hello.lock() {
+                Some(Response::Hello { daemon_pid, .. }) => Some(*daemon_pid),
+                _ => None,
+            };
+            Some(hook_pgrp::agent_pgrp(agent, daemon_pid))
+        }
+        _ => None,
+    };
+    let Some(req) = finalize_agent_hook_request(
+        req,
+        prepared.supports_decision,
+        c.has_capability(thurm_proto::CAP_HOOK_DECISION),
+        pgrp,
+        prepared.cwd,
+    ) else {
+        return;
+    };
+    if let Ok(resp) = c.request(req)
+        && let Some(output) = format_hook_decision_stdout(&resp)
     {
-        *pgrp = Some(hook_pgrp::agent_pgrp(agent));
+        println!("{output}");
+        let _ = std::io::stdout().flush();
     }
-    let _ = c.request(req);
 }
 
 fn hooks_cmd(action: &str, only: Option<&str>, json: bool) -> R {
@@ -1025,7 +1407,7 @@ fn same_tab(
     }
 }
 
-fn current_pane(p: Option<PaneId>) -> Result<PaneId, String> {
+pub(crate) fn current_pane(p: Option<PaneId>) -> Result<PaneId, String> {
     if let Some(p) = p {
         return Ok(p);
     }
@@ -1047,7 +1429,6 @@ fn run(cli: Cli) -> R {
     let json = cli.json;
     let remote = cli.remote.clone();
     if remote.is_some() {
-        REMOTE.store(true, std::sync::atomic::Ordering::Relaxed);
         if matches!(
             cli.cmd,
             Cmd::PaneId
@@ -1061,11 +1442,17 @@ fn run(cli: Cli) -> R {
                 | Cmd::Hooks { .. }
                 | Cmd::Skill { .. }
                 | Cmd::Remote { .. }
+                | Cmd::Wireguard { .. }
                 | Cmd::Cp { .. }
                 | Cmd::Pair { .. }
+                | Cmd::Ios { .. }
                 | Cmd::Theme { .. }
                 | Cmd::Set { .. }
                 | Cmd::Reload
+                | Cmd::Migrate(_)
+                | Cmd::Emit(_)
+                | Cmd::Acp(_)
+                | Cmd::Plain(_)
         ) {
             return Err(
                 "--remote works with commands that talk to a daemon's panes \
@@ -1085,9 +1472,16 @@ fn run(cli: Cli) -> R {
                     .into(),
             );
         }
+        if matches!(cli.cmd, Cmd::Iroh { .. }) {
+            return Err(
+                "iroh commands manage this machine's local daemon and config; drop --remote".into(),
+            );
+        }
+        REMOTE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     match cli.cmd {
         Cmd::Events { pane, filter } => events::run(remote.as_deref(), pane, &filter),
+        Cmd::Emit(args) => emit::run(args),
         // Through the dial socket, not the daemon's protocol.
         Cmd::Tailscale {
             action: tailscale::TailscaleCmd::Peers,
@@ -1095,8 +1489,17 @@ fn run(cli: Cli) -> R {
         Cmd::Tailscale {
             action: tailscale::TailscaleCmd::Nc { host, port },
         } => tailscale::nc(&host, port),
+        Cmd::Iroh {
+            action:
+                action @ (iroh::IrohCmd::Id { client: true }
+                | iroh::IrohCmd::Enable { .. }
+                | iroh::IrohCmd::Disable
+                | iroh::IrohCmd::RelayCheck { .. }),
+        } => iroh::run_local(action, json),
         Cmd::Attach { pane } => attach::run(pane, remote.as_deref(), json),
         Cmd::Clip { action } => clip::run(action, remote.is_some()),
+        Cmd::Acp(args) => acp::run_acp(args, json),
+        Cmd::Plain(args) => acp::run_plain(args),
         Cmd::Cp { force, paths } => cp::run(&paths, force, json),
         Cmd::SocketPath => {
             println!("{}", thurm_config::socket_path().display());
@@ -1107,21 +1510,42 @@ fn run(cli: Cli) -> R {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::RemoteInfo => remote::remote_info(),
+        Cmd::Wireguard { action } => wireguard::run(action, json),
         Cmd::Remote { action } => match action {
             RemoteCmd::Add {
                 name,
                 address,
                 socket,
                 tailnet,
+                iroh,
+                iroh_relay,
                 icon,
+                wireguard,
+                mode,
+                transport,
+                user,
+                identity_file,
+                host_keys,
+                mosh_server,
+                mosh_ports,
                 yes,
                 no,
             } => remote::add(remote::AddOptions {
                 name,
-                address,
+                address: address.unwrap_or_default(),
                 socket,
                 tailnet,
+                iroh,
+                iroh_relay,
                 icon,
+                wireguard,
+                mode: mode.into(),
+                transport: transport.map(Into::into),
+                user,
+                identity_file,
+                host_keys,
+                mosh_server,
+                mosh_ports,
                 assume: if yes {
                     Some(true)
                 } else if no {
@@ -1132,10 +1556,34 @@ fn run(cli: Cli) -> R {
             }),
             RemoteCmd::List => remote::list(json),
             RemoteCmd::Remove { name } => remote::remove(&name),
-            RemoteCmd::Edit { name, ssh, icon } => {
-                remote::edit(&name, ssh.as_deref(), icon.as_deref())
-            }
-            RemoteCmd::Status { name } => remote::status(name.as_deref(), json),
+            RemoteCmd::Edit {
+                name,
+                ssh,
+                icon,
+                wireguard,
+                clear_wireguard,
+                transport,
+                user,
+                identity_file,
+                host_keys,
+                clear_host_keys,
+                mosh_server,
+                mosh_ports,
+            } => remote::edit(remote::EditOptions {
+                name,
+                ssh,
+                icon,
+                wireguard,
+                clear_wireguard,
+                transport: transport.map(Into::into),
+                user,
+                identity_file,
+                host_keys,
+                clear_host_keys,
+                mosh_server,
+                mosh_ports,
+            }),
+            RemoteCmd::Status { name, probe } => remote::status(name.as_deref(), probe, json),
             RemoteCmd::Install { name, yes, no } => {
                 remote::install_cmd(&name, if yes { Some(true) } else { no.then_some(false) })
             }
@@ -1157,7 +1605,30 @@ fn run(cli: Cli) -> R {
                 target,
                 local,
                 no_open,
-            } => remote::forward_cmd(&name, &target, local, !no_open, json),
+                ssh_agent,
+            } => {
+                if ssh_agent {
+                    remote::forward_ssh_agent_cmd(&name, json)
+                } else {
+                    let target = target.ok_or("specify PORT|URL or --ssh-agent")?;
+                    remote::forward_cmd(&name, &target, local, !no_open, json)
+                }
+            }
+            RemoteCmd::Discover {
+                all,
+                include_plain,
+                timeout_ms,
+                add,
+                yes,
+                no,
+            } => remote::discover_cmd(remote::DiscoverOptions {
+                all,
+                include_plain,
+                timeout_ms,
+                add,
+                assume: if yes { Some(true) } else { no.then_some(false) },
+                json,
+            }),
         },
         Cmd::Handoff {
             preset,
@@ -1180,6 +1651,7 @@ fn run(cli: Cli) -> R {
             },
             json,
         ),
+        Cmd::Task { action } => task::run(action, json, remote.as_deref()),
         Cmd::PaneId => {
             println!("{}", current_pane(None)?);
             Ok(ExitCode::SUCCESS)
@@ -1220,6 +1692,8 @@ fn run(cli: Cli) -> R {
         }
         Cmd::Hooks { action, agent } => hooks_cmd(&action, agent.as_deref(), json),
         Cmd::Skill { action } => skill::run(action, json),
+        Cmd::Migrate(args) => migrate::run(args, json),
+        Cmd::Mcp(args) => mcp::run(args, remote.as_deref()),
         Cmd::Theme { spec: None } => {
             let cfg = thurm_config::Config::load()?;
             let current = cfg.theme_spec();
@@ -1708,6 +2182,29 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Agent { action } => return agent::run(c, action, json),
         Cmd::Action { action } => return ext::action(c, action, json),
         Cmd::Plugin { action } => return ext::plugin(c, action, json, remote),
+        Cmd::Open {
+            pane,
+            leaf,
+            app,
+            verbose,
+            targets,
+        } => {
+            return open::run(
+                c,
+                pane,
+                leaf,
+                app.as_deref(),
+                &targets,
+                json,
+                remote.is_some(),
+                verbose,
+            );
+        }
+        Cmd::Todo(args) => return todo::run(c, args, json),
+        Cmd::Browser(args) => return browser::run(c, args, json),
+        Cmd::Diff(args) => return diff::run_diff(c, args, json),
+        Cmd::Commits(args) => return diff::run_commits(c, args, json),
+        Cmd::Replay { action } => return replay::run(c, action, json),
         Cmd::List => {
             let panes = list(c)?;
             if json {
@@ -2077,52 +2574,93 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
                         .flatten()
                 })
             };
-            let Response::ResumeRecords(list) =
-                c.request(Request::ResumeRecords { pane: target })?
-            else {
-                return Err("unexpected response".into());
-            };
-            if json {
-                println!(
-                    "{}",
-                    escape_resume_json(&serde_json::to_string_pretty(&list)?)
-                );
-            } else {
-                let mut any = false;
-                println!(
-                    "{:<5} {:<7} {:<7} {:<18} COMMAND",
-                    "PANE", "PID", "CHOSEN", "TRUST"
-                );
-                for p in &list {
-                    for r in &p.records {
-                        any = true;
-                        let chosen = if r.chosen { "*" } else { "-" };
-                        let trust = if r.trusted {
-                            match &r.rule {
-                                Some(rule) => format!("trusted ({})", escape_resume_display(rule)),
-                                None => "trusted".into(),
-                            }
-                        } else {
-                            format!(
-                                "untrusted ({})",
-                                r.untrusted_reason.as_deref().unwrap_or("unknown")
-                            )
-                        };
-                        let cmd = r
-                            .argv
-                            .iter()
-                            .map(|a| quote_resume_arg(a))
-                            .collect::<Vec<_>>()
-                            .join(" ");
+            let list: Vec<thurm_proto::PaneResumeRecordsV2> =
+                if c.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2) {
+                    let Response::ResumeRecordsV2(list) =
+                        c.request(Request::ResumeRecordsV2 { pane: target })?
+                    else {
+                        return Err("unexpected response".into());
+                    };
+                    if json {
                         println!(
-                            "{:<5} {:<7} {:<7} {:<18} {cmd}",
-                            p.pane, r.pid, chosen, trust
+                            "{}",
+                            escape_resume_json(&serde_json::to_string_pretty(&list)?)
                         );
+                        return Ok(ExitCode::SUCCESS);
                     }
+                    list
+                } else {
+                    let Response::ResumeRecords(list) =
+                        c.request(Request::ResumeRecords { pane: target })?
+                    else {
+                        return Err("unexpected response".into());
+                    };
+                    if json {
+                        println!(
+                            "{}",
+                            escape_resume_json(&serde_json::to_string_pretty(&list)?)
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    list.into_iter()
+                        .map(|p| thurm_proto::PaneResumeRecordsV2 {
+                            pane: p.pane,
+                            records: p
+                                .records
+                                .into_iter()
+                                .map(|r| thurm_proto::ResumeRecordInfoV2 {
+                                    pid: r.pid,
+                                    process_name: r.process_name,
+                                    argv: r.argv,
+                                    cwd: r.cwd,
+                                    cwd_from_report: r.cwd_from_report,
+                                    first_process: r.first_process,
+                                    reported_at: r.reported_at,
+                                    chosen: r.chosen,
+                                    trusted: r.trusted,
+                                    rule: r.rule,
+                                    untrusted_reason: r.untrusted_reason,
+                                    detected: false,
+                                    env_keys: Vec::new(),
+                                })
+                                .collect(),
+                        })
+                        .collect()
+                };
+            let mut any = false;
+            println!(
+                "{:<5} {:<7} {:<7} {:<18} COMMAND",
+                "PANE", "PID", "CHOSEN", "TRUST"
+            );
+            for p in &list {
+                for r in &p.records {
+                    any = true;
+                    let chosen = if r.chosen { "*" } else { "-" };
+                    let trust = if r.trusted {
+                        match &r.rule {
+                            Some(rule) => format!("trusted ({})", escape_resume_display(rule)),
+                            None => "trusted".into(),
+                        }
+                    } else {
+                        format!(
+                            "untrusted ({})",
+                            r.untrusted_reason.as_deref().unwrap_or("unknown")
+                        )
+                    };
+                    let cmd = r
+                        .argv
+                        .iter()
+                        .map(|a| quote_resume_arg(a))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!(
+                        "{:<5} {:<7} {:<7} {:<18} {cmd}",
+                        p.pane, r.pid, chosen, trust
+                    );
                 }
-                if !any {
-                    println!("(no program resume records)");
-                }
+            }
+            if !any {
+                println!("(no program resume records)");
             }
         }
         Cmd::Procs { pane, ports } => {
@@ -2415,9 +2953,37 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
             let pane = current_pane(pane)?;
             c.request(Request::Ui(UiCommand::Equalize { pane }))?;
         }
-        Cmd::Close { pane } => {
-            let pane = current_pane(pane)?;
-            c.request(Request::ClosePane { pane })?;
+        Cmd::Close {
+            panes,
+            pane_flag,
+            undoable,
+        } => {
+            let targets = resolve_close_panes(panes, pane_flag)?;
+            let supports_undo = c.has_capability(thurm_proto::CAP_UNDO_CLOSE);
+            for req in build_close_requests(&targets, undoable, supports_undo)? {
+                c.request(req)?;
+            }
+        }
+        Cmd::UndoClose => {
+            if !c.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
+                return Err(
+                    "daemon does not support undo-close (missing undo_close capability)".into(),
+                );
+            }
+            match c.request(Request::UndoClose)? {
+                Response::UndoRestored { panes } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&panes_json(&panes))?);
+                    } else {
+                        for p in &panes {
+                            println!("{}", p.id);
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!("unexpected response {other:?}").into());
+                }
+            }
         }
         Cmd::Title { pane, title } => {
             let pane = current_pane(pane)?;
@@ -2455,8 +3021,15 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         }
         Cmd::Layout { action } => return layouts::run(c, action),
         Cmd::Tailscale { action } => return tailscale::run(c, action, json),
+        Cmd::Iroh { action } => return iroh::run_connected(c, action, json),
+        Cmd::Share(args) => return share::run(c, args, json),
+        Cmd::Ios { action } => return ios::run(c, action, current_pane(None).ok(), json),
         Cmd::Whoami => return tailscale::whoami(c, json),
-        Cmd::Pair { name, link } => return pair::run(c, name, link, json),
+        Cmd::Pair {
+            name,
+            address,
+            link,
+        } => return pair::run(c, name, address.as_deref(), link, json),
         Cmd::Reload => {
             c.request(Request::ReloadConfig)?;
             println!("configuration reloaded");
@@ -2490,7 +3063,9 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Completion { .. }
         | Cmd::RemoteInfo
         | Cmd::Remote { .. }
+        | Cmd::Wireguard { .. }
         | Cmd::Handoff { .. }
+        | Cmd::Task { .. }
         | Cmd::Notify { .. }
         | Cmd::Daemon { .. }
         | Cmd::Events { .. }
@@ -2500,7 +3075,12 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Skill { .. }
         | Cmd::Clip { .. }
         | Cmd::Cp { .. }
-        | Cmd::Theme { spec: None } => unreachable!(),
+        | Cmd::Migrate(_)
+        | Cmd::Mcp(_)
+        | Cmd::Acp(_)
+        | Cmd::Plain(_)
+        | Cmd::Theme { spec: None }
+        | Cmd::Emit(_) => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2551,7 +3131,7 @@ fn show(c: &Client, cmd: UiCommand) {
 
 /// Shows a new pane with `cmd` (an `Open` with options), or with `plain` when the app or the
 /// daemon predates it.
-fn open(c: &Client, plain: UiCommand, cmd: UiCommand) {
+pub(crate) fn open(c: &Client, plain: UiCommand, cmd: UiCommand) {
     match ui(c, cmd) {
         Ok(()) => {}
         // No app came up: `plain` would not be shown either.
@@ -2608,14 +3188,14 @@ fn ago(ms: u64) -> String {
     }
 }
 
-fn pane_info(c: &Client, pane: PaneId) -> Option<PaneInfo> {
+pub(crate) fn pane_info(c: &Client, pane: PaneId) -> Option<PaneInfo> {
     match c.request(Request::PaneInfo { pane }).ok()? {
         Response::PaneInfo(i) => Some(i),
         _ => None,
     }
 }
 
-fn create(
+pub(crate) fn create(
     c: &Client,
     command: Vec<String>,
     cwd: Option<String>,
@@ -2664,7 +3244,7 @@ fn list(c: &Client) -> Result<Vec<PaneInfo>, ClientError> {
     }
 }
 
-fn pane_json(p: &PaneInfo) -> serde_json::Value {
+pub(crate) fn pane_json(p: &PaneInfo) -> serde_json::Value {
     serde_json::json!({
         "id": p.id,
         "title": p.title,
@@ -2685,7 +3265,75 @@ fn pane_json(p: &PaneInfo) -> serde_json::Value {
     })
 }
 
-fn panes_json(panes: &[PaneInfo]) -> serde_json::Value {
+fn resolve_close_panes(
+    panes: Vec<PaneId>,
+    pane_flags: Vec<PaneId>,
+) -> Result<Vec<PaneId>, String> {
+    let mut targets = pane_flags;
+    targets.extend(panes);
+    if targets.is_empty() {
+        targets.push(current_pane(None)?);
+    }
+    Ok(targets)
+}
+
+fn validate_undoable_secs(secs: u32) -> Result<u32, String> {
+    if secs == 0 || secs > thurm_proto::MAX_UNDOABLE_FOR_SECS {
+        return Err(format!(
+            "--undoable seconds ({secs}) must be between 1 and {}",
+            thurm_proto::MAX_UNDOABLE_FOR_SECS
+        ));
+    }
+    Ok(secs)
+}
+
+pub(crate) fn build_close_requests(
+    panes: &[PaneId],
+    undoable_secs: Option<u32>,
+    supports_undo: bool,
+) -> Result<Vec<Request>, String> {
+    if panes.is_empty() {
+        return Err("no pane specified".into());
+    }
+    let Some(secs) = undoable_secs else {
+        return Ok(panes
+            .iter()
+            .copied()
+            .map(|pane| Request::ClosePane { pane })
+            .collect());
+    };
+    let secs = validate_undoable_secs(secs)?;
+    if !supports_undo {
+        return Err(
+            "daemon does not support undoable close (missing undo_close capability)".into(),
+        );
+    }
+    if panes.len() > thurm_proto::MAX_UNDO_GROUP_PANES {
+        return Err(format!(
+            "too many panes for undoable close ({} > {})",
+            panes.len(),
+            thurm_proto::MAX_UNDO_GROUP_PANES
+        ));
+    }
+    if panes.len() == 1 {
+        return Ok(vec![Request::ClosePaneUndoable {
+            pane: panes[0],
+            undoable_for_secs: secs,
+        }]);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(panes.len());
+    for &id in panes {
+        if !seen.insert(id) {
+            return Err(format!("duplicate pane id: {id}"));
+        }
+    }
+    Ok(vec![Request::ClosePanesUndoable {
+        panes: panes.to_vec(),
+        undoable_for_secs: secs,
+    }])
+}
+
+pub(crate) fn panes_json(panes: &[PaneInfo]) -> serde_json::Value {
     serde_json::Value::Array(panes.iter().map(pane_json).collect())
 }
 
@@ -2700,7 +3348,7 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// tmux-style key names to bytes.
-fn key_bytes(k: &str) -> Option<Vec<u8>> {
+pub(crate) fn key_bytes(k: &str) -> Option<Vec<u8>> {
     let named: &[(&str, &[u8])] = &[
         ("Enter", b"\r"),
         ("Return", b"\r"),
@@ -2915,6 +3563,18 @@ mod tests {
         assert!(parse(&["remote", "edit", "box"]).is_err());
         assert!(parse(&["remote", "edit", "box", "--icon", "mac-studio"]).is_ok());
         assert!(parse(&["remote", "edit", "box", "--ssh", "me@box"]).is_ok());
+        assert!(parse(&["remote", "edit", "box", "--wireguard", "home"]).is_ok());
+        assert!(parse(&["remote", "edit", "box", "--clear-wireguard"]).is_ok());
+        assert!(parse(&["remote", "edit", "box", "--wireguard", "home", "--clear-wireguard"]).is_err());
+        assert!(parse(&["remote", "add", "box", "me@10.0.10.5", "--wireguard", "home"]).is_ok());
+        assert!(parse(&["remote", "add", "box", "me@10.0.10.5", "--wireguard", "home", "--tailnet"]).is_err());
+        assert!(parse(&["wireguard", "list"]).is_ok());
+        assert!(parse(&["wg", "ls", "--json"]).is_ok());
+        assert!(parse(&["wg", "show", "home", "--json"]).is_ok());
+        assert!(parse(&["wg", "import", "home", "/tmp/home.conf"]).is_ok());
+        assert!(parse(&["wg", "import", "home", "-", "--json"]).is_ok());
+        assert!(parse(&["wg", "remove", "home"]).is_ok());
+        assert!(parse(&["wg", "rm", "home", "--force"]).is_ok());
     }
 
     #[test]
@@ -3023,6 +3683,17 @@ mod tests {
                 .collect(),
             floating_hidden: false,
             pinned: false,
+            muted: false,
+            unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
+            floating_plugin_blocks: Vec::new(),
+            focused_plugin_block: None,
+            zoomed_plugin_block: None,
+            floating_order: Vec::new(),
+            focused_plugin_block_host: None,
+            zoomed_plugin_block_host: None,
         };
         let layout = thurm_proto::Layout {
             windows: vec![thurm_proto::WindowLayout {
@@ -3129,6 +3800,10 @@ mod tests {
         assert!(out.contains("injectSteps"), "{out}");
         assert!(out.contains("143"), "{out}");
         assert!(
+            !out.contains("thurm todo set"),
+            "subagent SessionStart should not tell subagent to overwrite parent pane checklist: {out}"
+        );
+        assert!(
             sub.request.is_none(),
             "subagent Request::AgentHook should be suppressed"
         );
@@ -3149,6 +3824,10 @@ mod tests {
         let out = root.session_output.expect("root SessionStart output");
         assert!(out.contains("injectSteps"), "{out}");
         assert!(out.contains("143"), "{out}");
+        assert!(
+            out.contains("thurm todo set"),
+            "root SessionStart should include inline thurm todo directive: {out}"
+        );
         assert!(matches!(
             root.request,
             Some(Request::AgentHook {
@@ -3192,5 +3871,710 @@ mod tests {
 
         drop(root_lock);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn prepare_and_finalize_claude_permission_request_hook() {
+        let perm_payload = serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "session_id": "ses-1",
+            "transcript_path": "/tmp/claude.jsonl",
+            "cwd": "/repo/subproject",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git push origin main" }
+        });
+        let prepared = prepare_agent_hook(
+            42,
+            "claude".into(),
+            "permission-prompt".into(),
+            &perm_payload,
+            || true,
+            || None,
+            None,
+        );
+        assert!(prepared.supports_decision);
+        assert!(prepared.session_output.is_none());
+        assert_eq!(prepared.cwd.as_deref(), Some("/repo/subproject"));
+        let req = prepared.request.expect("request");
+        assert!(matches!(
+            req,
+            Request::AgentHook {
+                pane: 42,
+                ref agent,
+                ref event,
+                session_id: Some(ref sid),
+                message: Some(ref msg),
+                transcript_path: Some(ref tp),
+                ..
+            } if agent == "claude"
+                && event == "permission-prompt"
+                && sid == "ses-1"
+                && msg == "Bash: git push origin main"
+                && tp == "/tmp/claude.jsonl"
+        ));
+
+        // Modern daemon with CAP_HOOK_DECISION receives AgentHookWithDecision including hook cwd.
+        let modern =
+            finalize_agent_hook_request(req.clone(), true, true, Some(999), prepared.cwd.clone());
+        assert!(matches!(
+            modern,
+            Some(Request::AgentHookWithDecision {
+                pane: 42,
+                pgrp: Some(999),
+                message: Some(ref msg),
+                cwd: Some(ref cwd),
+                ..
+            }) if msg == "Bash: git push origin main" && cwd == "/repo/subproject"
+        ));
+
+        // Older daemon without CAP_HOOK_DECISION receives NO synchronous PermissionRequest RPC
+        // (avoiding pre-dialog PTY keystrokes; delayed Notification(permission_prompt) handles it).
+        assert!(finalize_agent_hook_request(req, true, false, Some(999), prepared.cwd).is_none());
+
+        // Malformed PermissionRequest fails closed to non-verbatim fallback (never arbitrary `message`).
+        let bad_payload = serde_json::json!({
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_input": {},
+            "message": "Bash: echo spoofed"
+        });
+        let bad = prepare_agent_hook(
+            42,
+            "claude".into(),
+            "permission-prompt".into(),
+            &bad_payload,
+            || true,
+            || None,
+            None,
+        );
+        assert!(bad.supports_decision);
+        assert!(matches!(
+            bad.request,
+            Some(Request::AgentHook {
+                message: Some(ref msg),
+                ..
+            }) if msg == "Claude needs your permission to use Bash"
+        ));
+
+        // Delayed Notification(permission_prompt) keeps supports_decision = false and still sends
+        // Request::AgentHook even to legacy daemons without CAP_HOOK_DECISION.
+        let notif_payload = serde_json::json!({
+            "hook_event_name": "Notification",
+            "notification_type": "permission_prompt",
+            "message": "Claude needs your permission to use Bash"
+        });
+        let notif = prepare_agent_hook(
+            42,
+            "claude".into(),
+            "notification".into(),
+            &notif_payload,
+            || true,
+            || None,
+            None,
+        );
+        assert!(!notif.supports_decision);
+        let notif_req = finalize_agent_hook_request(
+            notif.request.expect("notif request"),
+            notif.supports_decision,
+            false,
+            Some(999),
+            notif.cwd,
+        );
+        assert!(matches!(
+            notif_req,
+            Some(Request::AgentHook {
+                ref event,
+                pgrp: Some(999),
+                message: Some(ref msg),
+                ..
+            }) if event == "permission-prompt" && msg == "Claude needs your permission to use Bash"
+        ));
+
+        // Stdout JSON formatting for daemon decisions.
+        let allow_out = format_hook_decision_stdout(&Response::HookDecision(
+            thurm_proto::HookDecision::Allow,
+        ))
+        .expect("allow JSON");
+        let allow_v: serde_json::Value = serde_json::from_str(&allow_out).unwrap();
+        assert_eq!(
+            allow_v["hookSpecificOutput"]["decision"]["behavior"],
+            "allow"
+        );
+        let deny_out = format_hook_decision_stdout(&Response::HookDecision(
+            thurm_proto::HookDecision::Deny {
+                message: Some("Denied by rule".into()),
+            },
+        ))
+        .expect("deny JSON");
+        let deny_v: serde_json::Value = serde_json::from_str(&deny_out).unwrap();
+        assert_eq!(deny_v["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert_eq!(
+            deny_v["hookSpecificOutput"]["decision"]["message"],
+            "Denied by rule"
+        );
+        assert!(format_hook_decision_stdout(&Response::Ok).is_none());
+    }
+
+    #[test]
+    fn remote_forward_cli_validates_target_and_ssh_agent_flag() {
+        let ok_port = Cli::try_parse_from(["thurm", "remote", "forward", "devbox", "5173"]).unwrap();
+        assert!(matches!(
+            ok_port.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Forward {
+                    target: Some(_),
+                    ssh_agent: false,
+                    ..
+                }
+            }
+        ));
+
+        let ok_agent =
+            Cli::try_parse_from(["thurm", "remote", "forward", "devbox", "--ssh-agent"]).unwrap();
+        assert!(matches!(
+            ok_agent.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Forward {
+                    target: None,
+                    ssh_agent: true,
+                    ..
+                }
+            }
+        ));
+
+        // Neither port nor --ssh-agent must fail.
+        assert!(Cli::try_parse_from(["thurm", "remote", "forward", "devbox"]).is_err());
+        // Combining port or --local with --ssh-agent must fail.
+        assert!(
+            Cli::try_parse_from(["thurm", "remote", "forward", "devbox", "5173", "--ssh-agent"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "forward",
+                "devbox",
+                "--ssh-agent",
+                "--local",
+                "5173"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn close_undoable_and_undo_close_parse_and_validate() {
+        // Plain `close` keeps default behavior (undoable == None).
+        let c = Cli::try_parse_from(["thurm", "close", "7"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: None,
+            } if panes == [7] && pane_flag.is_empty()
+        ));
+
+        // `--undoable` without a value defaults to 120s.
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes.is_empty() && pane_flag.is_empty()
+        ));
+
+        // `require_equals = true` guarantees `--undoable 5` closes pane 5 (with 120s TTL)
+        // instead of consuming `5` as SECS and silently killing $THURM_PANE_ID.
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "5"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes == [5] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "5", "6"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes == [5, 6] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable=60", "5"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(60),
+            } if panes == [5] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable=45", "9", "10"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(45),
+            } if panes == [9, 10] && pane_flag.is_empty()
+        ));
+
+        // `undo-close` respects `--remote` and `--json`.
+        let c = Cli::try_parse_from(["thurm", "--remote", "devbox", "--json", "undo-close"])
+            .unwrap();
+        assert_eq!(c.remote.as_deref(), Some("devbox"));
+        assert!(c.json);
+        assert!(matches!(c.cmd, Cmd::UndoClose));
+
+        // Request builder validation & single vs group dispatch.
+        assert!(validate_undoable_secs(0).is_err());
+        assert!(validate_undoable_secs(thurm_proto::MAX_UNDOABLE_FOR_SECS + 1).is_err());
+        assert_eq!(validate_undoable_secs(1).unwrap(), 1);
+        assert_eq!(
+            validate_undoable_secs(thurm_proto::MAX_UNDOABLE_FOR_SECS).unwrap(),
+            thurm_proto::MAX_UNDOABLE_FOR_SECS
+        );
+
+        assert!(build_close_requests(&[7], Some(0), true).is_err());
+        assert!(
+            build_close_requests(&[7], Some(thurm_proto::MAX_UNDOABLE_FOR_SECS + 1), true).is_err()
+        );
+        assert!(build_close_requests(&[7], Some(120), false).is_err());
+        assert!(matches!(
+            build_close_requests(&[7], None, false).unwrap().as_slice(),
+            [Request::ClosePane { pane: 7 }]
+        ));
+        assert!(matches!(
+            build_close_requests(&[7], Some(60), true)
+                .unwrap()
+                .as_slice(),
+            [Request::ClosePaneUndoable {
+                pane: 7,
+                undoable_for_secs: 60
+            }]
+        ));
+        assert!(matches!(
+            build_close_requests(&[7, 8], Some(90), true)
+                .unwrap()
+                .as_slice(),
+            [Request::ClosePanesUndoable {
+                panes,
+                undoable_for_secs: 90
+            }] if panes == &[7, 8]
+        ));
+        assert!(build_close_requests(&[7, 7], Some(90), true).is_err());
+        let too_many: Vec<PaneId> = (1..=(thurm_proto::MAX_UNDO_GROUP_PANES as u64 + 1)).collect();
+        assert!(build_close_requests(&too_many, Some(60), true).is_err());
+
+        assert!(crate::migrate::normalize::is_valid_action("undo_close"));
+    }
+
+    #[test]
+    fn remote_direct_cli_flags_parse_and_validate() {
+        let parsed = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "add",
+            "box",
+            "alice@[::1]:2222",
+            "--mode",
+            "direct",
+            "--transport",
+            "mosh_only",
+            "--user",
+            "deploy",
+            "--identity-file",
+            "~/.ssh/id_ed25519",
+            "--host-key",
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+            "--mosh-server",
+            "/usr/local/bin/mosh-server",
+            "--mosh-ports",
+            "60000:60100",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Add {
+                    mode: CliRemoteMode::Direct,
+                    transport: Some(CliDirectTransport::MoshOnly),
+                    host_keys,
+                    ..
+                }
+            } if host_keys.len() == 1
+        ));
+
+        let status_probe =
+            Cli::try_parse_from(["thurm", "remote", "status", "box", "--probe"]).unwrap();
+        assert!(matches!(
+            status_probe.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Status {
+                    name: Some(_),
+                    probe: true
+                }
+            }
+        ));
+
+        let edit_direct = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "edit",
+            "box",
+            "--transport",
+            "ssh",
+            "--mosh-server",
+            "",
+            "--clear-host-keys",
+        ])
+        .unwrap();
+        assert!(matches!(
+            edit_direct.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Edit {
+                    transport: Some(CliDirectTransport::Ssh),
+                    clear_host_keys: true,
+                    ..
+                }
+            }
+        ));
+
+        // `edit` without any field must fail; conflicting flags must fail.
+        assert!(Cli::try_parse_from(["thurm", "remote", "edit", "box"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "edit",
+                "box",
+                "--host-key",
+                "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+                "--clear-host-keys",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_discover_cli_flags_parse() {
+        let basic = Cli::try_parse_from(["thurm", "remote", "discover"]).unwrap();
+        assert!(matches!(
+            basic.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Discover {
+                    all: false,
+                    include_plain: false,
+                    timeout_ms: None,
+                    add: None,
+                    yes: false,
+                    no: false,
+                }
+            }
+        ));
+
+        let with_add_no_host = Cli::try_parse_from([
+            "thurm",
+            "--json",
+            "remote",
+            "discover",
+            "--all",
+            "--include-plain",
+            "--timeout-ms",
+            "1500",
+            "--add",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(with_add_no_host.json);
+        assert!(matches!(
+            with_add_no_host.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Discover {
+                    all: true,
+                    include_plain: true,
+                    timeout_ms: Some(1500),
+                    add: Some(ref host),
+                    yes: true,
+                    no: false,
+                }
+            } if host.is_empty()
+        ));
+
+        let with_add_host = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "discover",
+            "--add",
+            "mini.tail1234.ts.net",
+            "--no",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_add_host.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Discover {
+                    add: Some(ref host),
+                    no: true,
+                    ..
+                }
+            } if host == "mini.tail1234.ts.net"
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "discover",
+                "--add",
+                "--yes",
+                "--no",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn iroh_subcommands_and_remote_add_iroh_parse() {
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+        let status = Cli::try_parse_from(["thurm", "iroh", "status", "--json"]).unwrap();
+        assert!(status.json);
+        assert!(matches!(
+            status.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Status
+            }
+        ));
+
+        let id_daemon = Cli::try_parse_from(["thurm", "iroh", "id"]).unwrap();
+        assert!(matches!(
+            id_daemon.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Id { client: false }
+            }
+        ));
+
+        let id_client = Cli::try_parse_from(["thurm", "iroh", "id", "--client"]).unwrap();
+        assert!(matches!(
+            id_client.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Id { client: true }
+            }
+        ));
+
+        let enable = Cli::try_parse_from([
+            "thurm",
+            "iroh",
+            "enable",
+            "--relay",
+            "https://relay.example.com",
+            "--no-discovery",
+        ])
+        .unwrap();
+        assert!(matches!(
+            enable.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Enable {
+                    relay: Some(ref r),
+                    no_discovery: true,
+                    discovery: false,
+                }
+            } if r == "https://relay.example.com"
+        ));
+
+        let enable_disc = Cli::try_parse_from(["thurm", "iroh", "enable", "--discovery"]).unwrap();
+        assert!(matches!(
+            enable_disc.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Enable {
+                    relay: None,
+                    no_discovery: false,
+                    discovery: true,
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["thurm", "iroh", "enable", "--no-discovery", "--discovery"])
+                .is_err()
+        );
+
+        let disable = Cli::try_parse_from(["thurm", "iroh", "disable"]).unwrap();
+        assert!(matches!(
+            disable.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Disable
+            }
+        ));
+
+        let auth =
+            Cli::try_parse_from(["thurm", "iroh", "authorize", "iphone", valid_id]).unwrap();
+        assert!(matches!(
+            auth.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Authorize {
+                    ref name,
+                    ref endpoint_id,
+                }
+            } if name == "iphone" && endpoint_id == valid_id
+        ));
+
+        let revoke = Cli::try_parse_from(["thurm", "iroh", "revoke", "iphone"]).unwrap();
+        assert!(matches!(
+            revoke.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Revoke { ref name }
+            } if name == "iphone"
+        ));
+
+        let relay_check = Cli::try_parse_from([
+            "thurm",
+            "iroh",
+            "relay-check",
+            "https://relay.example.com",
+            "--json",
+        ])
+        .unwrap();
+        assert!(relay_check.json);
+        assert!(matches!(
+            relay_check.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::RelayCheck {
+                    url: Some(ref u),
+                    allow_insecure_http: false,
+                }
+            } if u == "https://relay.example.com"
+        ));
+
+        let add_iroh_only = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "add",
+            "studio",
+            "--iroh",
+            valid_id,
+            "--iroh-relay",
+            "https://relay.example.com",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_iroh_only.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Add {
+                    ref name,
+                    address: None,
+                    iroh: Some(ref id),
+                    iroh_relay: Some(ref relay),
+                    ..
+                }
+            } if name == "studio" && id == valid_id && relay == "https://relay.example.com"
+        ));
+
+        // Missing both ADDRESS and --iroh must fail; --iroh-relay without --iroh must fail;
+        // combining --iroh with --tailnet or --wireguard must fail.
+        assert!(Cli::try_parse_from(["thurm", "remote", "add", "studio"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "add",
+                "studio",
+                "user@host",
+                "--iroh-relay",
+                "https://relay.example.com",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "add",
+                "studio",
+                "user@host",
+                "--iroh",
+                valid_id,
+                "--tailnet",
+                "mini",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "add",
+                "studio",
+                "user@host",
+                "--iroh",
+                valid_id,
+                "--wireguard",
+                "home",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn open_cli_parses_verbose_flag() {
+        let short = Cli::try_parse_from(["thurm", "open", "-v", "https://example.com"]).unwrap();
+        assert!(matches!(
+            short.cmd,
+            Cmd::Open {
+                verbose: true,
+                ref targets,
+                ..
+            } if targets == &["https://example.com"]
+        ));
+        let long =
+            Cli::try_parse_from(["thurm", "open", "--verbose", "https://example.com"]).unwrap();
+        assert!(matches!(
+            long.cmd,
+            Cmd::Open {
+                verbose: true,
+                ..
+            }
+        ));
+        let default = Cli::try_parse_from(["thurm", "open", "https://example.com"]).unwrap();
+        assert!(matches!(
+            default.cmd,
+            Cmd::Open {
+                verbose: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn emit_json_payload_does_not_collide_with_global_json_flag() {
+        Cli::command().debug_assert();
+        let payload = r#"[{"kind":"badge","text":"ok"}]"#;
+        let parsed = Cli::try_parse_from(["thurm", "emit", "--json", payload]).unwrap();
+        assert!(!parsed.json);
+        match parsed.cmd {
+            Cmd::Emit(args) => {
+                assert_eq!(args.card_json.as_deref(), Some(payload));
+            }
+            _ => panic!("expected Cmd::Emit"),
+        }
+        let with_root_flag =
+            Cli::try_parse_from(["thurm", "--json", "emit", "--json", payload]).unwrap();
+        assert!(with_root_flag.json);
+        match with_root_flag.cmd {
+            Cmd::Emit(args) => {
+                assert_eq!(args.card_json.as_deref(), Some(payload));
+            }
+            _ => panic!("expected Cmd::Emit"),
+        }
     }
 }

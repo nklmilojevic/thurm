@@ -8,31 +8,25 @@ extension SessionManager {
         let dict = payload as? [String: Any]
         let key = jsonUInt64(dict?["pane"]).map { PaneKey(host, $0) }
         switch name {
-        case "PaneInfo", "PaneActivity":
+        case "PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity", "PaneStatus":
             if let info = PaneInfo(json: payload, host: host) { paneInfoUpdated(info) }
         case "PaneExited":
             if let id = key {
                 Notifications.shared.withdraw(pane: id)
+                PendingPermissionStore.shared.evictPane(id)
+                BringToMiddleCoordinator.shared.paneClosedOrExited(id)
                 panes[id]?.alive = false
+                notePaneExited(id, code: jsonInt(dict?["code"]))
                 updateDockBadge()
+                HandoffCoordinator.shared.refreshFromSession()
             }
         case "PaneClosed":
             if let id = key {
-                clipboardSpool.cancel(pane: id)
-                Core.shared.removeDirtyState(id)
-                evictWarmPane(id)
-                Notifications.shared.withdraw(pane: id)
-                panes.removeValue(forKey: id)
-                if id.isRemote {
-                    pendingCreatedRemotePanes[id.host]?.remove(id)
-                    if pendingCreatedRemotePanes[id.host]?.isEmpty == true {
-                        pendingCreatedRemotePanes.removeValue(forKey: id.host)
-                    }
-                }
-                TerminalView.withoutDaemonFocusReporting {
-                    removePaneFromUI(id)
-                }
-                updateDockBadge()
+                PendingPermissionStore.shared.evictPane(id)
+                BringToMiddleCoordinator.shared.paneClosedOrExited(id)
+                PostRebootResumeBannerStore.shared.clearPane(id)
+                Extensions.shared.clearLenses(for: id)
+                handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
         case "TailscaleStatusChanged":
             if host == localHost { TailscaleService.shared.update(payload) }
@@ -45,11 +39,16 @@ extension SessionManager {
             }
         case "Bell":
             if let id = key {
-                view(for: id)?.flash()
-                if !NSApp.isActive || !isPaneFocused(id) {
+                let effects = SessionNotificationPolicy.bellEffects(
+                    appActive: NSApp.isActive,
+                    paneFocused: isPaneFocused(id),
+                    tabMuted: isPaneMuted(id)
+                )
+                if effects.flash { view(for: id)?.flash() }
+                if effects.requestAttention {
                     NSApp.requestUserAttention(.informationalRequest)
                 }
-                if !isPaneFocused(id) {
+                if effects.tabAttention {
                     NotificationCenter.default.post(name: .tabAttention, object: controller(for: id)?.window)
                 }
             }
@@ -58,17 +57,53 @@ extension SessionManager {
                 var title = jsonString(dict?["title"]) ?? "Thurm"
                 if id.isRemote { title = "\(host) · \(title)" }
                 let body = jsonString(dict?["body"]) ?? ""
-                if config.notificationsEnabled && (!NSApp.isActive || !isPaneFocused(id)) {
-                    Notifications.shared.post(pane: id, title: title, body: body,
-                                              sound: jsonString(dict?["sound"]) ?? "default",
-                                              permission: jsonUInt64(dict?["permission"]))
+                let permission = jsonUInt64(dict?["permission"])
+                let request = jsonString(dict?["request"])
+                let sound = jsonString(dict?["sound"]) ?? "default"
+                let escalated = jsonBool(dict?["escalated"]) ?? false
+                let policyRule = jsonString(dict?["policy_rule"])
+                if let permission {
+                    PendingPermissionStore.shared.recordNotifyPrompt(
+                        pane: id,
+                        title: title,
+                        body: body,
+                        permission: permission,
+                        request: request
+                    )
                 }
+                AgentStreamStore.shared.recordNotifyPrompt(
+                    pane: id,
+                    title: title,
+                    body: body,
+                    permission: permission,
+                    request: request
+                )
+                if SessionNotificationPolicy.shouldPostNotification(
+                    enabled: config.notificationsEnabled,
+                    appActive: NSApp.isActive,
+                    paneFocused: isPaneFocused(id),
+                    tabMuted: isPaneMuted(id)
+                ) {
+                    Notifications.shared.post(pane: id, title: title, body: body,
+                                              sound: sound,
+                                              permission: permission,
+                                              escalated: escalated,
+                                              policyRule: policyRule)
+                }
+            }
+        case "PolicyAuditAdded":
+            if host == localHost {
+                PolicyAuditFeedStore.shared.recordLiveEvent(payload)
             }
         case "ClipboardStore":
             // The user's own selection always; a program's OSC 52 write per the Mac's policy.
+            let isUser = jsonBool(dict?["user"]) == true
             if let text = jsonString(dict?["text"]),
-               jsonBool(dict?["user"]) == true || Remotes.shared.clipboardWriteAllowed(host) {
+               isUser || Remotes.shared.clipboardWriteAllowed(host) {
                 PasteboardCache.shared.writeString(text)
+                if isUser, let id = key {
+                    view(for: id)?.triggerCopyPulse()
+                }
             }
         case "ClipboardSpoolReady":
             if let id = key,
@@ -102,12 +137,34 @@ extension SessionManager {
                 handleExternalRemoteLayoutChanged(host: host)
             }
         case "Ext":
-            // A remote daemon's plugins ask its own users.
-            if host == localHost, let dict { Extensions.shared.handle(dict) }
+            if let dict { Extensions.shared.handle(dict, host: host) }
         case "ConfigReloaded":
             // A remote daemon's config is its own business.
-            if host == localHost { reloadConfig(notifyDaemon: false) }
+            if host == localHost {
+                reloadConfig(notifyDaemon: false)
+                IrohService.shared.refreshStatus()
+            }
+        case "TodoChanged":
+            TodoStore.shared.applyEvent(payload, host: host)
+        case "AgentStream", "AgentStreamV2":
+            AgentStreamStore.shared.applyEvent(name: name, payload: payload, host: host)
+        case "ShareControlRequested":
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleControlRequested(payload, host: host)
+            }
+        case "ShareControlUpdated":
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleControlUpdated(payload, host: host)
+            }
+        case "ShareRevoked":
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleShareRevoked(payload, host: host)
+            }
         case "Disconnected":
+            PostRebootResumeBannerStore.shared.clearHost(host)
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleDisconnect(host: host)
+            }
             handleDisconnect(host: host)
         default:
             // Attach / Output / Resized are consumed by the Rust core.
@@ -130,14 +187,23 @@ extension SessionManager {
             sidebarByHost: config.sidebarByHost,
             sidebarActiveOnly: config.sidebarActiveOnly,
             isFocused: (old == nil && !info.alive) ? false : isPaneFocused(key),
-            iconChanged: PaneIcon(old) != PaneIcon(info)
+            iconChanged: PaneIcon(old) != PaneIcon(info),
+            isMuted: isPaneMuted(key)
         )
         if plan.shouldIgnore { return }
         panes[key] = info
+        PendingPermissionStore.shared.syncPaneInfo(info)
+        AgentPromptQueue.shared.handlePaneInfoUpdated(info)
+        AgentStreamStore.shared.notePaneInfoUpdated(info)
+        if BringToMiddleCoordinator.shouldRefreshForPaneUpdate(old: old, new: info) {
+            BringToMiddleCoordinator.shared.refresh()
+        }
         var needsSidebarRefresh = plan.needsFullSidebarRefresh
         if let t = liveTab {
             if plan.shownProgressChanged { t.content.views[key]?.setProgress(plan.shownProgress) }
             if plan.shouldUpdateSelectedTitle { t.windowController?.updateTitle() }
+            t.content.syncAgentChatMode(for: key, info: info)
+            t.content.views[key]?.updatePermissionDockOverlay()
             if plan.shouldRefreshHeadersAndToast {
                 t.content.refreshHeaders()
                 t.content.views[key]?.maybeShowRestoredToast()
@@ -211,11 +277,36 @@ extension SessionManager {
             func onHost(_ node: LayoutNode) -> LayoutNode {
                 switch node {
                 case .pane(let pane): return .pane(PaneKey(daemon, pane.id))
+                case .browser(var spec):
+                    if daemon != localHost && spec.host == nil { spec.host = daemon }
+                    return .browser(spec)
+                case .pluginBlock(var spec):
+                    if daemon != localHost && spec.host == nil { spec.host = daemon }
+                    return .pluginBlock(spec)
                 case .split(let dir, let ratio, let first, let second):
                     return .split(dir: dir, ratio: ratio, first: onHost(first), second: onHost(second))
                 }
             }
             tab.root = onHost(tab.root)
+            if daemon != localHost, let floatingBrowsers = tab.floatingBrowsers {
+                tab.floatingBrowsers = floatingBrowsers.map { card in
+                    var next = card
+                    if next.host == nil { next.host = daemon }
+                    return next
+                }
+            }
+            if daemon != localHost, let floatingPluginBlocks = tab.floatingPluginBlocks {
+                tab.floatingPluginBlocks = floatingPluginBlocks.map { card in
+                    var next = card
+                    if next.host == nil { next.host = daemon }
+                    return next
+                }
+            }
+            guard let sanitized = tab.sanitizingBrowsers() else {
+                failure = "invalid browser layout"
+                return
+            }
+            tab = sanitized
             let moved = Set(tab.root.panes)
             for pane in tab.root.panes {
                 guard let info = fetchPaneInfo(pane) else {
@@ -242,6 +333,9 @@ extension SessionManager {
             }
             for ws in workspaces {
                 ws.retainHiddenPanes { !moved.contains($0) }
+            }
+            for pane in moved {
+                hiddenTabInspectorByPane.removeValue(forKey: pane)
             }
             let ws = makeWorkspace(name: tab.title, host: daemon)
             ws.hiddenTabs = [tab]
@@ -540,8 +634,185 @@ extension SessionManager {
             guard let a = key("a"), let b = key("b") else { return }
             swapPanes(a, b)
             saveLayoutNow()
+        case "TodoInspector":
+            let pane = key("pane")
+            let list = TodoListKey.decode(d["list"])
+            let open = jsonBool(d["open"])
+            let hostForList = list != nil ? daemon : nil
+            guard let pane else {
+                guard let controller = currentRegularController ?? controllers.first(where: { !$0.isQuick }) else { return }
+                controller.setTodoInspector(open: open, list: list, host: hostForList)
+                return
+            }
+            if let targetTab = tab(for: pane) {
+                if let controller = targetTab.windowController {
+                    controller.setTodoInspector(open: open, list: list, host: hostForList, for: targetTab)
+                } else {
+                    targetTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
+                }
+                return
+            }
+            if let cachedTab = workspaces.compactMap(\.cachedTabs).joined().first(where: { $0.content.views[pane] != nil }) {
+                cachedTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
+                return
+            }
+            if let (ws, idx) = hiddenTabLocation(for: pane), ws.hiddenTabs.indices.contains(idx) {
+                let hiddenPanes = ws.hiddenTabs[idx].panes
+                var state = hiddenPanes.compactMap { self.hiddenTabInspectorByPane[$0] }.first ?? TabInspectorState()
+                state.applyTodoCommand(open: open, list: list, host: hostForList)
+                storePendingHiddenTabInspector(state, for: hiddenPanes)
+            }
+        case "BrowserOpen", "BrowserNavigate", "BrowserClose":
+            BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
+        case "MoveToNewTab":
+            guard let pane = key("pane") else { return }
+            let target = key("target")
+            let background = jsonBool(d["background"]) ?? false
+            if let from = tab(for: pane) {
+                guard !from.isQuick else { return }
+                if from.content.paneIds.count <= 1 {
+                    if !background { focusPane(pane, activate: true) }
+                    saveLayoutNow()
+                    return
+                }
+                // Resolve destination controller before mutating `from` (target commonly equals pane).
+                let hostController = target.flatMap { tab(for: $0)?.windowController } ?? from.windowController
+                _ = from.content.remove(pane: pane)
+                if from.isSelected { from.windowController?.updateTitle() }
+                newTab(from: hostController ?? currentRegularController, pane: pane, background: background)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                moveHiddenTabPaneToNewTab(in: ws, at: idx, pane: pane, background: background)
+                saveLayoutNow()
+            }
+        case "ResizeSplit":
+            guard let pane = key("pane"),
+                  let dir = jsonString(d["dir"]).flatMap(SplitDirName.init(rawValue:)) else { return }
+            let deltaCells = jsonInt(d["delta_cells"]) ?? 0
+            let targetCells = jsonInt(d["target_cells"])
+            if let t = tab(for: pane) {
+                t.content.resizePane(pane, dir: dir, deltaCells: deltaCells, targetCells: targetCells)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                resizeSplitHiddenTab(in: ws, at: idx, pane: pane, dir: dir, deltaCells: deltaCells, targetCells: targetCells)
+                saveLayoutNow()
+            }
+        case "MovePaneToEdge":
+            guard let pane = key("pane"),
+                  let dir = jsonString(d["dir"]).flatMap(SplitDirName.init(rawValue:)) else { return }
+            if let t = tab(for: pane), !t.isQuick {
+                t.content.moveToEdge(pane, dir)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                movePaneToEdgeHiddenTab(in: ws, at: idx, pane: pane, dir: dir)
+                saveLayoutNow()
+            }
         default:
             tlog("unknown UI command \(v.name)")
         }
+    }
+
+    private func moveHiddenTabPaneToNewTab(in ws: Workspace, at index: Int, pane: PaneKey, background: Bool) {
+        let tabPaneCount: Int
+        if let cached = ws.cachedTabs, cached.indices.contains(index) {
+            tabPaneCount = cached[index].content.paneIds.count
+        } else if ws.hiddenTabs.indices.contains(index) {
+            tabPaneCount = ws.hiddenTabs[index].panes.count
+        } else {
+            return
+        }
+        guard tabPaneCount > 1 else {
+            if !background { focusPane(pane, activate: true) }
+            return
+        }
+        hiddenTabInspectorByPane.removeValue(forKey: pane)
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            _ = tab.content.remove(pane: pane)
+        }, layoutAction: { tab in
+            var floating = tab.floating ?? []
+            var removedFromFloating = false
+            if let fi = floating.firstIndex(where: { $0.pane == pane }) {
+                floating.remove(at: fi)
+                removedFromFloating = true
+            }
+            if !removedFromFloating {
+                var nextRoot = SplitNode(layout: tab.root).removing(pane)
+                    ?? floating.popLast().map { SplitNode.leaf($0.pane) }
+                if config.autoBalance, let r = nextRoot {
+                    nextRoot = r.equalized()
+                }
+                if let nextRoot {
+                    tab.root = nextRoot.layoutNode
+                }
+            }
+            tab.floating = floating.isEmpty ? nil : floating
+            if floating.isEmpty { tab.floatingHidden = nil }
+            if tab.zoomed == pane.id { tab.zoomed = nil }
+            if tab.focused == pane.id {
+                tab.focused = tab.root.panes.first?.id ?? floating.first?.pane.id ?? 0
+            }
+        })
+        ws.appendParkedTab(TabItem(root: .leaf(pane), focused: pane, zoomed: nil))
+        if !background {
+            ws.hiddenSelectedTab = max(0, ws.hiddenTabs.count - 1)
+            focusPane(pane, activate: true)
+        }
+        refreshSidebars()
+    }
+
+    private func resizeSplitHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, dir: SplitDirName,
+                                      deltaCells: Int, targetCells: Int?) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.resizePane(pane, dir: dir, deltaCells: deltaCells, targetCells: targetCells)
+        }, layoutAction: { tab in
+            let axis: SplitAxis = (dir == .left || dir == .right) ? .horizontal : .vertical
+            let node = SplitNode(layout: tab.root)
+            if let targetCells {
+                if targetCells == 0 || targetCells >= Int(UInt16.max) {
+                    let (updated, changed) = node.settingPaneShare(pane, axis: axis, targetFraction: 0.95, maximizeAncestors: true)
+                    if changed { tab.root = updated.layoutNode }
+                } else {
+                    let bounds = CGRect(origin: .zero, size: currentRegularController?.content.bounds.size ?? defaultContentSize())
+                    guard let container = node.enclosingSplitContainer(for: pane, axis: axis, in: bounds, gap: TabContentView.gap) else {
+                        return
+                    }
+                    let metrics = TerminalView.gridMetrics(scale: NSScreen.main?.backingScaleFactor ?? 2)
+                    let cellDim = max(1, axis == .horizontal ? (metrics?.cell.width ?? 8) : (metrics?.cell.height ?? 16))
+                    let avail = max(1, (axis == .horizontal ? container.width : container.height) - TabContentView.gap)
+                    let targetFraction = min(0.95, max(0.05, (CGFloat(targetCells) * cellDim) / avail))
+                    let (updated, changed) = node.settingPaneShare(pane, axis: axis, targetFraction: targetFraction, maximizeAncestors: false)
+                    if changed { tab.root = updated.layoutNode }
+                }
+            } else if deltaCells != 0 {
+                let bounds = CGRect(origin: .zero, size: currentRegularController?.content.bounds.size ?? defaultContentSize())
+                guard let container = node.enclosingSplitContainer(for: pane, axis: axis, in: bounds, gap: TabContentView.gap) else {
+                    return
+                }
+                let metrics = TerminalView.gridMetrics(scale: NSScreen.main?.backingScaleFactor ?? 2)
+                let cellDim = max(1, axis == .horizontal ? (metrics?.cell.width ?? 8) : (metrics?.cell.height ?? 16))
+                let avail = max(1, (axis == .horizontal ? container.width : container.height) - TabContentView.gap)
+                let deltaFraction = (CGFloat(deltaCells) * cellDim) / avail
+                let (updated, changed) = node.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+                if changed { tab.root = updated.layoutNode }
+            }
+        })
+    }
+
+    private func movePaneToEdgeHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, dir: SplitDirName) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.moveToEdge(pane, dir)
+        }, layoutAction: { tab in
+            var floating = tab.floating ?? []
+            if let fi = floating.firstIndex(where: { $0.pane == pane }) {
+                floating.remove(at: fi)
+                tab.floating = floating.isEmpty ? nil : floating
+                if floating.isEmpty { tab.floatingHidden = nil }
+                tab.root = SplitNode(layout: tab.root).wrapping(pane, edge: dir).layoutNode
+                tab.zoomed = nil
+            } else if let rest = SplitNode(layout: tab.root).removing(pane) {
+                tab.root = rest.wrapping(pane, edge: dir).layoutNode
+                tab.zoomed = nil
+            }
+        })
     }
 }

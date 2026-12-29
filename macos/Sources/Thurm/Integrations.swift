@@ -1,5 +1,6 @@
 import AppKit
 import CThurm
+import Observation
 import SwiftUI
 
 /// Thurm > Integrations: what Thurm can set up outside the app, each done only when chosen
@@ -510,17 +511,18 @@ final class Integrations: NSObject, NSMenuDelegate {
 // MARK: - Onboarding Store & View
 
 @MainActor
-private final class IntegrationsOnboardingStore: ObservableObject {
-    @Published private(set) var cliLink: URL?
-    @Published private(set) var cliBundled = false
-    @Published private(set) var hooks: [Integrations.HookAgent] = []
-    @Published private(set) var skills: [Integrations.SkillTarget] = []
-    @Published private(set) var isRefreshing = false
-    @Published private(set) var busyAction: String?
-    @Published private(set) var statusBanner: Banner?
-    @Published var agentSessionTitles = true
+@Observable
+private final class IntegrationsOnboardingStore {
+    private(set) var cliLink: URL?
+    private(set) var cliBundled = false
+    private(set) var hooks: [Integrations.HookAgent] = []
+    private(set) var skills: [Integrations.SkillTarget] = []
+    private(set) var isRefreshing = false
+    private(set) var busyAction: String?
+    private(set) var statusBanner: Banner?
+    var agentSessionTitles = true
 
-    weak var window: NSWindow?
+    @ObservationIgnored weak var window: NSWindow?
 
     struct Banner: Equatable {
         let message: String
@@ -613,7 +615,7 @@ private final class IntegrationsOnboardingStore: ObservableObject {
 }
 
 private struct IntegrationsOnboardingView: View {
-    @ObservedObject var store: IntegrationsOnboardingStore
+    let store: IntegrationsOnboardingStore
     let onDone: () -> Void
 
     private var presentHooks: [Integrations.HookAgent] {

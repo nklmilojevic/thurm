@@ -83,6 +83,33 @@ impl AgentTracker {
         self.check_report_identity(birth, group)
     }
 
+    /// Snapshot the active report owner's `(pid, birth)` so callers can probe its liveness
+    /// outside `pane.state` before applying via [`Self::apply_report_owner_probe`].
+    pub fn active_report_owner_probe(&self) -> Option<(u32, u64)> {
+        self.report_owner
+            .as_ref()
+            .filter(|o| !o.released)
+            .map(|o| (o.pid, o.birth))
+    }
+
+    /// Apply an off-lock report owner liveness probe when the same owner is still installed.
+    pub fn apply_report_owner_probe(
+        &mut self,
+        probed_pid: u32,
+        probed_birth: u64,
+        live_birth: Option<u64>,
+        live_group: Option<u32>,
+    ) -> bool {
+        let matches = self
+            .report_owner
+            .as_ref()
+            .is_some_and(|o| !o.released && o.pid == probed_pid && o.birth == probed_birth);
+        if !matches {
+            return false;
+        }
+        self.check_report_identity(live_birth, live_group)
+    }
+
     fn check_report_identity(&mut self, birth: Option<u64>, group: Option<u32>) -> bool {
         let Some(owner) = self.report_owner.as_mut() else {
             return false;
@@ -403,7 +430,7 @@ impl AgentTracker {
                 rules.push(format!("{}.working_title: {pattern}", def.kind));
             }
         }
-        if self.attention_flag {
+        if self.attention_flag || self.codex_preview_pending {
             rules.push("program notification requested attention".into());
         }
         if let Some(p) = &self.program {
@@ -427,7 +454,7 @@ impl AgentTracker {
             "report"
         } else if active_hook {
             "hook"
-        } else if self.attention_flag {
+        } else if self.attention_flag || self.codex_preview_pending {
             "notification"
         } else if idle >= idle_after
             && def.is_none_or(|d| {

@@ -96,7 +96,7 @@ func TestProxiesTheOwnerWithIngress(t *testing.T) {
 		t.Fatal(err)
 	}
 	var p map[string]any
-	if err := json.Unmarshal(body, &p); err != nil || p["login_name"] != "me@example.com" {
+	if err := json.Unmarshal(body, &p); err != nil || p["login_name"] != "me@example.com" || p["is_owner"] != true {
 		t.Fatalf("principal %s (%v)", body, err)
 	}
 
@@ -283,7 +283,7 @@ func TestCloseTerminatesKeepAliveConnectionsAndRejectsFurtherRequests(t *testing
 		t.Fatalf("ServeHTTP after Close status = %d, want 503", rec.Code)
 	}
 	rec2 := httptest.NewRecorder()
-	if _, _, ok := g.authorize(rec2, directReq); ok || rec2.Code != http.StatusServiceUnavailable {
+	if _, _, _, ok := g.authorize(rec2, directReq); ok || rec2.Code != http.StatusServiceUnavailable {
 		t.Fatalf("authorize after Close = (%v, %d), want (false, 503)", ok, rec2.Code)
 	}
 	if g.track(nil, 0, 0, false) {
@@ -557,4 +557,61 @@ func TestWebSocketDeflateRequiresExplicitOptIn(t *testing.T) {
 	}
 	wsHeader.CloseNow()
 	(<-d.conns).Close()
+}
+
+func TestIngressOwnerClaimUnderAllowAll(t *testing.T) {
+	readIngress := func(t *testing.T, caller admit.Caller, pol admit.Policy) map[string]any {
+		t.Helper()
+		d := newFakeDaemon(t)
+		g := &Gateway{
+			Via:      "node",
+			Identify: func(*http.Request) (admit.Caller, error) { return caller, nil },
+			Policy:   func() admit.Policy { return pol },
+			Dial:     d.dial,
+			Logf:     t.Logf,
+		}
+		srv := httptest.NewServer(g)
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		ws, _, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+
+		daemon := <-d.conns
+		defer daemon.Close()
+		var head [8]byte
+		if _, err := io.ReadFull(daemon, head[:]); err != nil {
+			t.Fatal(err)
+		}
+		body := make([]byte, binary.LittleEndian.Uint32(head[4:]))
+		if _, err := io.ReadFull(daemon, body); err != nil {
+			t.Fatal(err)
+		}
+		var p map[string]any
+		if err := json.Unmarshal(body, &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	pol := admit.Policy{OwnerID: 7, AllowAll: true, AllowFlag: "allow"}
+
+	ownerP := readIngress(t, admit.Caller{UserID: 7, LoginName: "owner@example.com"}, pol)
+	if ownerP["is_owner"] != true {
+		t.Fatalf("expected is_owner=true for owner under AllowAll, got %v", ownerP)
+	}
+
+	memberP := readIngress(t, admit.Caller{UserID: 8, LoginName: "member@example.com"}, pol)
+	if v, ok := memberP["is_owner"]; ok && v != false {
+		t.Fatalf("expected non-owner under AllowAll not to have is_owner=true, got %v", memberP)
+	}
+
+	taggedP := readIngress(t, admit.Caller{UserID: 7, Node: "ci", Tags: []string{"tag:ci"}}, pol)
+	if v, ok := taggedP["is_owner"]; ok && v != false {
+		t.Fatalf("expected tagged caller under AllowAll not to have is_owner=true, got %v", taggedP)
+	}
 }

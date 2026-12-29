@@ -1,0 +1,3 @@
+version = "0.1.0"
+description = "Read PDFs, Markdown, diffs, PRs and web pages with Leaf"
+main = "init.lua"

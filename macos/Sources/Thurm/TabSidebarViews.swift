@@ -22,6 +22,15 @@ private final class TabContentHostView: NSView {
     }
 }
 
+/// Split view without a drawn divider hairline; AppKit still keeps a 5 pt drag strip along the
+/// split edge for resizing the sidebar.
+@MainActor
+private final class BorderlessSidebarSplitView: NSSplitView {
+    override var dividerThickness: CGFloat { 0 }
+    override var dividerColor: NSColor { .clear }
+    override func drawDivider(in rect: NSRect) {}
+}
+
 /// Split view hosting the sidebar next to the active tab's split tree.
 @MainActor
 final class TabSplitViewController: NSSplitViewController {
@@ -29,20 +38,51 @@ final class TabSplitViewController: NSSplitViewController {
     private static var collapsedByDefault = false
 
     let sidebar = TabSidebarViewController()
+    let inspector: InspectorController?
+    var onInspectorCollapsedChanged: ((Bool) -> Void)?
+    private let inspectorItem: NSSplitViewItem?
     private let host = NSViewController()
     private let contentHost: TabContentHostView
     private(set) weak var mountedContent: TabContentView?
     /// `window.sidebar_width` as last applied, so a reload moves the divider only when it changed.
     private var configuredWidth: CGFloat
-    // KVO token invalidated synchronously in `deinit`.
+    /// Preferred right-side inspector width (preserved across open/close).
+    private var inspectorWidth: CGFloat
+    private var togglingInspector = false
+    private var inspectorToggleGeneration: UInt64 = 0
+    private var inspectorToggleFallback: DispatchWorkItem?
+    private var pendingInspectorToggle: (generation: UInt64, collapse: Bool)?
+    // KVO tokens invalidated synchronously in `deinit`.
     private nonisolated(unsafe) var collapseObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var inspectorCollapseObservation: NSKeyValueObservation?
 
-    init(content: TabContentView, width: CGFloat) {
+    init(content: TabContentView, width: CGFloat, inspector: InspectorController? = nil) {
         configuredWidth = width
+        self.inspector = inspector
+        self.inspectorWidth = inspector?.preferredWidth ?? InspectorController.defaultWidth
         contentHost = TabContentHostView(frame: content.bounds)
+        if let inspector {
+            let item = NSSplitViewItem(viewController: inspector)
+            item.allowsFullHeightLayout = true
+            item.minimumThickness = InspectorController.minWidth
+            item.maximumThickness = InspectorController.maxWidth
+            item.canCollapse = true
+            item.holdingPriority = .defaultLow + 10
+            item.isCollapsed = true
+            self.inspectorItem = item
+        } else {
+            self.inspectorItem = nil
+        }
         super.init(nibName: nil, bundle: nil)
+        let borderless = BorderlessSidebarSplitView()
+        borderless.isVertical = true
+        borderless.dividerStyle = .thin
+        splitView = borderless
         host.view = contentHost
-        let side = NSSplitViewItem(sidebarWithViewController: sidebar)
+        // A regular split item avoids AppKit's sidebar glass/divider edge while keeping full-height
+        // layout under the titlebar, collapse animation, and toolbar tracking via `NSTrackingSeparatorToolbarItem`.
+        let side = NSSplitViewItem(viewController: sidebar)
+        side.allowsFullHeightLayout = true
         side.minimumThickness = 180
         side.maximumThickness = 480
         side.canCollapse = true
@@ -52,6 +92,17 @@ final class TabSplitViewController: NSSplitViewController {
         let main = NSSplitViewItem(viewController: host)
         addSplitViewItem(side)
         addSplitViewItem(main)
+        if let inspectorItem {
+            addSplitViewItem(inspectorItem)
+            inspector?.setVisible(false)
+            inspectorCollapseObservation = inspectorItem.observe(\.isCollapsed) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.togglingInspector, let item = self.inspectorItem else { return }
+                    self.inspector?.setVisible(!item.isCollapsed)
+                    self.onInspectorCollapsedChanged?(item.isCollapsed)
+                }
+            }
+        }
         setContent(content)
         // Also follows divider gestures and the state copied when switching tabs/workspaces.
         collapseObservation = side.observe(\.isCollapsed) { [weak self] _, _ in
@@ -64,6 +115,7 @@ final class TabSplitViewController: NSSplitViewController {
 
     deinit {
         collapseObservation?.invalidate()
+        inspectorCollapseObservation?.invalidate()
     }
 
     /// Mounts `newContent` into the main split pane, replacing the previous tab's content in place.
@@ -95,9 +147,11 @@ final class TabSplitViewController: NSSplitViewController {
         newContent.isHidden = false
         newContent.autoresizingMask = [.width, .height]
         if settled {
+            newContent.preMountSafeAreaInsets = contentHost.safeAreaInsets
             newContent.frame = contentHost.bounds
         }
         contentHost.addSubview(newContent)
+        newContent.preMountSafeAreaInsets = nil
         newContent.setNotices(Notices.shared.current)
         if settled {
             if newContent.frame != contentHost.bounds {
@@ -147,6 +201,90 @@ final class TabSplitViewController: NSSplitViewController {
         splitViewItems.first?.isCollapsed ?? false
     }
 
+    var isInspectorOpen: Bool {
+        guard let inspectorItem else { return false }
+        if let pending = pendingInspectorToggle {
+            return !pending.collapse
+        }
+        return !inspectorItem.isCollapsed
+    }
+
+    func setInspectorOpen(_ open: Bool, animated: Bool = true) {
+        guard let inspectorItem else { return }
+        let collapse = !open
+        let hadPending = pendingInspectorToggle != nil
+        if inspectorItem.isCollapsed == collapse && !hadPending {
+            inspector?.setVisible(open)
+            return
+        }
+        inspectorToggleGeneration &+= 1
+        let generation = inspectorToggleGeneration
+        inspectorToggleFallback?.cancel()
+        inspectorToggleFallback = nil
+        pendingInspectorToggle = (generation: generation, collapse: collapse)
+        togglingInspector = true
+
+        // Sync visibility immediately so opening mounts & loads right away, and closing
+        // pauses diff fetches/renders immediately.
+        inspector?.setVisible(open)
+
+        let duration = animated ? Motion.duration(Motion.standard) : 0
+        if duration == 0 {
+            if hadPending {
+                inspectorItem.isCollapsed = !collapse
+            }
+            inspectorItem.isCollapsed = collapse
+            completeInspectorToggle(generation: generation, stalled: false)
+            return
+        }
+        let fallback = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.completeInspectorToggle(generation: generation, stalled: true)
+            }
+        }
+        inspectorToggleFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.15, execute: fallback)
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = Motion.timingFunction
+            inspectorItem.animator().isCollapsed = collapse
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                self?.completeInspectorToggle(generation: generation, stalled: false)
+            }
+        })
+    }
+
+    private func completeInspectorToggle(generation: UInt64, stalled: Bool) {
+        guard let pending = pendingInspectorToggle, pending.generation == generation else { return }
+        pendingInspectorToggle = nil
+        inspectorToggleFallback?.cancel()
+        inspectorToggleFallback = nil
+        if stalled, let inspectorItem {
+            inspectorItem.isCollapsed = !pending.collapse
+            inspectorItem.isCollapsed = pending.collapse
+        }
+        if !pending.collapse { placeInspectorDivider() }
+        togglingInspector = false
+        if let inspectorItem {
+            inspector?.setVisible(!inspectorItem.isCollapsed)
+        }
+        view.layoutSubtreeIfNeeded()
+    }
+
+    func toggleInspectorAnimated() {
+        setInspectorOpen(!isInspectorOpen, animated: true)
+    }
+
+    private func placeInspectorDivider() {
+        guard splitViewItems.count >= 3 else { return }
+        let targetWidth = InspectorController.clampWidth(inspector?.preferredWidth ?? inspectorWidth)
+        inspectorWidth = targetWidth
+        let total = splitView.bounds.width
+        guard total > targetWidth + 240 else { return }
+        splitView.setPosition(total - targetWidth, ofDividerAt: 1)
+    }
+
     private func syncSidebarToolbar() {
         guard !togglingSidebar else { return }
         (view.window as? TerminalWindow)?.sidebarCollapsed = sidebarCollapsed
@@ -178,33 +316,82 @@ final class TabSplitViewController: NSSplitViewController {
         let panes = mountedContent?.holdGridsForSidebar() ?? []
         sidebar.holdReloads = true
         togglingSidebar = true
+        toggleGeneration &+= 1
+        let generation = toggleGeneration
+        toggleFallback?.cancel()
+        toggleFallback = nil
+        pendingToggle = (generation: generation, collapse: collapse, panes: panes)
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveWidth), object: nil)
         // Remove the far-edge button before closing. When opening, restore it only once the
         // sidebar has room for it, so it never flashes into the overflow menu mid-animation.
         if collapse { (view.window as? TerminalWindow)?.sidebarCollapsed = true }
+        let duration = Motion.duration(Motion.standard)
+        if duration == 0 {
+            side.isCollapsed = collapse
+            completeSidebarToggle(generation: generation, stalled: false)
+            return
+        }
+        // Guard against AppKit's split-collapse NSAnimation stalling without invoking its
+        // completionHandler when no display refresh ticks (display sleep, headless/virtual
+        // display, or offscreen window), which would otherwise leave `togglingSidebar`,
+        // `sidebar.holdReloads`, and every pane's `holdGridSize` stuck indefinitely.
+        let fallback = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.completeSidebarToggle(generation: generation, stalled: true)
+            }
+        }
+        toggleFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.15, execute: fallback)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = Motion.duration(Motion.standard)
+            ctx.duration = duration
             ctx.timingFunction = Motion.timingFunction
             side.animator().isCollapsed = collapse
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                if !collapse { self?.placeDivider() }
-                self?.togglingSidebar = false
-                self?.syncSidebarToolbar()
-                self?.view.layoutSubtreeIfNeeded()
-                self?.sidebar.holdReloads = false
-                self?.sidebar.syncAgeTimer()
-                panes.forEach { $0.holdGridSize = false }
+                self?.completeSidebarToggle(generation: generation, stalled: false)
             }
         })
     }
 
+    private func completeSidebarToggle(generation: UInt64, stalled: Bool) {
+        guard let pending = pendingToggle, pending.generation == generation else { return }
+        pendingToggle = nil
+        toggleFallback?.cancel()
+        toggleFallback = nil
+        if stalled, let side = splitViewItems.first {
+            // Toggling while `togglingSidebar` is still true cancels AppKit's stalled
+            // split animation and snaps the divider without intermediate toolbar flicker.
+            side.isCollapsed = !pending.collapse
+            side.isCollapsed = pending.collapse
+        }
+        if !pending.collapse { placeDivider() }
+        togglingSidebar = false
+        syncSidebarToolbar()
+        view.layoutSubtreeIfNeeded()
+        sidebar.holdReloads = false
+        sidebar.syncAgeTimer()
+        pending.panes.forEach { $0.holdGridSize = false }
+    }
+
     /// Do not save intermediate widths while the sidebar changes state.
     private var togglingSidebar = false
+    private var toggleGeneration: UInt64 = 0
+    private var toggleFallback: DispatchWorkItem?
+    private var pendingToggle: (generation: UInt64, collapse: Bool, panes: [TerminalView])?
 
     /// Remember the width the user dragged the sidebar to (in config.toml, debounced).
     override func splitViewDidResizeSubviews(_ notification: Notification) {
         super.splitViewDidResizeSubviews(notification)
+        if let inspectorItem,
+           !togglingInspector,
+           !inspectorItem.isCollapsed,
+           view.window?.inLiveResize != true {
+            let iw = inspectorItem.viewController.view.frame.width
+            if iw >= InspectorController.minWidth && iw <= InspectorController.maxWidth {
+                inspectorWidth = iw
+                inspector?.preferredWidth = iw
+            }
+        }
         guard sidebar.preferredWidth == nil, !togglingSidebar, !sidebarCollapsed, view.window?.inLiveResize == false,
               let w = splitViewItems.first?.viewController.view.frame.width, w >= 180 else { return }
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveWidth), object: nil)
@@ -236,9 +423,21 @@ final class SidebarHeadingView: NSView {
     private var icon: NSImageView?
     /// A host's state while it is not connected.
     private var detail: NSTextField?
+    private let globalBadgeStack = PluginBadgeStripView(pillHeight: 15, fontSize: 9.5, maxPillWidth: 80, spacing: 3)
+    private let resolvedHost: HostId?
+    var widgetStore: PluginWidgetStore {
+        didSet {
+            observeWidgetStore()
+            refreshGlobalBadges()
+        }
+    }
+    private nonisolated(unsafe) var widgetObserver: NSObjectProtocol?
 
-    init(_ title: String, symbol: String? = nil, detail state: String? = nil) {
+    init(_ title: String, symbol: String? = nil, detail state: String? = nil,
+         host: HostId? = nil, widgetStore: PluginWidgetStore = Extensions.shared.widgets) {
         label = NSTextField(labelWithString: title)
+        self.widgetStore = widgetStore
+        self.resolvedHost = host.flatMap { $0.isEmpty ? nil : $0 }
         super.init(frame: .zero)
         let chrome = SessionManager.shared.config.chrome
         label.lineBreakMode = .byTruncatingTail
@@ -263,17 +462,80 @@ final class SidebarHeadingView: NSView {
             addSubview(d)
             detail = d
         }
+        if resolvedHost != nil {
+            addSubview(globalBadgeStack)
+            observeWidgetStore()
+            refreshGlobalBadges()
+        }
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel([title, state].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    deinit {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+        }
+    }
+
+    private func observeWidgetStore() {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+            self.widgetObserver = nil
+        }
+        guard resolvedHost != nil else { return }
+        widgetObserver = NotificationCenter.default.addObserver(
+            forName: PluginWidgetStore.didChangeNotification,
+            object: widgetStore,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshGlobalBadges()
+            }
+        }
+    }
+
+    var globalBadgeTextsForTesting: [String] {
+        globalBadgeStack.badgeTexts
+    }
+
+    func refreshGlobalBadges() {
+        guard let host = resolvedHost else {
+            globalBadgeStack.update(badges: [], chrome: SessionManager.shared.config.chrome)
+            globalBadgeStack.frame = .zero
+            return
+        }
+        let badges = widgetStore.globalBadges(for: host, target: .sidebar)
+        globalBadgeStack.update(badges: badges, chrome: SessionManager.shared.config.chrome)
+        if !globalBadgeStack.isHidden {
+            globalBadgeStack.frame.size = globalBadgeStack.fittingSize
+        } else {
+            globalBadgeStack.frame = .zero
+        }
+        needsLayout = true
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
 
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        needsLayout = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = newOrigin != frame.origin
+        super.setFrameOrigin(newOrigin)
+        if changed { needsLayout = true }
+    }
+
     override func layout() {
-        super.layout()
         var table = superview
         while let v = table, !(v is NSTableView) { table = v.superview }
         let x = table.map { convert(NSPoint.zero, to: $0).x } ?? 0
@@ -295,8 +557,26 @@ final class SidebarHeadingView: NSView {
             detail.frame = NSRect(x: right - w, y: ((bounds.height - d.height) / 2).rounded(), width: w, height: d.height)
             right -= w + 8
         }
+        if resolvedHost != nil && !globalBadgeStack.isHidden {
+            let maxBadgeRoom = max(0, right - left - 44)
+            let fitSize = globalBadgeStack.fitWithin(maxWidth: maxBadgeRoom)
+            if fitSize.width >= 14 {
+                globalBadgeStack.frame = NSRect(
+                    x: right - fitSize.width,
+                    y: ((bounds.height - fitSize.height) / 2).rounded(),
+                    width: fitSize.width,
+                    height: fitSize.height
+                )
+                right -= fitSize.width + 6
+            } else {
+                globalBadgeStack.frame = .zero
+            }
+        } else {
+            globalBadgeStack.frame = .zero
+        }
         label.frame = NSRect(x: left, y: ((bounds.height - size.height) / 2).rounded(),
                              width: max(0, right - left), height: size.height)
+        super.layout()
     }
 }
 
@@ -337,6 +617,22 @@ final class NewWorkspaceRowView: NSView {
         return true
     }
 
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        needsLayout = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = newOrigin != frame.origin
+        super.setFrameOrigin(newOrigin)
+        if changed { needsLayout = true }
+    }
+
     override func layout() {
         super.layout()
         var table = superview
@@ -365,6 +661,10 @@ final class SidebarOutlineView: NSOutlineView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            nextResponder?.keyDown(with: event)
+            return
+        }
         let keys: Set<UInt16> = [36, 76, 49] // Return, keypad Enter, Space
         if keys.contains(event.keyCode), event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.numericPad, .function]).isEmpty, selectedRow >= 0, let activate {
@@ -507,26 +807,50 @@ final class TabRowView: NSTableCellView {
 
     private let icon = NSImageView()
     private let dot = NSView()
+    private let muteIcon = NSImageView()
+    private let unreadDot = NSView()
     private let working = WorkingDots()
     let titleBox = FadingLabelView()
     private var title: NSTextField { titleBox.label }
     private let subtitle = NSTextField(labelWithString: "")
+    private let pluginBadgeStack = PluginBadgeStripView(pillHeight: 15, fontSize: 9.5, maxPillWidth: 72, spacing: 3)
     private let shortcut = NSTextField(labelWithString: "")
     private var trailingDetail: String?
     private var shortcutHint = ""
     private let hold: CommandHold
+    var widgetStore: PluginWidgetStore = Extensions.shared.widgets {
+        didSet {
+            observeWidgetStore()
+            refreshPluginBadges()
+        }
+    }
+    private var currentPaneKeys: [PaneKey] = []
+    private nonisolated(unsafe) var widgetObserver: NSObjectProtocol?
     private var iconLeading: NSLayoutConstraint!
     private var iconWidth: NSLayoutConstraint!
     private var iconHeight: NSLayoutConstraint!
     private var iconBottom: NSLayoutConstraint!
     private var dotCenterY: NSLayoutConstraint!
+    private var muteWidth: NSLayoutConstraint!
+    private var muteTrailing: NSLayoutConstraint!
+    private var unreadWidth: NSLayoutConstraint!
+    private var unreadTrailing: NSLayoutConstraint!
     private var titleLeading: NSLayoutConstraint!
     private var titleEnd: NSLayoutConstraint!
     private var subtitleEnd: NSLayoutConstraint!
+    private var pluginBadgeEnd: NSLayoutConstraint!
+    private var pluginBadgeZeroWidth: NSLayoutConstraint!
+    private var compactWorkingTrailing: NSLayoutConstraint!
     private var normalConstraints: [NSLayoutConstraint] = []
     private var compactConstraints: [NSLayoutConstraint] = []
     private(set) var isCompact = false
     private let progress = ProgressBarView()
+    private var a11yTitle = ""
+    private var a11ySecondary: String?
+    private var a11yStatus: AgentStatus?
+    private var a11yUnread = false
+    private var a11yMuted = false
+    private var a11yProgress: ProgressReport?
     /// Tab rows show the tab's hover card; agent rows (one pane each) don't.
     var showsHoverCard = false
     private weak var controller: TerminalWindowController?
@@ -543,6 +867,13 @@ final class TabRowView: NSTableCellView {
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
         dot.layer?.borderWidth = 1.5
+        muteIcon.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Muted")
+        muteIcon.symbolConfiguration = .init(pointSize: 10, weight: .regular)
+        muteIcon.isHidden = true
+        unreadDot.wantsLayer = true
+        unreadDot.layer?.cornerRadius = 3
+        unreadDot.isHidden = true
+        unreadDot.setAccessibilityIdentifier("TabRowUnreadDot")
         title.font = .systemFont(ofSize: 13)
         subtitle.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = SessionManager.shared.config.chrome.contentSecondary
@@ -551,11 +882,12 @@ final class TabRowView: NSTableCellView {
         shortcut.font = .systemFont(ofSize: 11)
         shortcut.textColor = SessionManager.shared.config.chrome.contentTertiary
         progress.isHidden = true
-        for v in [icon, dot, titleBox, subtitle, working, shortcut, progress] {
+        for v in [icon, dot, titleBox, subtitle, pluginBadgeStack, unreadDot, muteIcon, working, shortcut, progress] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
         subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pluginBadgeStack.setContentCompressionResistancePriority(.defaultLow + 1, for: .horizontal)
         shortcut.setContentHuggingPriority(.required, for: .horizontal)
         // An empty hint has no width, and the gap goes with it: the branch gets the row back.
         iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.normalIconLeading)
@@ -563,9 +895,15 @@ final class TabRowView: NSTableCellView {
         iconHeight = icon.heightAnchor.constraint(equalToConstant: 26)
         iconBottom = icon.bottomAnchor.constraint(equalTo: centerYAnchor, constant: 10)
         dotCenterY = dot.centerYAnchor.constraint(equalTo: icon.bottomAnchor, constant: -19)
+        muteWidth = muteIcon.widthAnchor.constraint(equalToConstant: 0)
+        muteTrailing = muteIcon.trailingAnchor.constraint(equalTo: working.leadingAnchor, constant: 0)
+        unreadWidth = unreadDot.widthAnchor.constraint(equalToConstant: 0)
+        unreadTrailing = unreadDot.trailingAnchor.constraint(equalTo: muteIcon.leadingAnchor, constant: 0)
         titleLeading = titleBox.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Self.normalTitleSpacing)
-        titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: working.leadingAnchor, constant: -6)
-        subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: shortcut.leadingAnchor)
+        titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: unreadDot.leadingAnchor, constant: -6)
+        subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: pluginBadgeStack.leadingAnchor)
+        pluginBadgeEnd = pluginBadgeStack.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor)
+        pluginBadgeZeroWidth = pluginBadgeStack.widthAnchor.constraint(equalToConstant: 0)
         normalConstraints = [
             titleBox.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             working.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -573,11 +911,15 @@ final class TabRowView: NSTableCellView {
             subtitle.leadingAnchor.constraint(equalTo: titleBox.leadingAnchor),
             subtitle.topAnchor.constraint(equalTo: titleBox.bottomAnchor, constant: 1),
             subtitleEnd,
+            pluginBadgeStack.centerYAnchor.constraint(equalTo: subtitle.centerYAnchor),
+            pluginBadgeEnd,
+            pluginBadgeZeroWidth,
             shortcut.firstBaselineAnchor.constraint(equalTo: subtitle.firstBaselineAnchor),
         ]
+        compactWorkingTrailing = working.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor)
         compactConstraints = [
             titleBox.centerYAnchor.constraint(equalTo: centerYAnchor),
-            working.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor),
+            compactWorkingTrailing,
             working.centerYAnchor.constraint(equalTo: centerYAnchor),
             shortcut.firstBaselineAnchor.constraint(equalTo: title.firstBaselineAnchor),
         ]
@@ -593,6 +935,14 @@ final class TabRowView: NSTableCellView {
             dotCenterY,
             dot.widthAnchor.constraint(equalToConstant: 8),
             dot.heightAnchor.constraint(equalToConstant: 8),
+            muteWidth,
+            muteTrailing,
+            muteIcon.heightAnchor.constraint(equalToConstant: 12),
+            muteIcon.centerYAnchor.constraint(equalTo: working.centerYAnchor),
+            unreadWidth,
+            unreadTrailing,
+            unreadDot.heightAnchor.constraint(equalToConstant: 6),
+            unreadDot.centerYAnchor.constraint(equalTo: working.centerYAnchor),
             titleLeading,
             titleEnd,
             shortcut.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -604,6 +954,31 @@ final class TabRowView: NSTableCellView {
         ] + normalConstraints)
         NotificationCenter.default.addObserver(self, selector: #selector(commandHeldChanged),
                                                name: CommandHold.changed, object: hold)
+        observeWidgetStore()
+        setAccessibilityElement(true)
+    }
+
+    private func observeWidgetStore() {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+            self.widgetObserver = nil
+        }
+        widgetObserver = NotificationCenter.default.addObserver(
+            forName: PluginWidgetStore.didChangeNotification,
+            object: widgetStore,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshPluginBadges()
+            }
+        }
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+        }
     }
 
     private func setCompact(_ compact: Bool) {
@@ -623,16 +998,25 @@ final class TabRowView: NSTableCellView {
         } else {
             NSLayoutConstraint.deactivate(compactConstraints)
             NSLayoutConstraint.activate(normalConstraints)
+            pluginBadgeZeroWidth.isActive = pluginBadgeStack.isHidden
         }
         updateTrailingSpacing()
     }
 
     private func updateTrailingSpacing() {
+        let hasBadge = !muteIcon.isHidden || !unreadDot.isHidden || working.isShown
+        muteTrailing.constant = (!muteIcon.isHidden && working.isShown) ? -4 : 0
+        unreadTrailing.constant = (!unreadDot.isHidden && (!muteIcon.isHidden || working.isShown)) ? -4 : 0
         if isCompact {
-            titleEnd.constant = (working.isShown || !shortcut.stringValue.isEmpty) ? -6 : 0
+            compactWorkingTrailing.constant = (!working.isShown && (!muteIcon.isHidden || !unreadDot.isHidden)
+                && !shortcut.stringValue.isEmpty) ? -4 : 0
+            titleEnd.constant = (hasBadge || !shortcut.stringValue.isEmpty) ? -6 : 0
         } else {
             titleEnd.constant = -6
-            subtitleEnd.constant = shortcut.stringValue.isEmpty ? 0 : -4
+            let hidden = pluginBadgeStack.isHidden
+            pluginBadgeZeroWidth.isActive = hidden
+            subtitleEnd.constant = (!hidden || !shortcut.stringValue.isEmpty) ? -4 : 0
+            pluginBadgeEnd.constant = (!hidden && !shortcut.stringValue.isEmpty) ? -4 : 0
         }
     }
 
@@ -647,6 +1031,10 @@ final class TabRowView: NSTableCellView {
     /// Whether the subtitle line is currently hidden (compact mode).
     var isSubtitleHidden: Bool { subtitle.isHidden }
 
+    var pluginBadgeTextsForTesting: [String] { pluginBadgeStack.badgeTexts }
+    var isPluginBadgesHiddenForTesting: Bool { pluginBadgeStack.isHidden }
+    var subtitleTrailingSpacingForTesting: CGFloat { subtitleEnd.constant }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
@@ -655,6 +1043,7 @@ final class TabRowView: NSTableCellView {
         setCompact(compact)
         controller = tab.controller
         self.tab = tab.tab ?? tab.controller?.selectedTab
+        currentPaneKeys = Self.paneKeys(for: tab)
         let chrome = SessionManager.shared.config.chrome
         title.stringValue = tab.title
         // Keep a steady regular weight across selection changes so the raised pill carries the
@@ -664,6 +1053,9 @@ final class TabRowView: NSTableCellView {
         shortcut.textColor = chrome.contentTertiary
         if !compact {
             subtitle.lineBreakMode = truncateTail ? .byTruncatingTail : .byTruncatingMiddle
+            let todo = (tab.tab ?? tab.controller?.selectedTab).flatMap {
+                TodoStore.shared.summary(for: $0.content.paneIds)
+            }
             if let branch = tab.branch {
                 // Attributed strings don't inherit the field's line break mode: keep one line, and
                 // shorten the branch rather than the diff counts.
@@ -680,12 +1072,31 @@ final class TabRowView: NSTableCellView {
                     s.append(NSAttributedString(string: " −\(tab.removed)",
                                                 attributes: base.merging([.foregroundColor: chrome.danger]) { $1 }))
                 }
+                if let todo, todo.total > 0 {
+                    let todoColor = todo.isAllDone ? chrome.success : chrome.info
+                    s.append(NSAttributedString(string: "  ✓ \(todo.done)/\(todo.total)",
+                                                attributes: base.merging([.foregroundColor: todoColor]) { $1 }))
+                }
                 subtitle.attributedStringValue = s
             } else {
                 // The directory, unless the title already says the same.
                 let dir = tab.subtitle ?? ""
-                subtitle.textColor = chrome.contentSecondary
-                subtitle.stringValue = dir == tab.title || tab.title.hasSuffix(dir) ? "" : dir
+                let baseText = dir == tab.title || tab.title.hasSuffix(dir) ? "" : dir
+                if let todo, todo.total > 0 {
+                    let para = NSMutableParagraphStyle()
+                    para.lineBreakMode = truncateTail ? .byTruncatingTail : .byTruncatingMiddle
+                    let base: [NSAttributedString.Key: Any] = [.foregroundColor: chrome.contentSecondary,
+                                                              .font: subtitle.font!, .paragraphStyle: para]
+                    let s = NSMutableAttributedString(string: baseText, attributes: base)
+                    let todoColor = todo.isAllDone ? chrome.success : chrome.info
+                    let prefix = baseText.isEmpty ? "✓ \(todo.done)/\(todo.total)" : "  ✓ \(todo.done)/\(todo.total)"
+                    s.append(NSAttributedString(string: prefix,
+                                                attributes: base.merging([.foregroundColor: todoColor]) { $1 }))
+                    subtitle.attributedStringValue = s
+                } else {
+                    subtitle.textColor = chrome.contentSecondary
+                    subtitle.stringValue = baseText
+                }
             }
         }
         let iconSize = compact ? Self.compactIconSize : Self.normalIconSize
@@ -694,6 +1105,12 @@ final class TabRowView: NSTableCellView {
         // want attention. Idle agents show neither.
         working.isShown = tab.status == .working
         working.color = chrome.contentSecondary
+        muteIcon.isHidden = !tab.muted
+        muteWidth.constant = tab.muted ? 12 : 0
+        muteIcon.contentTintColor = chrome.contentTertiary
+        unreadDot.isHidden = !tab.unread
+        unreadWidth.constant = tab.unread ? 6 : 0
+        unreadDot.layer?.backgroundColor = chrome.accent.cgColor
         trailingDetail = tab.trailingDetail
         shortcutHint = tab.shortcut.map { "⌘\($0)" } ?? ""
         commandHeldChanged()
@@ -701,7 +1118,19 @@ final class TabRowView: NSTableCellView {
         dot.layer?.backgroundColor = tab.status?.color.cgColor
         dot.layer?.borderColor = SessionManager.shared.config.sidebarColor.cgColor
         progress.track = chrome.control
+        a11yTitle = tab.title
+        if let branch = tab.branch, !branch.isEmpty {
+            a11ySecondary = branch
+        } else if let sub = tab.subtitle, !sub.isEmpty, sub != tab.title, !tab.title.hasSuffix(sub) {
+            a11ySecondary = sub
+        } else {
+            a11ySecondary = nil
+        }
+        a11yStatus = tab.status
+        a11yUnread = tab.unread
+        a11yMuted = tab.muted
         setProgress(tab.progress)
+        refreshPluginBadges()
         titleBox.updateMask()
         // The other tabs have their hover card instead.
         if showsHoverCard && !tab.selected {
@@ -722,6 +1151,93 @@ final class TabRowView: NSTableCellView {
     func setProgress(_ report: ProgressReport?) {
         progress.report = report
         if progress.isHidden != (report == nil) { progress.isHidden = report == nil }
+        a11yProgress = report
+        updateAccessibility()
+    }
+
+    private func updateAccessibility() {
+        var labelParts: [String] = []
+        if !a11yTitle.isEmpty {
+            labelParts.append(a11yTitle)
+        }
+        if let secondary = a11ySecondary, !secondary.isEmpty {
+            labelParts.append(secondary)
+        }
+        setAccessibilityLabel(labelParts.isEmpty ? nil : labelParts.joined(separator: ", "))
+
+        var valueParts: [String] = []
+        if let status = a11yStatus {
+            switch status {
+            case .working: valueParts.append("Working")
+            case .needsInput: valueParts.append("Needs input")
+            case .done: valueParts.append("Done")
+            case .error: valueParts.append("Error")
+            case .idle: break
+            }
+        }
+        if a11yUnread { valueParts.append("Unread") }
+        if a11yMuted { valueParts.append("Muted") }
+        if let report = a11yProgress {
+            switch report.state {
+            case .normal:
+                if let percent = report.percent {
+                    valueParts.append("Progress \(percent)%")
+                } else {
+                    valueParts.append("In progress")
+                }
+            case .indeterminate:
+                valueParts.append("In progress")
+            case .paused:
+                if let percent = report.percent {
+                    valueParts.append("Paused \(percent)%")
+                } else {
+                    valueParts.append("Paused")
+                }
+            case .error:
+                if let percent = report.percent {
+                    valueParts.append("Progress error \(percent)%")
+                } else {
+                    valueParts.append("Progress error")
+                }
+            }
+        }
+        setAccessibilityValue(valueParts.isEmpty ? nil : valueParts.joined(separator: ", "))
+    }
+
+    func refreshPluginBadges() {
+        let chrome = SessionManager.shared.config.chrome
+        let badges = isCompact ? [] : widgetStore.sidebarBadges(for: currentPaneKeys)
+        pluginBadgeStack.update(badges: badges, chrome: chrome)
+        updateTrailingSpacing()
+    }
+
+    private static func paneKeys(for tab: SidebarTab) -> [PaneKey] {
+        if let pane = tab.pane {
+            return [pane]
+        }
+        if let item = tab.tab ?? tab.controller?.selectedTab {
+            var ids = item.content.paneIds
+            let focused = item.focusedPane
+            if let idx = ids.firstIndex(of: focused), idx != 0 {
+                ids.remove(at: idx)
+                ids.insert(focused, at: 0)
+            }
+            return ids
+        }
+        if let hidden = tab.hidden,
+           let ws = SessionManager.shared.workspace(hidden.workspace),
+           ws.hiddenTabs.indices.contains(hidden.index)
+        {
+            let layout = ws.hiddenTabs[hidden.index]
+            var ids = layout.panes
+            let focused = layout.focusedKey
+            if let idx = ids.firstIndex(of: focused), idx != 0 {
+                ids.remove(at: idx)
+                ids.insert(focused, at: 0)
+            }
+            return ids
+        }
+        return []
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -749,24 +1265,52 @@ final class CommandHold {
     private(set) var held = false {
         didSet { if held != oldValue { NotificationCenter.default.post(name: Self.changed, object: self) } }
     }
-    private var pending: DispatchWorkItem?
+    private nonisolated(unsafe) var pending: DispatchWorkItem?
+    private nonisolated(unsafe) var eventMonitor: Any?
+    private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
+    private nonisolated(unsafe) let removeMonitor: (Any) -> Void
+    private nonisolated(unsafe) let removeObserver: (NSObjectProtocol) -> Void
     /// Runs the reveal after the delay; tests run it themselves.
     private let schedule: (DispatchWorkItem) -> Void
 
     private convenience init() {
-        self.init { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: $0) }
-        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            MainActor.assumeIsolated { self?.update(event.type, event.modifierFlags) }
-            return event
+        self.init(installEventMonitor: true) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: $0) }
+    }
+
+    init(
+        installEventMonitor: Bool = false,
+        addMonitor: (NSEvent.EventTypeMask, @escaping (NSEvent) -> NSEvent?) -> Any? = {
+            NSEvent.addLocalMonitorForEvents(matching: $0, handler: $1)
+        },
+        removeMonitor: @escaping (Any) -> Void = { NSEvent.removeMonitor($0) },
+        addObserver: (Notification.Name, @escaping @Sendable (Notification) -> Void) -> NSObjectProtocol = { name, handler in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil, using: handler)
+        },
+        removeObserver: @escaping (NSObjectProtocol) -> Void = { NotificationCenter.default.removeObserver($0) },
+        schedule: @escaping (DispatchWorkItem) -> Void
+    ) {
+        self.removeMonitor = removeMonitor
+        self.removeObserver = removeObserver
+        self.schedule = schedule
+        if installEventMonitor {
+            eventMonitor = addMonitor([.flagsChanged, .keyDown]) { [weak self] event in
+                MainActor.assumeIsolated { self?.update(event.type, event.modifierFlags) }
+                return event
+            }
+        }
+        // Posted on the main thread, so the reset runs there without a hop.
+        resignObserver = addObserver(NSApplication.didResignActiveNotification) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reset() }
         }
     }
 
-    init(schedule: @escaping (DispatchWorkItem) -> Void) {
-        self.schedule = schedule
-        // Posted on the main thread, so the reset runs there without a hop.
-        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
-                                               object: nil, queue: nil) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reset() }
+    deinit {
+        pending?.cancel()
+        if let eventMonitor {
+            removeMonitor(eventMonitor)
+        }
+        if let resignObserver {
+            removeObserver(resignObserver)
         }
     }
 

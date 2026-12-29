@@ -323,6 +323,19 @@ fn concealed_text_is_not_exported() {
     assert!(screen.starts_with("pw:            ok\nx\n"), "{screen:?}");
 }
 
+#[test]
+fn has_concealed_cells_detects_visible_sgr8_only() {
+    let mut t = term(30, 3);
+    assert!(!t.has_concealed_cells());
+    t.advance(b"\x1b[38;5;8mcolor8\x1b[m");
+    assert!(!t.has_concealed_cells());
+    t.advance(b"\x1b[8msecret\x1b[28m");
+    assert!(t.has_concealed_cells());
+    // Scroll concealed line off the visible screen into scrollback.
+    t.advance(b"\r\n1\r\n2\r\n3\r\n");
+    assert!(!t.has_concealed_cells());
+}
+
 /// Concealed text blanks as wide as its cells were laid out, whatever grapheme clustering
 /// is when copying.
 #[test]
@@ -1945,6 +1958,14 @@ mod encoding {
             kitty(&ch('/', mods::CTRL | mods::SHIFT, ""), D),
             "\x1b[47;6u"
         );
+        let mut super_c = ch('c', mods::SUPER, "");
+        super_c.shifted = Some('C');
+        assert_eq!(legacy(&super_c), b"");
+        assert_eq!(kitty(&super_c, D), "\x1b[99;9u");
+        assert_eq!(kitty(&super_c, D | ALTERNATES), "\x1b[99;9u");
+        assert_eq!(kitty(&super_c, ALL | TEXT), "\x1b[99;9u");
+        assert_eq!(legacy(&named(NamedKey::Left, mods::SUPER)), b"\x1b[1;9D");
+        assert_eq!(kitty(&named(NamedKey::Left, mods::SUPER), D), "\x1b[1;9D");
     }
 
     #[test]
@@ -3136,50 +3157,36 @@ fn scrollback_compression_preserves_content_search_and_scrollback() {
 }
 
 #[test]
-fn key_state_bits_caches_modify_other_keys_2_and_skips_probe_on_plain_output() {
+fn key_state_bits_tracks_modify_other_keys_2() {
     use crate::keys::key_mode as km;
 
     let mut t = term(80, 24);
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, 0);
 
-    // Ordinary non-ESC output chunks must not invoke `probe_modify_other_keys_2`.
-    for _ in 0..50 {
-        t.advance(b"plain output line without escapes\r\n");
-        assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    }
-    assert_eq!(t.modify_other_keys_probes, 0);
-
-    // Enabling modifyOtherKeys=2 via CSI > 4 ; 2 m sets the cached bit on one probe.
     t.advance(b"\x1b[>4;2m");
     assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, 1);
 
-    // Subsequent non-ESC chunks preserve the cached bit with zero additional probes.
-    for _ in 0..50 {
-        t.advance(b"more output without escapes\r\n");
-        assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    }
-    assert_eq!(t.modify_other_keys_probes, 1);
+    t.advance(b"more output without escapes\r\n");
+    assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
 
-    // Disabling modifyOtherKeys via CSI > 4 ; 0 m clears the bit on one probe.
     t.advance(b"\x1b[>4;0m");
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, 2);
 
-    // Split CSI across byte-by-byte chunks (even with intermediate `key_state_bits` calls)
-    // must still detect the completion of `CSI > 4 ; 2 m`.
+    // `CSI > 4 ; 2 m` split byte by byte, with reads in between.
     for &b in b"\x1b[>4;2m" {
         t.advance(&[b]);
         let _ = t.key_state_bits();
     }
     assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
 
-    // Resetting the terminal invalidates the cache and clears the bit.
-    let probes_before_reset = t.modify_other_keys_probes;
+    // The Kitty keyboard protocol takes precedence.
+    t.advance(b"\x1b[>1u");
+    assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    t.advance(b"\x1b[<u");
+    assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+
     t.reset();
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, probes_before_reset + 1);
 }
 
 #[test]
@@ -3288,4 +3295,4061 @@ fn osc7502_scroll_hint_parses_forwards_clamps_and_clears() {
     daemon.advance(b"\x1b]7502;scroll;0;10;0;40;1\x1b\\\x1b[?1049l");
     let s3 = daemon.snapshot(1, &mut view).unwrap();
     assert!(s3.scroll_hint.is_none());
+}
+
+#[test]
+fn scrollback_suspend_and_restore_preserves_order_and_frees_memory() {
+    let mut t = term(40, 10);
+    let mut reference = term(40, 10);
+
+    let mut initial = String::from("\x1b]2;work\x07\x1b]7;file://host/tmp/proj\x07");
+    for i in 0..3000 {
+        initial.push_str(&format!(
+            "\x1b]133;A\x07\x1b[32m$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07out-{i}-\u{4e2d}\u{6587}\r\n"
+        ));
+    }
+    initial.push_str("\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07active-cmd");
+    t.advance(initial.as_bytes());
+    reference.advance(initial.as_bytes());
+    let _ = t.drain_events();
+    let _ = reference.drain_events();
+
+    let resident_before = t.primary_resident_bytes();
+    let history_before = t.scrollback_rows();
+    assert!(history_before >= 700, "history={history_before}");
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    assert_eq!(t.scrollback_rows(), 0);
+    assert!(
+        t.primary_resident_bytes() < resident_before,
+        "expected resident bytes to drop: before={resident_before} after={}",
+        t.primary_resident_bytes()
+    );
+    // Live screen and title remain intact while parked.
+    assert_eq!(t.screen_text(), reference.screen_text());
+    assert_eq!(t.title(), Some("work"));
+
+    // Simulate live PTY output arriving while parked, pushing new lines into scrollback.
+    let mut live_more = String::from("\r\n\x1b]133;C\x07");
+    for j in 0..25 {
+        live_more.push_str(&format!("parked-output-{j}\r\n"));
+    }
+    live_more.push_str("\x1b]133;A\x07$ \x1b]133;B\x07after-wake");
+    t.advance(live_more.as_bytes());
+    reference.advance(live_more.as_bytes());
+    let _ = t.drain_events();
+    let _ = reference.drain_events();
+
+    t.restore_scrollback(&serialized).unwrap();
+    // Restore must not generate replay TermEvents.
+    assert!(t.drain_events().is_empty());
+    assert_eq!(t.title(), Some("work"));
+    assert_eq!(t.cursor_point(), reference.cursor_point());
+    assert_eq!(t.input_line().as_deref(), Some("after-wake"));
+    assert_eq!(
+        t.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: true,
+        }),
+        reference.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: true,
+        })
+    );
+}
+
+#[test]
+fn scrollback_suspend_and_restore_with_alt_screen_and_resize() {
+    let mut t = term(40, 10);
+    let mut initial = String::new();
+    for i in 0..80 {
+        initial.push_str(&format!("primary-line-{i:03}\r\n"));
+    }
+    initial.push_str("primary-prompt> ");
+    t.advance(initial.as_bytes());
+    let saved_primary_cursor = t.cursor_point();
+
+    // Enter alt screen (e.g. vim) and draw content there.
+    t.advance(b"\x1b[?1049h\x1b[2;4HALT-CONTENT");
+    assert!(t.is_alt_screen());
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    assert!(t.is_alt_screen());
+    assert!(t.screen_text().contains("ALT-CONTENT"));
+
+    // Resize while suspended, then restore.
+    t.resize(PaneSize {
+        cols: 60,
+        rows: 12,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    t.restore_scrollback(&serialized).unwrap();
+
+    assert!(t.is_alt_screen());
+    assert!(t.screen_text().contains("ALT-CONTENT"));
+
+    // Leaving alt screen restores primary screen AND full primary scrollback + cursor.
+    t.advance(b"\x1b[?1049l");
+    assert!(!t.is_alt_screen());
+    assert_eq!(t.cursor_point(), saved_primary_cursor);
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(full.contains("primary-line-000"), "{full}");
+    assert!(full.contains("primary-line-079"), "{full}");
+    assert!(full.contains("primary-prompt>"), "{full}");
+}
+
+#[test]
+fn scrollback_suspend_respects_min_rows_and_skips_kitty_graphics() {
+    let mut small = term(40, 10);
+    small.advance(b"one\r\ntwo\r\n");
+    assert!(small.capture_scrollback_snapshot(16).is_none());
+
+    let mut gfx = term(40, 10);
+    for i in 0..40 {
+        gfx.advance(format!("line-{i}\r\n").as_bytes());
+    }
+    // Transmit a 1x1 RGB kitty image with placement on screen.
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [255u8, 0, 0]);
+    gfx.advance(format!("\x1b_Ga=T,f=24,s=1,v=1,i=7;{b64}\x1b\\").as_bytes());
+    assert!(gfx.capture_scrollback_snapshot(16).is_none());
+}
+
+#[test]
+fn scrollback_suspend_and_restore_preserves_soft_wrap_across_boundary() {
+    let mut t = term(20, 4);
+    let mut reference = term(20, 4);
+
+    let mut data = String::new();
+    for i in 0..30 {
+        data.push_str(&format!("hdr-{i:02}\r\n"));
+    }
+    // Emit a single 90-char line that wraps across the scrollback/active boundary.
+    let long_line = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01";
+    data.push_str(long_line);
+
+    t.advance(data.as_bytes());
+    reference.advance(data.as_bytes());
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+    t.restore_scrollback(&serialized).unwrap();
+
+    assert_eq!(
+        t.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        }),
+        reference.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        })
+    );
+    // Search across soft-wrapped logical lines still finds the full wrapped string.
+    assert!(t.search(Some("abcdefghijklmnopqrstuvwxyz"), SearchDirection::Backward));
+    assert!(t.search(Some(long_line), SearchDirection::Backward));
+}
+
+#[test]
+fn scrollback_suspend_empty_live_row0_after_wrapped_scrollback_does_not_eat_blank_row() {
+    let mut t = term(20, 4);
+    let mut initial = String::new();
+    for i in 0..25 {
+        initial.push_str(&format!("line-{i:02}\r\n"));
+    }
+    // 20 cols wrapped onto 4 active rows: "01234567890123456789" lands on sb[-1] (wrapped = true),
+    // and active[0..3] hold "CONT", "r1", "r2", "r3".
+    initial.push_str("01234567890123456789CONT\r\nr1\r\nr2\r\nr3");
+    t.advance(initial.as_bytes());
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // Clear active screen so active[0] is blank and active[1] has "AFTER".
+    t.advance(b"\x1b[2J\x1b[2;1HAFTER");
+    let expected_screen = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: false,
+        ansi: false,
+    });
+    t.restore_scrollback(&serialized).unwrap();
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let screen_now = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: false,
+        ansi: false,
+    });
+    assert_eq!(screen_now, expected_screen, "full={full:?}");
+    assert!(
+        !full.contains("01234567890123456789AFTER"),
+        "must not glue: {full:?}"
+    );
+    assert!(
+        full.contains("01234567890123456789\n\nAFTER"),
+        "must preserve blank active row 0: {full:?}"
+    );
+}
+
+#[test]
+fn scrollback_suspend_leading_spacer_followed_by_narrow_text_does_not_corrupt_history() {
+    // 5 columns: "aaa" (3) + wide "中" (2) fits on one line, wait: 4 columns -> "aaa" (3) + LeadingSpacer at col 3!
+    let mut t = term(4, 3);
+    let mut data = String::new();
+    for i in 0..20 {
+        data.push_str(&format!("{i:02}\r\n"));
+    }
+    // Ends sb[-1] with "aaa" + LeadingSpacer (wrapped = true), and wide "中" lands on active row 0.
+    data.push_str("aaa\u{4e2d}\r\nbottom");
+    t.advance(data.as_bytes());
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // First verify intact restore keeps "aaa中" glued cleanly when wide char stays on row 0.
+    let mut intact = term(4, 3);
+    intact.advance(data.as_bytes());
+    let expected_intact = intact.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let mut t_intact = term(4, 3);
+    t_intact.advance(data.as_bytes());
+    let snap_i = t_intact.capture_scrollback_snapshot(16).unwrap().serialize();
+    t_intact.discard_scrollback();
+    t_intact.restore_scrollback(&snap_i).unwrap();
+    assert_eq!(
+        t_intact.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        }),
+        expected_intact
+    );
+
+    // Now overwrite active row 0 while parked with narrow text starting at col 0 ('X'):
+    // must NOT put 'X' into col 3 of historical sb[-1] ("aaaX")!
+    t.advance(b"\x1b[H\x1b[KX");
+    t.restore_scrollback(&serialized).unwrap();
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(!full.contains("aaaX"), "historical row mutated with 'X': {full:?}");
+    assert!(full.contains("aaa\nX"), "expected clean separation: {full:?}");
+}
+
+#[test]
+fn scrollback_suspend_clear_screen_after_wrapped_row_does_not_glue_new_row0() {
+    let mut t = term(20, 4);
+    let mut data = String::new();
+    for i in 0..25 {
+        data.push_str(&format!("hdr-{i:02}\r\n"));
+    }
+    // 20 cols wrapped across sb[-1] -> active[0], plus 3 more lines so sb[-1] IS in scrollback.
+    data.push_str("01234567890123456789TAIL\r\nr1\r\nr2\r\nr3");
+    t.advance(data.as_bytes());
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // Full-screen clear + cursor home + NEW text while parked breaks the soft-wrap boundary.
+    t.advance(b"\x1b[2J\x1b[HNEW");
+    t.restore_scrollback(&serialized).unwrap();
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(!full.contains("01234567890123456789NEW"), "falsely glued NEW onto sb[-1]: {full:?}");
+    assert!(full.contains("01234567890123456789\nNEW"), "expected separate rows: {full:?}");
+}
+
+#[test]
+fn scrollback_suspend_osc133_prompt_does_not_bleed_into_live_output() {
+    let mut t = term(40, 5);
+    let mut data = String::new();
+    for i in 0..25 {
+        data.push_str(&format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07out-{i}\r\n"));
+    }
+    // A long 133;B input command fills all 40 cols of sb[-1] and wraps onto active[0..4],
+    // leaving sb[-1] ending in INPUT semantic.
+    data.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    data.push_str(&"X".repeat(38)); // 2 + 38 = 40 -> fills sb[-1]
+    data.push_str("wrapped-input\r\nl1\r\nl2\r\nl3\r\nl4");
+    t.advance(data.as_bytes());
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    assert!(snap.ended_non_output, "expected scrollback to end in non-OUTPUT semantic");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // Clear active screen while parked and run command output starting with 133;C.
+    t.advance(b"\x1b[2J\x1b[H\x1b]133;C\x07LIVE-OUTPUT");
+    t.restore_scrollback(&serialized).unwrap();
+
+    // Verify LIVE-OUTPUT row has Semantic::OUTPUT (not PROMPT/INPUT leaked from sb[-1]).
+    let history = t.scrollback_rows() as i32;
+    let mut found = false;
+    for line in -history..t.rows as i32 {
+        let row = t.read_row(line);
+        let text: String = row.cells.iter().map(|c| c.ch).collect();
+        if text.contains("LIVE-OUTPUT") {
+            let r0 = t.row_ref(line).unwrap();
+            assert_eq!(vt::cell_semantic(&r0), vt::Semantic::OUTPUT, "{text:?}");
+            found = true;
+        }
+    }
+    assert!(found);
+}
+
+#[test]
+fn scrollback_suspend_preserves_osc8_links_modes_2031_2027_and_skips_copy_mode() {
+    let mut t = term(40, 6);
+    t.set_config(EngineConfig {
+        dark: true,
+        ..EngineConfig::default()
+    });
+    let mut data = String::new();
+    for i in 0..25 {
+        data.push_str(&format!(
+            "item-{i} \x1b]8;;https://example.com/{i}\x07link-{i}\x1b]8;;\x07\r\n"
+        ));
+    }
+    data.push_str("\x1b[?2031h\x1b[?2027hready");
+    t.advance(data.as_bytes());
+
+    // Copy Mode active -> capture_scrollback_snapshot refuses to park.
+    t.enter_copy_mode();
+    assert!(t.capture_scrollback_snapshot(16).is_none());
+    t.exit_copy_mode();
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+    t.restore_scrollback(&serialized).unwrap();
+
+    // DEC modes 2031 & 2027 survived restore cleanly.
+    assert!(t.vt.mode(vt::mode(2031, false)));
+    assert!(t.vt.mode(vt::mode(2027, false)));
+    t.drain_events();
+    t.set_config(EngineConfig {
+        dark: false,
+        ..EngineConfig::default()
+    });
+    assert_eq!(responses(&mut t), "\x1b[?997;2n");
+
+    // OSC 8 hyperlink in scrollback survived suspend & restore.
+    let history = t.scrollback_rows() as i32;
+    let mut found_link = false;
+    for line in -history..0 {
+        let row = t.read_row(line);
+        if row
+            .cells
+            .iter()
+            .any(|c| c.link.as_deref() == Some("https://example.com/0"))
+        {
+            found_link = true;
+            break;
+        }
+    }
+    assert!(found_link, "expected OSC 8 hyperlink in restored scrollback");
+}
+
+#[test]
+fn stream_filter_detects_ed3_ris_and_split_kitty_apc() {
+    let mut t = term(40, 5);
+    assert!(!t.take_scrollback_cleared());
+
+    // Split ESC [ 3 J across advance calls.
+    t.advance(b"hi\x1b[3");
+    assert!(!t.take_scrollback_cleared());
+    t.advance(b"J");
+    assert!(t.take_scrollback_cleared());
+    assert!(!t.take_scrollback_cleared());
+
+    // Split ESC c (RIS) across advance calls.
+    t.advance(b"\x1b");
+    assert!(!t.take_scrollback_cleared());
+    t.advance(b"c");
+    assert!(t.take_scrollback_cleared());
+
+    // Split Kitty graphics APC ESC _ G across advance calls.
+    assert!(!t.may_receive_kitty_apc(b"plain text"));
+    assert!(t.may_receive_kitty_apc(b"abc\x1b_Ga=T"));
+    t.advance(b"\x1b");
+    assert!(!t.may_receive_kitty_apc(b"[31mred"));
+    assert!(t.may_receive_kitty_apc(b"[0m\x1b_Ga=T"));
+    assert!(t.may_receive_kitty_apc(b"_Ga=T"));
+    t.advance(b"_");
+    assert!(t.may_receive_kitty_apc(b"Ga=T,f=24;"));
+    assert!(!t.may_receive_kitty_apc(b"other"));
+
+    let mut t2 = term(40, 5);
+    t2.advance(b"\x1b]2;title");
+    assert!(t2.may_receive_kitty_apc(b"\x07\x1b_Ga=T"));
+}
+
+#[test]
+fn osc133_and_osc8_hyperlinks_coexist_across_attach_and_scrollback_suspend() {
+    let mut t = term(80, 6);
+    let mut reference = term(80, 6);
+
+    let mut data = String::new();
+    for i in 0..25 {
+        // Row with BOTH OSC 8 hyperlink at col 0 AND mid-row OSC 8 hyperlink mixed with OSC 133 A/B/C.
+        data.push_str(&format!(
+            "\x1b]133;A\x07\x1b]8;;https://prompt.example/{i}\x07$ \x1b]8;;\x07\x1b]133;B\x07open \x1b]8;;file:///tmp/path-{i}\x07link-{i}\x1b]8;;\x07\r\n\x1b]133;C\x07out-{i}\r\n"
+        ));
+    }
+    data.push_str(
+        "\x1b]133;A\x07\x1b]8;;https://prompt.example/cur\x07$ \x1b]8;;\x07\x1b]133;B\x07cur \x1b]8;;file:///tmp/cur\x07curlink\x1b]8;;\x07",
+    );
+
+    t.advance(data.as_bytes());
+    reference.advance(data.as_bytes());
+
+    // 1. AttachSnapshot replay preserves screen text (no leaked URL fragments) and links.
+    let attach_bytes = t.capture_attach_snapshot().serialize();
+    let mut attach_copy = term(80, 6);
+    attach_copy.replay(&attach_bytes);
+    assert_eq!(
+        attach_copy.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        }),
+        reference.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        })
+    );
+
+    // 2. ScrollbackSnapshot suspend & restore preserves text, OSC 8 links, and OSC 133 marks cleanly.
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+    t.restore_scrollback(&serialized).unwrap();
+
+    let restored_plain = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let expected_plain = reference.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert_eq!(restored_plain, expected_plain);
+    assert!(!restored_plain.contains("thurm=replay"));
+    assert!(!restored_plain.contains("https://"));
+    assert!(!restored_plain.contains("file:///tmp/"));
+
+    // Verify restored scrollback retains both OSC 8 links AND OSC 133 prompt/input/output semantics.
+    let history = t.scrollback_rows() as i32;
+    let mut saw_prompt_link = false;
+    let mut saw_mid_link = false;
+    let mut saw_input_sem = false;
+    for line in -history..0 {
+        let row = t.read_row(line);
+        for (col, c) in row.cells.iter().enumerate() {
+            if c.link.as_deref() == Some("https://prompt.example/0") {
+                saw_prompt_link = true;
+            }
+            if c.link.as_deref() == Some("file:///tmp/path-0") {
+                saw_mid_link = true;
+                if let Some(r0) = t.row_ref(line) {
+                    let s = vt::cell_semantic(&GridRef { x: col as u16, ..r0 });
+                    if s == vt::Semantic::INPUT {
+                        saw_input_sem = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_prompt_link, "col-0 prompt OSC 8 link missing");
+    assert!(saw_mid_link, "mid-row OSC 8 link missing");
+    assert!(saw_input_sem, "OSC 133 INPUT semantic on mid-row link missing");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Semantic Command Blocks & Fold Engine Tests (THURM-123 M1)
+// -------------------------------------------------------------------------------------------------
+
+fn run_shell_cmd(t: &mut Terminal, cmd: &str, output: &str, exit: i32, dt_ms: u64) {
+    t.advance(format!("\x1b]133;A\x07$ \x1b]133;B\x07{cmd}\r\n").as_bytes());
+    t.advance(format!("\x1b]633;E;{cmd}\x07\x1b]133;C\x07").as_bytes());
+    if !output.is_empty() {
+        t.advance(output.as_bytes());
+    }
+    t.test_advance_time(Duration::from_millis(dt_ms));
+    t.advance(format!("\x1b]133;D;{exit}\x07").as_bytes());
+}
+
+#[test]
+fn command_blocks_full_lifecycle_durations_and_exit_codes() {
+    let mut t = term(40, 10);
+    t.test_freeze_time();
+
+    run_shell_cmd(&mut t, "echo ok", "ok\r\n", 0, 125);
+    run_shell_cmd(&mut t, "ls /missing", "no such file\r\n", 2, 340);
+
+    // Running command with 633;E arriving immediately after 133;C.
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 5\r\n\x1b]133;C\x07\x1b]633;E;sleep 5\x07");
+    t.advance(b"waiting...\r\n");
+    t.test_advance_time(Duration::from_millis(55));
+
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 3);
+
+    assert_eq!(blocks[0].phase, BlockPhase::Finished);
+    assert_eq!(blocks[0].command, "echo ok");
+    assert_eq!(blocks[0].exit_code, Some(0));
+    assert_eq!(blocks[0].duration_ms, Some(125));
+    assert_eq!(blocks[0].total_output_lines, 1);
+
+    assert_eq!(blocks[1].phase, BlockPhase::Finished);
+    assert_eq!(blocks[1].command, "ls /missing");
+    assert_eq!(blocks[1].exit_code, Some(2));
+    assert_eq!(blocks[1].duration_ms, Some(340));
+    assert_eq!(blocks[1].total_output_lines, 1);
+
+    assert_eq!(blocks[2].phase, BlockPhase::Running);
+    assert_eq!(blocks[2].command, "sleep 5");
+    assert_eq!(blocks[2].exit_code, None);
+    assert_eq!(blocks[2].duration_ms, Some(55));
+    assert_eq!(blocks[2].total_output_lines, 1);
+
+    // CommandStart without prior PromptStart (133;A) still creates a valid block.
+    let mut t2 = term(40, 8);
+    t2.test_freeze_time();
+    t2.advance(b"$ pwd\r\n\x1b]633;E;pwd\x07\x1b]133;C\x07/tmp\r\n");
+    t2.test_advance_time(Duration::from_millis(12));
+    t2.advance(b"\x1b]133;D;0\x07");
+    let b2 = t2.command_blocks();
+    assert_eq!(b2.len(), 1);
+    assert_eq!(b2[0].command, "pwd");
+    assert_eq!(b2[0].exit_code, Some(0));
+    assert_eq!(b2[0].duration_ms, Some(12));
+    assert_eq!(t2.block_output_text(b2[0].id, 0).as_deref(), Some("/tmp"));
+}
+
+#[test]
+fn command_blocks_replay_redraw_and_interrupted() {
+    let mut t = term(40, 8);
+    t.test_freeze_time();
+
+    // Stray 133;D on initial state does not manufacture a broken block.
+    t.advance(b"\x1b]133;D;1\x07");
+    assert!(t.command_blocks().is_empty());
+
+    // thurm=replay marks must be ignored by the block engine.
+    t.advance(b"\x1b]133;A;thurm=replay\x07$ \x1b]133;B;thurm=replay\x07old\r\n\x1b]133;C;thurm=replay\x07out\r\n\x1b]133;D;0;thurm=replay\x07");
+    assert!(t.command_blocks().is_empty());
+
+    // Repeated 133;A (redraw=1 / empty Enter) updates prompt in place without duplicating blocks.
+    t.advance(b"\x1b]133;A;redraw=1\x07$ ");
+    t.advance(b"\r\n\x1b]133;A;redraw=1\x07$ ");
+    t.advance(b"\r\n\x1b]133;A\x07$ ");
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].phase, BlockPhase::Prompt);
+
+    // Interrupted Running -> PromptStart finalizes with exit_code: None and captures output.
+    t.advance(b"\x1b]133;B\x07cat\r\n\x1b]633;E;cat\x07\x1b]133;C\x07line1\r\nline2\r\n");
+    t.test_advance_time(Duration::from_millis(80));
+    t.advance(b"\x1b]133;A\x07$ ");
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].phase, BlockPhase::Finished);
+    assert_eq!(blocks[0].exit_code, None);
+    assert_eq!(blocks[0].duration_ms, Some(80));
+    assert_eq!(blocks[0].total_output_lines, 2);
+    assert_eq!(
+        t.block_output_text(blocks[0].id, 0).as_deref(),
+        Some("line1\nline2")
+    );
+    assert_eq!(blocks[1].phase, BlockPhase::Prompt);
+}
+
+#[test]
+fn command_blocks_zero_vs_one_line_and_same_line_c() {
+    let mut t = term(30, 10);
+    t.test_freeze_time();
+
+    // 1. 0-output command (`true`) -> has_output == false, non-foldable.
+    run_shell_cmd(&mut t, "true", "", 0, 10);
+    // 2. 1-line command with `\r\n` (`echo hi`).
+    run_shell_cmd(&mut t, "echo hi", "hi\r\n", 0, 15);
+    // 3. 1-line command without `\n` (`printf hi`) followed by `133;D;0` then `133;A`.
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07printf hi\r\n\x1b]633;E;printf hi\x07\x1b]133;C\x07hi");
+    t.test_advance_time(Duration::from_millis(20));
+    t.advance(b"\x1b]133;D;0\x07");
+
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].total_output_lines, 0);
+    assert_eq!(t.toggle_block_fold(blocks[0].id), None);
+    assert!(!t.set_block_folded(blocks[0].id, true));
+    assert_eq!(t.block_output_text(blocks[0].id, 0).as_deref(), Some(""));
+
+    assert_eq!(blocks[1].total_output_lines, 1);
+    assert_eq!(t.block_output_text(blocks[1].id, 0).as_deref(), Some("hi"));
+    assert_eq!(t.toggle_block_fold(blocks[1].id), Some(true));
+
+    assert_eq!(blocks[2].total_output_lines, 1);
+    assert_eq!(t.block_output_text(blocks[2].id, 0).as_deref(), Some("hi"));
+    assert_eq!(t.toggle_block_fold(blocks[2].id), Some(true));
+
+    // 4. Same-line 133;C before `\r\n` never hides prompt row; fallback text_between trims padding.
+    let mut t2 = term(30, 8);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo abc\x1b]133;C\x07\r\nabc\r\ndef\r\n\x1b]133;D;0\x07");
+    let b2 = t2.command_blocks();
+    assert_eq!(b2.len(), 1);
+    assert_eq!(b2[0].command, "echo abc");
+    assert_eq!(b2[0].total_output_lines, 2);
+    assert_eq!(
+        t2.block_output_text(b2[0].id, 0).as_deref(),
+        Some("abc\ndef")
+    );
+    assert_eq!(t2.toggle_block_fold(b2[0].id), Some(true));
+    let mut view = ClientView::new();
+    let s = t2.snapshot(1, &mut view).unwrap();
+    assert_eq!(row_text(&s.frame, 0), "$ echo abc");
+    assert_eq!(row_text(&s.frame, 1), ""); // summary row placeholder
+
+    // 5. Fallback text_between across \r\n (133;C after \r\n without 633;E) trims line padding.
+    let mut t3 = term(30, 6);
+    t3.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls -la\r\n\x1b]133;C\x07file\r\n\x1b]133;D;0\x07");
+    let b3 = t3.command_blocks();
+    assert_eq!(b3[0].command, "ls -la");
+}
+
+#[test]
+fn command_blocks_alt_screen_suppresses_and_restores() {
+    let mut t = term(30, 6);
+    t.test_freeze_time();
+    run_shell_cmd(
+        &mut t,
+        "seq 3",
+        "one\r\ntwo\r\nthree\r\n",
+        0,
+        100,
+    );
+    let primary_id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(primary_id), Some(true));
+
+    let mut view = ClientView::new();
+    let s1 = t.snapshot(1, &mut view).unwrap();
+    assert_eq!(row_text(&s1.frame, 0), "$ seq 3");
+    assert_eq!(row_text(&s1.frame, 1), ""); // folded summary row
+
+    // Enter alt screen: OSC 133 inside alt-screen must not touch primary blocks, and
+    // FoldProjection suspends so alt-screen rows are 1:1 physical.
+    t.advance(b"\x1b[?1049h\x1b[H\x1b]133;A\x07ALT_ROW_0\r\nALT_ROW_1\x1b]133;C\x07\x1b]133;D;1\x07");
+    assert!(t.is_alt_screen());
+    assert!(t.command_blocks().is_empty());
+    assert_eq!(t.toggle_block_fold(primary_id), None);
+    assert_eq!(t.block_output_text(primary_id, 0), None);
+    assert_eq!(t.block_failure_context(primary_id), None);
+
+    let s_alt = t.snapshot(1, &mut view).unwrap();
+    assert!(s_alt.frame.full);
+    assert_eq!(row_text(&s_alt.frame, 0), "ALT_ROW_0");
+    assert_eq!(row_text(&s_alt.frame, 1), "ALT_ROW_1");
+
+    // Leave alt screen: primary blocks & fold state are restored cleanly.
+    t.advance(b"\x1b[?1049l");
+    assert!(!t.is_alt_screen());
+    let restored = t.command_blocks();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, primary_id);
+    assert!(restored[0].folded);
+    let s_back = t.snapshot(1, &mut view).unwrap();
+    assert!(s_back.frame.full);
+    assert_eq!(row_text(&s_back.frame, 0), "$ seq 3");
+    assert_eq!(row_text(&s_back.frame, 1), "");
+}
+
+#[test]
+fn command_blocks_fold_projection_snapshot_scroll_selection_search_copymode_reflow() {
+    let mut t = term(30, 6);
+    t.test_freeze_time();
+    run_shell_cmd(
+        &mut t,
+        "seq 8",
+        "out-1\r\nout-2\r\nout-3\r\nout-4\r\nout-5\r\nout-6\r\nout-7\r\nout-8\r\n",
+        0,
+        200,
+    );
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07after");
+    let blocks = t.command_blocks();
+    let b0 = blocks[0].id;
+    assert_eq!(blocks[0].total_output_lines, 8);
+
+    let mut view = ClientView::new();
+    let _ = t.snapshot(1, &mut view).unwrap();
+
+    // Fold b0: collapses 8 output rows into 1 summary row; view.fold_gen mismatch triggers full frame.
+    let gen_before = view.fold_gen;
+    assert_eq!(t.toggle_block_fold(b0), Some(true));
+    let s = t.snapshot(1, &mut view).unwrap();
+    assert!(s.frame.full);
+    assert_ne!(view.fold_gen, gen_before);
+    // Viewport rows (history = 0 after collapse of 7 rows: total 10 - 7 = 3 < 6):
+    // row 0: "$ seq 8", row 1: summary placeholder (blank), row 2: "$ after", rows 3..6: blank.
+    assert_eq!(row_text(&s.frame, 0), "$ seq 8");
+    assert_eq!(row_text(&s.frame, 1), "");
+    assert_eq!(row_text(&s.frame, 2), "$ after");
+    assert_eq!(row_text(&s.frame, 3), "");
+    assert_eq!(s.frame.cursor.row, 2);
+    assert_eq!(s.frame.cursor.col, 7);
+
+    let bv = t.command_blocks();
+    assert!(bv[0].folded);
+    assert_eq!(bv[0].total_output_lines, 8);
+    assert_eq!(bv[0].hidden_output_lines, 8);
+    assert_eq!(bv[0].viewport_prompt_row, Some(0));
+    assert_eq!(bv[0].viewport_end_row, Some(1));
+
+    // Clicking/selecting on fold summary row (row 1) does NOT start a bogus VT selection.
+    let (outcome, _) = t.mouse(&MouseEvent {
+        kind: MouseKind::Press,
+        button: MouseButton::Left,
+        col: 1,
+        row: 1,
+        x: 15,
+        y: 30,
+        right_half: false,
+        mods: 0,
+        clicks: 2,
+    });
+    assert_eq!(outcome, MouseOutcome::None);
+    assert!(!t.has_selection());
+
+    // Word selection on physical row 2 ("$ after") selects "after" via projected->physical translation!
+    let (outcome, _) = t.mouse(&MouseEvent {
+        kind: MouseKind::Press,
+        button: MouseButton::Left,
+        col: 3,
+        row: 2,
+        x: 35,
+        y: 50,
+        right_half: false,
+        mods: 0,
+        clicks: 2,
+    });
+    assert_eq!(outcome, MouseOutcome::SelectionChanged);
+    let _ = t.mouse(&MouseEvent {
+        kind: MouseKind::Release,
+        button: MouseButton::Left,
+        col: 1,
+        row: 1, // released over summary row: must still clear selecting state
+        x: 15,
+        y: 30,
+        right_half: false,
+        mods: 0,
+        clicks: 1,
+    });
+    assert_eq!(t.selection_text(), "after");
+    t.clear_selection();
+
+    // Enter Copy Mode: FoldProjection suspends (1:1 physical VT rows), then resumes on exit!
+    let cm = t.enter_copy_mode();
+    assert!(cm.total_rows >= 10);
+    let s_cm = t.snapshot(1, &mut view).unwrap();
+    assert!(s_cm.frame.full);
+    assert!(t.exit_copy_mode());
+    let s_resumed = t.snapshot(1, &mut view).unwrap();
+    assert!(s_resumed.frame.full);
+    assert_eq!(row_text(&s_resumed.frame, 0), "$ seq 8");
+    assert_eq!(row_text(&s_resumed.frame, 1), "");
+    assert_eq!(row_text(&s_resumed.frame, 2), "$ after");
+
+    // Search for "out-5" inside folded block: auto-unfolds b0 BEFORE scrolling to it!
+    assert!(t.search(Some("out-5"), SearchDirection::Backward));
+    assert!(!t.command_blocks()[0].folded);
+    let s_search = t.snapshot(1, &mut view).unwrap();
+    assert!(s_search.frame.full);
+    assert!(!t.visible_matches().is_empty());
+
+    // Now test search highlights when another folded block stays folded while a match below is visible,
+    // plus scroll offset / prompt jumping / resize reflow.
+    assert_eq!(t.toggle_block_fold(b0), Some(true));
+    assert!(t.search(Some("after"), SearchDirection::Backward));
+    assert!(t.command_blocks()[0].folded); // still folded!
+    let s_hl = t.snapshot(1, &mut view).unwrap();
+    // "after" is at projected viewport row 2, cols 2..7!
+    assert!(
+        s_hl.frame.lines.iter().find(|l| l.row == 2).unwrap().cells[2..7]
+            .iter()
+            .all(|c| c.flags & cf::SEARCH_MATCH != 0)
+    );
+
+    // Add more commands so projected history > 0, test ScrollCmd::Offset, PrevPrompt, NextPrompt & resize.
+    t.search(None, SearchDirection::Backward);
+    t.advance(b"\r\n");
+    run_shell_cmd(&mut t, "echo two", "two-a\r\ntwo-b\r\ntwo-c\r\n", 0, 50);
+    run_shell_cmd(&mut t, "echo three", "three-a\r\nthree-b\r\n", 0, 50);
+    t.advance(b"\x1b]133;A\x07$ ");
+    assert!(t.display_offset() == 0); // pinned at bottom
+
+    t.scroll(ScrollCmd::Top);
+    assert!(t.display_offset() > 0);
+    let s_top = t.snapshot(1, &mut view).unwrap();
+    assert_eq!(row_text(&s_top.frame, 0), "$ seq 8");
+    assert_eq!(row_text(&s_top.frame, 1), "");
+    assert_eq!(s_top.frame.history_size as usize, t.display_offset());
+
+    // Resize narrower (reflow) and back while folded.
+    t.resize(PaneSize {
+        cols: 20,
+        rows: 6,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    t.resize_hold = None;
+    assert!(t.command_blocks()[0].folded);
+    let _ = t.snapshot(1, &mut view).unwrap();
+}
+
+#[test]
+fn command_blocks_sgr8_hidden_and_bounded_extraction() {
+    let mut t = term(50, 8);
+    t.test_freeze_time();
+
+    // SGR 8 concealed text in BOTH command line (fallback via 133;B) AND output (including wide char).
+    t.advance(b"\x1b]7;file://host/work/dir\x07");
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07login \x1b[8mtopsecret\x1b[28m ok\r\n\x1b]133;C\x07");
+    t.advance(b"token=\x1b[8mhunter2\x1b[28m!\r\nwide:\x1b[8m\xe6\x97\xa5\x1b[28m.\r\n");
+    t.test_advance_time(Duration::from_millis(77));
+    t.advance(b"\x1b]133;D;1\x07");
+
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert!(!blocks[0].command.contains("topsecret"));
+    assert_eq!(blocks[0].command, "login           ok");
+
+    let out = t.block_output_text(blocks[0].id, 0).unwrap();
+    assert!(!out.contains("hunter2"));
+    assert!(!out.contains('日'));
+    assert_eq!(out, "token=       !\nwide:  .");
+
+    let fail = t.block_failure_context(blocks[0].id).unwrap();
+    assert_eq!(fail.id, blocks[0].id);
+    assert!(!fail.command.contains("topsecret"));
+    assert!(!fail.output_tail.contains("hunter2"));
+    assert_eq!(fail.exit_code, Some(1));
+    assert_eq!(fail.duration_ms, Some(77));
+    assert_eq!(fail.cwd.as_deref(), Some("/work/dir"));
+    assert!(!fail.truncated);
+
+    // Soft-wrapped output rows rejoin intact, and max_bytes stops early on UTF-8 boundary.
+    let mut t2 = term(10, 6);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]633;E;wrap\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"abcdefghij12345\r\n\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\r\n\x1b]133;D;0\x07");
+    let b2 = t2.command_blocks()[0].id;
+    assert_eq!(
+        t2.block_output_text(b2, 0).as_deref(),
+        Some("abcdefghij12345\n€€€")
+    );
+    // Cap at 19 bytes: "abcdefghij12345\n" is 16 bytes + one 3-byte '€' = 19 bytes.
+    assert_eq!(
+        t2.block_output_text(b2, 20).as_deref(),
+        Some("abcdefghij12345\n€")
+    );
+
+    // Large log > MAX_FAILURE_CONTEXT_LINES and > MAX_FAILURE_CONTEXT_BYTES + bidi stripping.
+    let cfg = EngineConfig {
+        scrollback: 500,
+        ..Default::default()
+    };
+    let mut t3 = Terminal::new(
+        PaneSize {
+            cols: 200,
+            rows: 10,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        cfg,
+    );
+    t3.advance(b"\x1b]133;A\x07$ \x1b]633;E;cmd \x1b[31mred\x1b[0m \xe2\x80\xaebidi\x07\r\n\x1b]133;C\x07");
+    for i in 0..200 {
+        t3.advance(format!("line-{i:03} {}\r\n", "x".repeat(160)).as_bytes());
+    }
+    t3.advance(b"\x1b]133;D;2\x07");
+    let b3 = t3.command_blocks()[0].id;
+    let ctx3 = t3.block_failure_context(b3).unwrap();
+    assert!(!ctx3.command.contains('\x1b'));
+    assert!(!ctx3.command.contains('\u{202E}'));
+    assert!(ctx3.truncated);
+    assert!(ctx3.output_tail.len() <= MAX_FAILURE_CONTEXT_BYTES);
+    assert!(ctx3.output_tail.contains("line-199"));
+    assert!(!ctx3.output_tail.contains("line-000"));
+}
+
+#[test]
+fn command_blocks_eviction_reset_clear_and_restore_scrollback() {
+    // 1. Cap at MAX_COMMAND_BLOCKS (512).
+    let mut t = term(20, 4);
+    for i in 0..(MAX_COMMAND_BLOCKS + 10) {
+        run_shell_cmd(&mut t, &format!("c{i}"), "", 0, 1);
+    }
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), MAX_COMMAND_BLOCKS);
+    assert_eq!(blocks.first().unwrap().command, "c10");
+    assert_eq!(blocks.last().unwrap().command, format!("c{}", MAX_COMMAND_BLOCKS + 9));
+
+    // 2. Partial prompt eviction auto-unfolds & clamps prompt_abs_row to 0 until end evicted.
+    let cfg = EngineConfig {
+        scrollback: 200,
+        ..Default::default()
+    };
+    let mut t2 = Terminal::new(
+        PaneSize {
+            cols: 200,
+            rows: 6,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        cfg,
+    );
+    t2.advance(b"\x1b]133;A\x07$ \x1b]633;E;big\x07\r\n\x1b]133;C\x07");
+    let fill = "x".repeat(180);
+    for i in 0..500 {
+        t2.advance(
+            format!(
+                "\x1b[38;2;{};{};{}mrow-{i:04} {fill}\r\n",
+                i % 255,
+                (i * 3) % 255,
+                (i * 7) % 255,
+            )
+            .as_bytes(),
+        );
+    }
+    t2.advance(b"\x1b[0m\x1b]133;D;0\x07");
+    let big_id = t2.command_blocks()[0].id;
+    assert_eq!(t2.toggle_block_fold(big_id), Some(true));
+    let mut view = ClientView::new();
+    let _ = t2.snapshot(1, &mut view).unwrap();
+
+    // Push enough wide styled rows so prompt_anchor's Ghostty page is pruned while end_anchor
+    // stays alive on a later page.
+    let mut saw_partial = false;
+    for i in 0..1500 {
+        t2.advance(
+            format!(
+                "\x1b[38;2;{};{};{}mpad-{i:04} {fill}\r\n",
+                (i * 5) % 255,
+                (i * 11) % 255,
+                (i * 13) % 255,
+            )
+            .as_bytes(),
+        );
+        let cur = t2.command_blocks();
+        if let Some(b) = cur.iter().find(|b| b.id == big_id)
+            && !b.folded
+            && b.prompt_abs_row == 0
+        {
+            saw_partial = true;
+            assert_eq!(t2.toggle_block_fold(big_id), None);
+            break;
+        }
+    }
+    assert!(saw_partial, "expected partial prompt eviction auto-unfold while end_anchor survived");
+    let s = t2.snapshot(1, &mut view).unwrap();
+    assert!(s.frame.full);
+
+    // 3. scrollback: 0 (0, 0) clamping cleanup prunes displaced older blocks.
+    let cfg0 = EngineConfig {
+        scrollback: 0,
+        ..Default::default()
+    };
+    let mut t0 = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 4,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        cfg0,
+    );
+    for i in 0..10 {
+        run_shell_cmd(&mut t0, &format!("z{i}"), &format!("out{i}\r\n"), 0, 1);
+    }
+    let b0 = t0.command_blocks();
+    assert!(b0.len() <= 4, "displaced blocks at (0,0) must be pruned: {}", b0.len());
+    assert_eq!(b0.last().unwrap().command, "z9");
+
+    // 4. clear_scrollback & reset.
+    let mut t_clr = term(20, 4);
+    run_shell_cmd(&mut t_clr, "old", "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n", 0, 5);
+    run_shell_cmd(&mut t_clr, "cur", "ok1\r\nok2\r\n", 0, 5);
+    assert_eq!(t_clr.command_blocks().len(), 2);
+    t_clr.clear_scrollback();
+    let after_clr = t_clr.command_blocks();
+    assert_eq!(after_clr.len(), 1);
+    assert_eq!(after_clr[0].command, "cur");
+    t_clr.reset();
+    assert!(t_clr.command_blocks().is_empty());
+
+    // 5. restore_scrollback drops Tracked anchors strictly before replacing Vt (zero UAF).
+    let mut t_res = term(30, 6);
+    for i in 0..20 {
+        run_shell_cmd(&mut t_res, &format!("s{i}"), &format!("line-{i}\r\n"), 0, 2);
+    }
+    let id_to_fold = t_res.command_blocks().last().unwrap().id;
+    let _ = t_res.toggle_block_fold(id_to_fold);
+    let snap = t_res.capture_scrollback_snapshot(4).expect("scrollback snap");
+    let bytes = snap.serialize();
+    t_res.discard_scrollback();
+    t_res.restore_scrollback(&bytes).unwrap();
+    assert!(t_res.command_blocks().is_empty());
+}
+
+#[test]
+fn command_block_partial_eviction_preserves_row_zero_and_col_zero() {
+    // 1. Multi-row surviving output after prompt_anchor & command_end_anchor are evicted:
+    // row 0 of surviving output must NOT be skipped.
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 20,
+            ..Default::default()
+        },
+    );
+    let mut big = String::new();
+    for i in 0..400 {
+        big.push_str(&format!("line-{i:03} {}\r\n", "a".repeat(25)));
+    }
+    run_shell_cmd(&mut t, "big", &big, 1, 1);
+    let id = t.command_blocks()[0].id;
+    // Simulate partial eviction directly if Ghostty evicted in page granularity, or verify
+    // anchor resolution when prompt_anchor & command_end_anchor are None while end_anchor survives:
+    if t.blocks[0]
+        .prompt_anchor
+        .as_ref()
+        .and_then(|a| a.screen_point())
+        .is_some()
+    {
+        // Force the exact partial-eviction anchor state (prompt & cmd_end evicted, output & end alive).
+        t.blocks[0].prompt_anchor = None;
+        t.blocks[0].command_end_anchor = None;
+        t.blocks[0].output_anchor = t.vt.track(0, 0);
+    }
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let expected_row0 = t.extract_row_plain(-(t.vt.history() as i32), 0).0;
+    let extracted = t.block_output_text(id, 0).unwrap();
+    assert!(
+        extracted.starts_with(&expected_row0),
+        "row 0 missing from extracted output: {extracted:?} vs {expected_row0:?}"
+    );
+    assert!(blocks[0].total_output_lines >= 1);
+
+    // 2. Single surviving row at row 0 (output_anchor evicted, end_anchor survives at row 0):
+    // column 0 must NOT be sliced off!
+    let mut t2 = term(40, 6);
+    t2.advance(b"Z_FIRST_COL\r\n");
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]633;E;one\x07\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    let id2 = t2.command_blocks()[0].id;
+    t2.blocks[0].prompt_anchor = None;
+    t2.blocks[0].command_end_anchor = None;
+    t2.blocks[0].output_anchor = None;
+    t2.blocks[0].end_anchor = t2.vt.track(10, 0);
+    let b2 = &t2.command_blocks()[0];
+    assert_eq!(b2.total_output_lines, 1);
+    assert_eq!(t2.block_output_text(id2, 0).as_deref(), Some("Z_FIRST_COL"));
+}
+
+#[test]
+fn command_block_narrowing_resize_preserves_wrapped_output_tail() {
+    let mut t = term(80, 10);
+    let line60 = format!("{}{}", "A".repeat(40), "B".repeat(20));
+    run_shell_cmd(&mut t, "long", &format!("{line60}\r\n"), 1, 1);
+    let id = t.command_blocks()[0].id;
+    assert_eq!(t.block_output_text(id, 0).as_deref(), Some(line60.as_str()));
+
+    t.resize(PaneSize {
+        cols: 40,
+        rows: 10,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    t.resize_hold = None;
+    let blocks = t.command_blocks();
+    assert_eq!(blocks[0].total_output_lines, 2);
+    assert_eq!(t.block_output_text(id, 0).as_deref(), Some(line60.as_str()));
+    assert_eq!(t.block_failure_context(id).unwrap().output_tail, line60);
+    assert_eq!(t.toggle_block_fold(id), Some(true));
+    let mut view = ClientView::new();
+    let s = t.snapshot(1, &mut view).unwrap();
+    assert_eq!(row_text(&s.frame, 0), "$ long");
+    assert_eq!(row_text(&s.frame, 1), "");
+    assert_eq!(row_text(&s.frame, 2), "");
+}
+
+#[test]
+fn copy_mode_suspends_folded_ui_metadata_and_blocks_fold_mutation() {
+    let mut t = term(30, 8);
+    let out: String = (0..10).map(|i| format!("line-{i}\r\n")).collect();
+    run_shell_cmd(&mut t, "seq", &out, 0, 1);
+    let id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(id), Some(true));
+
+    let _ = t.enter_copy_mode();
+    let cm_blocks = t.command_blocks();
+    assert!(!cm_blocks[0].folded);
+    assert_eq!(cm_blocks[0].hidden_output_lines, 0);
+    assert_eq!(t.toggle_block_fold(id), None);
+    assert!(!t.set_block_folded(id, false));
+
+    assert!(t.exit_copy_mode());
+    let resumed = t.command_blocks();
+    assert!(resumed[0].folded);
+    assert_eq!(resumed[0].hidden_output_lines, 10);
+}
+
+#[test]
+fn scrollback_zero_single_block_scrolled_off_screen_is_evicted() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 30,
+            rows: 4,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    run_shell_cmd(&mut t, "failcmd", "SECRET_ERR\r\n", 1, 1);
+    for i in 0..10 {
+        t.advance(format!("unrelated-{i}\r\n").as_bytes());
+    }
+    assert!(t.command_blocks().is_empty());
+
+    // Also verify single-advance bulk scroll off screen with scrollback: 0.
+    let mut t2 = Terminal::new(
+        PaneSize {
+            cols: 30,
+            rows: 4,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    t2.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07fail2\r\n\x1b]633;E;fail2\x07\x1b]133;C\x07SECRET2\r\n\x1b]133;D;1\x07u0\r\nu1\r\nu2\r\nu3\r\nu4\r\nu5\r\n",
+    );
+    assert!(t2.command_blocks().is_empty());
+}
+
+#[test]
+fn command_start_at_col_zero_or_before_newline_does_not_corrupt_output() {
+    let mut t = term(40, 6);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true        RPROMPT\x1b[1;7H\x1b]633;E;true\x07\x1b]133;C\x07\r\n\x1b]133;D;0\x07");
+    let b0 = &t.command_blocks()[0];
+    assert_eq!(b0.total_output_lines, 0);
+    assert_eq!(t.block_output_text(b0.id, 0).as_deref(), Some(""));
+
+    let mut t2 = term(40, 6);
+    t2.advance(b"\x1b]133;A\x07\x1b]133;C\x07hello\r\n\x1b]133;D;0\x07");
+    let id2 = t2.command_blocks()[0].id;
+    assert_eq!(t2.command_blocks()[0].total_output_lines, 1);
+    assert_eq!(t2.block_output_text(id2, 0).as_deref(), Some("hello"));
+}
+
+#[test]
+fn evicting_folded_block_while_scrolled_up_preserves_viewport_offset() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 6,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    let big: String = (0..400)
+        .map(|i| format!("row-{i:03} {}\r\n", "x".repeat(60)))
+        .collect();
+    run_shell_cmd(&mut t, "big", &big, 0, 1);
+    let big_id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(big_id), Some(true));
+    let after: String = (0..20).map(|i| format!("after-{i}\r\n")).collect();
+    run_shell_cmd(&mut t, "b2", &after, 0, 1);
+    t.scroll(ScrollCmd::Offset(10));
+
+    let mut view = ClientView::new();
+    let _ = t.snapshot(1, &mut view).unwrap();
+    let mut checked = false;
+    for i in 0..500 {
+        t.advance(format!("pad-{i:04}\r\n").as_bytes());
+        if t.command_blocks().iter().all(|b| b.id != big_id) {
+            let s = t.snapshot(1, &mut view).unwrap();
+            assert!(s.frame.display_offset > 0, "viewport snapped to bottom");
+            checked = true;
+            break;
+        }
+    }
+    assert!(checked, "folded block should have evicted");
+}
+
+#[test]
+fn visible_matches_does_not_starve_past_folded_matches() {
+    let mut t = term(80, 10);
+    let spam = "foo foo foo foo foo foo foo foo foo foo\r\n".repeat(120);
+    run_shell_cmd(&mut t, "spam", &spam, 0, 1);
+    let b1 = t.command_blocks()[0].id;
+    run_shell_cmd(&mut t, "after", "foo visible\r\n", 0, 1);
+    assert_eq!(t.toggle_block_fold(b1), Some(true));
+    t.scroll(ScrollCmd::Top);
+    assert!(t.search(Some("foo"), SearchDirection::Backward));
+    assert!(t.command_blocks()[0].folded);
+    let mut view = ClientView::new();
+    let snap = t.snapshot(1, &mut view).unwrap();
+    let has_match = snap
+        .frame
+        .lines
+        .iter()
+        .any(|l| l.cells.iter().any(|c| c.flags & cf::SEARCH_MATCH != 0));
+    assert!(has_match);
+}
+
+#[test]
+fn command_blocks_strip_8bit_c1_escape_sequences() {
+    let mut t = term(60, 6);
+    // 8-bit C1 CSI (\u{009B}31m ... \u{009B}0m) and 8-bit C1 OSC (\u{009D}0;evil\u{009C})
+    // encoded via 633;E \xAB unescape.
+    t.advance(b"\x1b]133;A\x07$ \x1b]633;E;\\x9b31mls\\x9b0m \\x9d0;evil\\x9c\x07\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07");
+    let b = &t.command_blocks()[0];
+    assert_eq!(b.command, "ls");
+    let fail = t.block_failure_context(b.id).unwrap();
+    assert_eq!(fail.command, "ls");
+}
+
+#[test]
+fn persistent_scrollback_snapshot_captures_trimmed_screen_copy_mode_kitty_alt_and_preserves_sgr8() {
+    // 1. Completely empty terminal returns None.
+    let mut empty = term(40, 6);
+    assert!(empty.capture_persistent_scrollback_snapshot().is_none());
+
+    // 2. Primary screen with zero scrollback history still captures trimmed non-empty rows.
+    let mut short = term(40, 6);
+    short.advance(b"line-a\r\nline-b");
+    let snap = short
+        .capture_persistent_scrollback_snapshot()
+        .expect("non-empty primary screen should capture");
+    assert_eq!(snap.row_count(), 2);
+    let serialized = snap.serialize();
+    let mut restored_short = term(40, 6);
+    restored_short.restore_scrollback(&serialized).unwrap();
+    let captured = restored_short.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(captured.contains("line-a\nline-b"), "{captured:?}");
+
+    // 3. Captures even with Copy Mode, Kitty graphics, and alt-screen active, and preserves SGR 8.
+    let mut t = term(40, 5);
+    for i in 0..10 {
+        t.advance(format!("hist-{i:02}\r\n").as_bytes());
+    }
+    t.advance(b"pw: \x1b[8mhunter2\x1b[28m ok\r\nprompt> ");
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [255u8, 0, 0]);
+    t.advance(format!("\x1b_Ga=T,f=24,s=1,v=1,i=7;{b64}\x1b\\").as_bytes());
+    t.enter_copy_mode();
+    assert!(t.is_copy_mode());
+    assert!(t.capture_scrollback_snapshot(1).is_none());
+    let snap_cm = t
+        .capture_persistent_scrollback_snapshot()
+        .expect("persistent capture must succeed during Copy Mode and Kitty graphics");
+    assert!(snap_cm.row_count() >= 12);
+    t.exit_copy_mode();
+
+    // Alt-screen active does not lose primary scrollback or disturb alt-screen content.
+    t.advance(b"\x1b[?1049h\x1b[2;2HALT-SCREEN");
+    let snap_alt = t
+        .capture_persistent_scrollback_snapshot()
+        .expect("persistent capture must succeed while on alt screen");
+    assert!(t.is_alt_screen());
+    assert!(t.screen_text().contains("ALT-SCREEN"));
+    let serialized_alt = snap_alt.serialize();
+
+    // Restore into a fresh post-reboot terminal and verify SGR 8 (A_HIDDEN) stays concealed across
+    // capture(), selection_text(), and CopyMode!
+    let mut rebooted = term(40, 5);
+    rebooted.restore_scrollback(&serialized_alt).unwrap();
+    let plain = rebooted.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(plain.contains("hist-00"), "{plain:?}");
+    assert!(plain.contains("prompt>"), "{plain:?}");
+    assert!(!plain.contains("hunter2"), "SGR 8 leaked into capture: {plain:?}");
+    assert!(plain.contains("pw:         ok"), "{plain:?}");
+
+    // Also verify selection_text() and CopyMode on the restored scrollback blank SGR 8.
+    let history = rebooted.scrollback_rows();
+    let pw_abs_row = (0..history)
+        .find(|&r| {
+            let row = rebooted.read_row(r as i32 - history as i32);
+            let s: String = row.cells.iter().map(|c| c.ch).collect();
+            s.contains("pw:") && s.contains("ok")
+        })
+        .expect("restored pw row");
+    rebooted.selection(SelectionOp::Start {
+        col: 0,
+        row: 0,
+        right_half: false,
+        kind: SelectionKind::Simple,
+    });
+    rebooted.selection(SelectionOp::SelectAll);
+    let sel = rebooted.selection_text();
+    assert!(!sel.contains("hunter2"), "SGR 8 leaked into selection_text: {sel:?}");
+    assert!(sel.contains("pw:         ok"), "{sel:?}");
+
+    let cm_snap = rebooted.enter_copy_mode();
+    assert!(pw_abs_row < cm_snap.total_rows);
+    let cm_row = rebooted.copy_row(pw_abs_row);
+    let cm_text: String = cm_row.cells.iter().map(|c| c.ch).collect();
+    assert!(!cm_text.contains("hunter2"), "SGR 8 leaked into CopyMode: {cm_text:?}");
+    assert!(cm_text.contains("pw:         ok"), "{cm_text:?}");
+}
+
+#[test]
+fn blocks_generation_tracks_mutations_and_ignores_in_place_updates() {
+    let mut t = term(60, 8);
+    let g0 = t.blocks_generation();
+
+    // Without blocks, ordinary output does not bump blocks_generation.
+    t.advance(b"hello world\r\n");
+    assert_eq!(t.blocks_generation(), g0);
+
+    // OSC 133 A/B/C/D transitions each bump blocks_generation.
+    t.advance(b"\x1b]133;A\x07$ ");
+    let g_a = t.blocks_generation();
+    assert!(g_a > g0);
+
+    t.advance(b"\x1b]133;B\x07");
+    let g_b = t.blocks_generation();
+    assert!(g_b > g_a);
+
+    // Typing on the prompt line without scrolling does not bump blocks_generation.
+    t.advance(b"echo hi");
+    assert_eq!(t.blocks_generation(), g_b);
+
+    t.advance(b"\r\n\x1b]133;C\x07");
+    let g_c = t.blocks_generation();
+    assert!(g_c > g_b);
+
+    // First output on the running line bumps blocks_generation (col 0 -> >0).
+    t.advance(b"frame 1");
+    let g_out = t.blocks_generation();
+    assert!(g_out > g_c);
+
+    // In-place spinner updates on the same row (no scroll, col > 0) do NOT bump blocks_generation.
+    t.advance(b"\rframe 22");
+    assert_eq!(t.blocks_generation(), g_out);
+    t.advance(b"\rframe 333");
+    assert_eq!(t.blocks_generation(), g_out);
+
+    // Advancing to a new output line DOES bump blocks_generation.
+    t.advance(b"\r\nline 2\r\n");
+    let g_nl = t.blocks_generation();
+    assert!(g_nl > g_out);
+
+    // Finishing the command bumps blocks_generation.
+    t.advance(b"\x1b]133;D;0\x07");
+    let g_d = t.blocks_generation();
+    assert!(g_d > g_nl);
+
+    let block_id = t.command_blocks()[0].id;
+
+    // Folding / unfolding bumps blocks_generation.
+    assert_eq!(t.toggle_block_fold(block_id), Some(true));
+    let g_fold = t.blocks_generation();
+    assert!(g_fold > g_d);
+    assert_eq!(t.toggle_block_fold(block_id), Some(false));
+    let g_unfold = t.blocks_generation();
+    assert!(g_unfold > g_fold);
+
+    // Scrolling history while blocks exist bumps blocks_generation.
+    for i in 0..10 {
+        t.advance(format!("scroll-{i}\r\n").as_bytes());
+    }
+    let g_scroll = t.blocks_generation();
+    assert!(g_scroll > g_unfold);
+
+    // Entering and exiting alt-screen while blocks exist bumps blocks_generation.
+    t.advance(b"\x1b[?1049h");
+    let g_alt_in = t.blocks_generation();
+    assert!(g_alt_in > g_scroll);
+    t.advance(b"\x1b[?1049l");
+    let g_alt_out = t.blocks_generation();
+    assert!(g_alt_out > g_alt_in);
+
+    // Resizing while blocks exist bumps blocks_generation.
+    t.resize(PaneSize {
+        cols: 50,
+        rows: 8,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let g_resize = t.blocks_generation();
+    assert!(g_resize > g_alt_out);
+
+    // Reset bumps blocks_generation.
+    t.reset();
+    assert!(t.blocks_generation() > g_resize);
+}
+
+#[test]
+fn reconcile_blocks_scrollback_top_pin_and_zero_scrollback_stacking() {
+    // 1. scrollback > 0: fast path stays intact on non-pruning writes, and ED 3 / RIS / shrink
+    // still evict and unfold accurately.
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 5,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd1\r\n\x1b]133;C\x07out1\r\nout2\r\n\x1b]133;D;0\x07");
+    let b1 = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(b1), Some(true));
+    // Push block 1 into scrollback and add block 2 on active screen.
+    for i in 0..8 {
+        t.advance(format!("pad-{i}\r\n").as_bytes());
+    }
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd2\r\n\x1b]133;C\x07live\r\n\x1b]133;D;0\x07");
+    assert_eq!(t.command_blocks().len(), 2);
+    assert!(t.command_blocks()[0].folded);
+
+    // ED 3 clears scrollback: block 1 (in scrollback) must be evicted, block 2 stays.
+    t.advance(b"\x1b[3J");
+    let remaining = t.command_blocks();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].command, "cmd2");
+
+    // 1b. set_config shrinking scrollback invalidates scrollback_top_pin, evicts/unfolds,
+    // and bumps blocks_generation.
+    let mut shrink_t = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 5,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 1_000,
+            ..Default::default()
+        },
+    );
+    // Block 1: fully pushed past the post-shrink scrollback window (will be evicted).
+    shrink_t.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07old_cmd\r\n\x1b]133;C\x07old_out\r\n\x1b]133;D;0\x07",
+    );
+    let old_id = shrink_t.command_blocks()[0].id;
+    assert_eq!(shrink_t.toggle_block_fold(old_id), Some(true));
+    // Block 2: prompt starts near top of scrollback, output spans > 700 lines so shrinking
+    // scrollback prunes its prompt while keeping its tail (auto-unfolds).
+    shrink_t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07span_cmd\r\n\x1b]133;C\x07");
+    for i in 0..800 {
+        shrink_t.advance(format!("span-line-{i}\r\n").as_bytes());
+    }
+    shrink_t.advance(b"\x1b]133;D;0\x07");
+    let span_id = shrink_t.command_blocks()[1].id;
+    assert_eq!(shrink_t.toggle_block_fold(span_id), Some(true));
+    assert!(shrink_t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value));
+
+    let g_before_shrink = shrink_t.blocks_generation();
+    shrink_t.set_config(EngineConfig {
+        scrollback: 10,
+        ..Default::default()
+    });
+    assert!(
+        shrink_t.blocks_generation() > g_before_shrink,
+        "shrinking scrollback must bump blocks_generation"
+    );
+    let after_shrink = shrink_t.command_blocks();
+    assert!(
+        !after_shrink.iter().any(|b| b.id == old_id),
+        "old block must be evicted on scrollback shrink: {after_shrink:?}"
+    );
+    let span_block = after_shrink
+        .iter()
+        .find(|b| b.id == span_id)
+        .expect("spanning block tail must survive");
+    assert!(
+        !span_block.folded,
+        "spanning block whose prompt was pruned must auto-unfold"
+    );
+
+    // 1c. RIS (\x1bc) evicts blocks and bumps blocks_generation.
+    let g_before_ris = shrink_t.blocks_generation();
+    shrink_t.advance(b"\x1bc");
+    assert!(
+        shrink_t.blocks_generation() > g_before_ris,
+        "RIS must bump blocks_generation"
+    );
+    assert!(
+        shrink_t.command_blocks().is_empty(),
+        "RIS must evict prior blocks: {:?}",
+        shrink_t.command_blocks()
+    );
+
+    // 2. scrollback == 0: O(B) stacked clamping evicts older finished blocks clamped to row 0
+    // while keeping the newest block at row 0.
+    let mut z = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    for i in 0..8 {
+        z.advance(
+            format!("\x1b]133;A\x07$ \x1b]133;B\x07zcmd{i}\r\n\x1b]133;C\x07zout{i}\r\n\x1b]133;D;0\x07")
+                .as_bytes(),
+        );
+    }
+    let zblocks = z.command_blocks();
+    assert!(!zblocks.is_empty());
+    assert!(
+        zblocks.len() <= 3,
+        "older clamped row-0 blocks must be evicted: {zblocks:?}"
+    );
+    assert_eq!(zblocks.last().unwrap().command, "zcmd7");
+
+    // 2b. Zero-scrollback Pass 2 clamping: two finished blocks with no output (end_col == 0)
+    // placed on the bottom row survive Pass 1 when bulk-scrolled in one advance(), then Pass 2
+    // evicts the older row-0 block, keeps the newest row-0 block, and bumps blocks_generation.
+    let mut z2 = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    // Move to the bottom row (row 3) and create two finished no-output blocks on row 3.
+    z2.advance(
+        b"\r\n\r\n\r\n\x1b]133;A\x07$ \x1b]133;B\x07empty1\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07empty2\x1b]133;C\x07\x1b]133;D;0\x07",
+    );
+    assert_eq!(z2.command_blocks().len(), 2);
+    let g_before_bulk = z2.blocks_generation();
+    // Bulk-scroll 3 lines in one advance(): delta == 3 == last_end_row, so both blocks pass
+    // Pass 1 while both clamped at row 0; Pass 2 must evict empty1 and keep empty2.
+    z2.advance(b"\r\n\r\n\r\n");
+    assert!(
+        z2.blocks_generation() > g_before_bulk,
+        "Pass 2 row-0 eviction must bump blocks_generation"
+    );
+    let z2_blocks = z2.command_blocks();
+    assert_eq!(z2_blocks.len(), 1, "Pass 2 must evict older row-0 block: {z2_blocks:?}");
+    assert_eq!(z2_blocks[0].command, "empty2");
+}
+
+#[test]
+fn folded_snapshot_cache_reuses_unchanged_frame_and_invalidates_on_change() {
+    let mut t = term(60, 8);
+    t.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07mycmd\r\n\x1b]133;C\x07line1\r\nline2\r\nline3\r\nline4\r\n\x1b]133;D;0\x07$ ",
+    );
+    let id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(id), Some(true));
+
+    let mut v1 = ClientView::default();
+    let snap1 = t.snapshot(1, &mut v1).expect("initial folded snapshot");
+    assert_eq!(snap1.frame.lines.len(), 8);
+    let rebuilds_after_snap1 = t.folded_row_rebuilds;
+    assert_eq!(rebuilds_after_snap1, 1);
+    // Repeated snapshot on unchanged state returns None (zero dirty rows) without rebuilding.
+    assert!(t.snapshot(1, &mut v1).is_none());
+    assert_eq!(t.folded_row_rebuilds, rebuilds_after_snap1);
+
+    // A second client attaching while unchanged hits the folded row cache and receives the exact
+    // same rows without rebuilding.
+    let mut v2 = ClientView::default();
+    let snap2 = t.snapshot(1, &mut v2).expect("second client snapshot");
+    assert_eq!(t.folded_row_rebuilds, rebuilds_after_snap1);
+    assert_eq!(snap2.frame.lines.len(), snap1.frame.lines.len());
+    for (a, b) in snap1.frame.lines.iter().zip(snap2.frame.lines.iter()) {
+        assert_eq!(a.cells, b.cells);
+        assert_eq!(a.clusters, b.clusters);
+    }
+
+    // New output invalidates the folded cache and updates the frame.
+    t.advance(b"typed");
+    let snap3 = t.snapshot(1, &mut v1).expect("post-output snapshot");
+    assert!(t.folded_row_rebuilds > rebuilds_after_snap1);
+    assert!(!snap3.frame.lines.is_empty());
+    let has_typed = snap3
+        .frame
+        .lines
+        .iter()
+        .any(|r| r.cells.iter().map(|c| c.ch).collect::<String>().contains("typed"));
+    assert!(has_typed);
+
+    // Unfolding transitions cleanly back to unprojected vt::Render caching.
+    assert_eq!(t.toggle_block_fold(id), Some(false));
+    let snap4 = t.snapshot(1, &mut v1).expect("post-unfold snapshot");
+    let all_text: String = snap4
+        .frame
+        .lines
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_text.contains("line1"), "{all_text:?}");
+    assert!(all_text.contains("line4"), "{all_text:?}");
+}
+
+#[test]
+fn render_style_cache_preserves_mixed_styles_resets_and_graphemes() {
+    let mut t = term(60, 4);
+    // Consecutive identical styles, alternating bold/italic/underline/256/RGB, resets, and
+    // grapheme clusters (combining mark + wide CJK).
+    t.advance(
+        b"\x1b[1;31mAAA\x1b[22;3;38;5;200mBBB\x1b[4;38;2;10;20;30mCCC\x1b[0mDDD\x1b[1;31mEEE\r\ne\xcc\x81 \xe4\xb8\xad\r\n",
+    );
+    let mut view = ClientView::default();
+    let snap = t.snapshot(1, &mut view).expect("styled snapshot");
+    let row0 = &snap.frame.lines[0];
+    // AAA: bold red
+    assert_eq!(row0.cells[0].ch, 'A');
+    assert_ne!(row0.cells[0].flags & cf::BOLD, 0);
+    assert_eq!(row0.cells[0].fg, row0.cells[2].fg);
+    assert_eq!(row0.cells[0].flags, row0.cells[2].flags);
+    // BBB: italic 256-color (not bold)
+    assert_eq!(row0.cells[3].ch, 'B');
+    assert_eq!(row0.cells[3].flags & cf::BOLD, 0);
+    assert_ne!(row0.cells[3].flags & cf::ITALIC, 0);
+    assert_eq!(row0.cells[3].fg, row0.cells[5].fg);
+    assert_eq!(row0.cells[3].fg, t.colors().palette[200]);
+    // CCC: underline RGB(10,20,30)
+    assert_eq!(row0.cells[6].ch, 'C');
+    assert_ne!(row0.cells[6].flags & cf::UNDERLINE, 0);
+    assert_eq!(row0.cells[6].fg, 0x0A141E);
+    // DDD: reset (default flags)
+    assert_eq!(row0.cells[9].ch, 'D');
+    assert_eq!(row0.cells[9].flags & (cf::BOLD | cf::ITALIC | cf::UNDERLINE), 0);
+    // EEE: reuses bold red style_id cleanly after reset
+    assert_eq!(row0.cells[12].ch, 'E');
+    assert_eq!(row0.cells[12].fg, row0.cells[0].fg);
+    assert_eq!(row0.cells[12].flags, row0.cells[0].flags);
+
+    // Row 1: combining grapheme cluster `e\u{0301}` and wide CJK `中`.
+    let row1 = &snap.frame.lines[1];
+    assert!(row1.clusters.iter().any(|&(col, ref s)| col == 0 && s == "e\u{0301}"));
+    assert_eq!(row1.cells[2].ch, '中');
+    assert_ne!(row1.cells[2].flags & cf::WIDE, 0);
+}
+
+#[test]
+fn scrollback_scans_strictly_blank_sgr8_concealed_text() {
+    // Use > 64 rows so Terminal::search exercises the formatter prefilter path, plus a short
+    // terminal (< 32 rows) to exercise the direct cell-scan path.
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 60,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 500,
+            ..Default::default()
+        },
+    );
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07run-secret\r\n\x1b]133;C\x07");
+    for i in 0..80 {
+        if i == 20 {
+            t.advance(b"prefix \x1b[8mTOP_SECRET_TOKEN\x1b[28m suffix VISIBLE_MARKER\r\n");
+        } else if i == 40 {
+            // Soft-wrapped visible needle across 60-col boundary.
+            t.advance(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaWRAP_NEEDLE_SPLIT\r\n");
+        } else {
+            t.advance(format!("\x1b[32mline-{i:03} ordinary log entry\x1b[0m\r\n").as_bytes());
+        }
+    }
+    t.advance(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+
+    // 1. Terminal::search (Backward + Forward) must NEVER match concealed SGR 8 text,
+    // MUST match blanked spaces, visible text on the same line, and soft-wrapped matches.
+    assert!(!t.search(Some("TOP_SECRET_TOKEN"), SearchDirection::Backward));
+    assert!(!t.search(Some("TOP_SECRET_TOKEN"), SearchDirection::Forward));
+    assert!(t.search(Some("VISIBLE_MARKER"), SearchDirection::Backward));
+    assert!(t.search(Some("WRAP_NEEDLE_SPLIT"), SearchDirection::Forward));
+    assert!(t.search(Some("prefix                  suffix"), SearchDirection::Backward));
+
+    // 2. Copy Mode search must NEVER match concealed SGR 8 text and MUST find visible needles.
+    t.enter_copy_mode();
+    t.copy_mode_key(CopyKey::Char('/'));
+    for ch in "TOP_SECRET_TOKEN".chars() {
+        t.copy_mode_key(CopyKey::Char(ch));
+    }
+    t.copy_mode_key(CopyKey::Enter);
+    assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 0);
+
+    t.copy_mode_key(CopyKey::Char('/'));
+    for ch in "VISIBLE_MARKER".chars() {
+        t.copy_mode_key(CopyKey::Char(ch));
+    }
+    t.copy_mode_key(CopyKey::Enter);
+    assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 1);
+    t.exit_copy_mode();
+
+    // 3. block_output_text and block_failure_context must blank SGR 8.
+    let block_id = t.command_blocks()[0].id;
+    let block_text = t.block_output_text(block_id, 0).expect("block output");
+    assert!(!block_text.contains("TOP_SECRET_TOKEN"), "{block_text:?}");
+    assert!(block_text.contains("VISIBLE_MARKER"), "{block_text:?}");
+    let fail = t.block_failure_context(block_id).expect("failure context");
+    assert!(!fail.output_tail.contains("TOP_SECRET_TOKEN"), "{:?}", fail.output_tail);
+    assert!(fail.output_tail.contains("VISIBLE_MARKER"), "{:?}", fail.output_tail);
+
+    // 4. last_command (prompt_lines + export_lines(..., false)) must blank SGR 8.
+    let last_cmd = t.last_command(120).expect("last command");
+    assert!(!last_cmd.contains("TOP_SECRET_TOKEN"), "{last_cmd:?}");
+    assert!(last_cmd.contains("VISIBLE_MARKER"), "{last_cmd:?}");
+
+    // 5. Direct small-terminal (< 32 rows) search also blanks SGR 8.
+    let mut small = term(40, 4);
+    small.advance(b"open \x1b[8mSMALL_SECRET\x1b[28m end\r\n");
+    assert!(!small.search(Some("SMALL_SECRET"), SearchDirection::Backward));
+    assert!(small.search(Some("open              end"), SearchDirection::Backward));
+
+    // 6. Multi-page SGR 8 fixture: style_id values are per-page in libghostty-vt, so page 0's
+    // visible `\x1b[32m` style_id collides numerically with page 1's first `\x1b[8m` style_id.
+    // All five extraction/search paths must reset their per-page style cache and blank page 1.
+    let mut mp = Terminal::new(
+        PaneSize {
+            cols: 200,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 2_000,
+            ..Default::default()
+        },
+    );
+    mp.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07mp-secret\r\n\x1b]133;C\x07");
+    let page0_node = mp.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    let mut page1_y = None;
+    for i in 0..500 {
+        let cur_y = mp.vt.history() + mp.vt.cursor().1 as usize;
+        if let Some(r) = mp.vt.screen_ref(0, cur_y as u32)
+            && r.node != page0_node
+        {
+            page1_y = Some((cur_y, r.node));
+            break;
+        }
+        mp.advance(format!("\x1b[32mpage0-visible-line-{i:04}\x1b[0m\r\n").as_bytes());
+    }
+    let (p1_y, page1_node) = page1_y.expect("expected output to spill onto a second Ghostty page");
+    assert_ne!(page0_node, page1_node);
+    // Write SGR 8 as the very first styled content on page 1.
+    mp.advance(b"p1pre \x1b[8mPAGE1_SECRET_VALUE\x1b[28m p1post PAGE1_VISIBLE\r\n");
+    mp.advance(b"\x1b]133;D;1\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(
+        mp.vt.screen_ref(0, p1_y as u32).expect("page 1 line ref").node,
+        page1_node
+    );
+    let p0_styled_ref = mp.vt.screen_ref(0, 1).expect("page 0 styled cell ref");
+    let p1_hidden_ref = mp
+        .vt
+        .screen_ref(6, p1_y as u32)
+        .expect("page 1 concealed cell ref");
+    let p0_cell = vt::decode_plain_cell(vt::raw_cell(&p0_styled_ref).expect("page 0 raw cell"));
+    let p1_cell = vt::decode_plain_cell(vt::raw_cell(&p1_hidden_ref).expect("page 1 raw cell"));
+    assert!(p0_cell.has_styling && p1_cell.has_styling);
+    assert_ne!(p0_cell.style_id, 0);
+    assert_eq!(
+        p0_cell.style_id, p1_cell.style_id,
+        "fixture must exercise colliding nonzero per-page style_ids across pages 0 and 1"
+    );
+
+    assert!(!mp.search(Some("PAGE1_SECRET_VALUE"), SearchDirection::Backward));
+    assert!(!mp.search(Some("PAGE1_SECRET_VALUE"), SearchDirection::Forward));
+    // Query matching both a styled page-0 row and the concealed page-1 secret ensures
+    // for_each_match visits page 0 first (populating its style cache) and still blanks page 1
+    // instead of reusing page 0's colliding style_id.
+    for dir in [SearchDirection::Backward, SearchDirection::Forward] {
+        mp.search(None, dir);
+        assert!(mp.search(Some("page0-visible-line-0000|PAGE1_SECRET_VALUE"), dir));
+        let focused = mp
+            .search
+            .as_ref()
+            .and_then(|s| s.focused)
+            .expect("focused match on page 0");
+        let focused_abs_y =
+            usize::try_from(focused.0.line + mp.vt.history() as i32).expect("focused abs row");
+        assert_ne!(focused_abs_y, p1_y);
+        assert_eq!(
+            mp.vt
+                .screen_ref(0, focused_abs_y as u32)
+                .expect("focused row ref")
+                .node,
+            page0_node
+        );
+        if dir == SearchDirection::Forward {
+            // Advance past the page-0 match so forward search scans through page 1 and wraps
+            // back to the same page-0 match without ever focusing the concealed page-1 secret.
+            assert!(mp.search(Some("page0-visible-line-0000|PAGE1_SECRET_VALUE"), dir));
+            let wrapped_focus = mp
+                .search
+                .as_ref()
+                .and_then(|s| s.focused)
+                .expect("wrapped focus on page 0");
+            assert_eq!(wrapped_focus, focused);
+        }
+    }
+    assert!(mp.search(Some("PAGE1_VISIBLE"), SearchDirection::Backward));
+
+    mp.enter_copy_mode();
+    mp.copy_mode_key(CopyKey::Char('/'));
+    for ch in "PAGE1_SECRET_VALUE".chars() {
+        mp.copy_mode_key(CopyKey::Char(ch));
+    }
+    mp.copy_mode_key(CopyKey::Enter);
+    assert_eq!(mp.copy_mode_snapshot().unwrap().match_count, 0);
+    mp.copy_mode_key(CopyKey::Char('/'));
+    for ch in "PAGE1_VISIBLE".chars() {
+        mp.copy_mode_key(CopyKey::Char(ch));
+    }
+    mp.copy_mode_key(CopyKey::Enter);
+    assert_eq!(mp.copy_mode_snapshot().unwrap().match_count, 1);
+    mp.exit_copy_mode();
+
+    let mp_block_id = mp.command_blocks()[0].id;
+    let mp_out = mp.block_output_text(mp_block_id, 0).expect("mp block output");
+    assert!(!mp_out.contains("PAGE1_SECRET_VALUE"), "{mp_out:?}");
+    assert!(mp_out.contains("PAGE1_VISIBLE"), "{mp_out:?}");
+
+    let mp_fail = mp.block_failure_context(mp_block_id).expect("mp failure context");
+    assert!(!mp_fail.output_tail.contains("PAGE1_SECRET_VALUE"), "{:?}", mp_fail.output_tail);
+    assert!(mp_fail.output_tail.contains("PAGE1_VISIBLE"), "{:?}", mp_fail.output_tail);
+
+    let mp_last = mp.last_command(120).expect("mp last command");
+    assert!(!mp_last.contains("PAGE1_SECRET_VALUE"), "{mp_last:?}");
+    assert!(mp_last.contains("PAGE1_VISIBLE"), "{mp_last:?}");
+}
+
+#[test]
+fn blocks_generation_bumps_on_full_scrollback_prune_clear_screen_and_viewport_scroll() {
+    // 1. Full-scrollback page prune invalidates scrollback_top_pin and bumps blocks_generation
+    // even when a single advance() writes `page0_rows` lines so `vt.history()` is unchanged while
+    // surviving active-screen blocks shift up.
+    let make_prune_term = || {
+        Terminal::new(
+            PaneSize {
+                cols: 200,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            EngineConfig {
+                scrollback: 1,
+                ..Default::default()
+            },
+        )
+    };
+    let walk_to_page1 = |term: &mut Terminal| -> usize {
+        let page0_node = term.vt.screen_ref(0, 0).expect("page 0 ref").node;
+        for i in 0..500 {
+            let cur_y = term.vt.history() + term.vt.cursor().1 as usize;
+            if term
+                .vt
+                .screen_ref(0, cur_y as u32)
+                .is_some_and(|r| r.node != page0_node)
+            {
+                return cur_y;
+            }
+            term.advance(format!("warm-{i}\r\n").as_bytes());
+        }
+        panic!("expected output to spill onto a second Ghostty page");
+    };
+    let keep_block_seq = b"\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07";
+
+    // Probe an identical terminal line-by-line to find the exact step right before page 0 prunes.
+    let mut probe = make_prune_term();
+    let page0_rows = walk_to_page1(&mut probe);
+    probe.advance(keep_block_seq);
+    let mut steps_before_prune = None;
+    for i in 0..1_200 {
+        let prev_hist = probe.vt.history();
+        probe.advance(format!("tick-{i}\r\n").as_bytes());
+        if probe.vt.history() <= prev_hist {
+            steps_before_prune = Some(i);
+            break;
+        }
+    }
+    let steps_before_prune =
+        steps_before_prune.expect("expected probe to trigger page 0 scrollback prune");
+
+    let mut t = make_prune_term();
+    assert_eq!(walk_to_page1(&mut t), page0_rows);
+    t.advance(keep_block_seq);
+    let keep_id = t.command_blocks()[0].id;
+    assert!(t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value));
+
+    for i in 0..steps_before_prune {
+        t.advance(format!("tick-{i}\r\n").as_bytes());
+    }
+    assert!(
+        t.scrollback_top_pin.as_ref().is_some_and(vt::Tracked::has_value),
+        "scrollback_top_pin should still be live right before the prune step"
+    );
+
+    let prev_hist = t.vt.history();
+    let prev_gen = t.blocks_generation();
+    let prev_blocks = t.command_blocks();
+    let mut batch = String::new();
+    for i in 0..page0_rows {
+        batch.push_str(&format!("batch-{i}\r\n"));
+    }
+    t.advance(batch.as_bytes());
+
+    let now_blocks = t.command_blocks();
+    assert_eq!(
+        t.vt.history(),
+        prev_hist,
+        "writing page0_rows lines across page 0 prune must yield zero net vt.history() change"
+    );
+    assert!(
+        now_blocks.iter().any(|b| b.id == keep_id),
+        "surviving block on page 1 must remain alive after page 0 prunes"
+    );
+    assert_ne!(
+        now_blocks[0].prompt_abs_row, prev_blocks[0].prompt_abs_row,
+        "surviving block prompt_abs_row must shift on prune"
+    );
+    assert!(
+        t.blocks_generation() > prev_gen,
+        "page prune with zero net history change and surviving blocks must bump blocks_generation"
+    );
+
+    // 2. clear_screen() with top > 0 and history == 0 shifts active blocks up to row 0 and
+    // bumps blocks_generation.
+    let mut cs = term(40, 6);
+    cs.advance(b"above0\r\nabove1\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+    assert_eq!(cs.vt.history(), 0);
+    assert_eq!(cs.command_blocks()[0].prompt_abs_row, 2);
+    let g_before_cs = cs.blocks_generation();
+    cs.clear_screen();
+    assert!(
+        cs.blocks_generation() > g_before_cs,
+        "clear_screen with top > 0 and live blocks must bump blocks_generation"
+    );
+    assert_eq!(cs.command_blocks()[0].prompt_abs_row, 0);
+
+    // 3. Viewport scroll stays flat on blocks_generation when blocks are empty, and bumps
+    // blocks_generation across all scroll paths when blocks exist.
+    let mut empty = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    for i in 0..20 {
+        empty.advance(format!("plain-{i}\r\n").as_bytes());
+    }
+    let g_empty = empty.blocks_generation();
+    empty.scroll(ScrollCmd::PageUp);
+    empty.scroll(ScrollCmd::Top);
+    empty.scroll(ScrollCmd::Bottom);
+    empty.wheel(3, 0, 0, 0);
+    empty.scroll_to_bottom_if_needed();
+    assert_eq!(
+        empty.blocks_generation(),
+        g_empty,
+        "viewport scroll without blocks must not bump blocks_generation"
+    );
+
+    let mut sb = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    sb.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07first\r\n\x1b]133;C\x07FIND_TOP\r\n\x1b]133;D;0\x07");
+    for i in 0..15 {
+        sb.advance(format!("pad-{i}\r\n").as_bytes());
+    }
+    sb.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07second\r\n\x1b]133;C\x07out2\r\n\x1b]133;D;0\x07");
+
+    let g0 = sb.blocks_generation();
+    sb.scroll(ScrollCmd::Lines(3));
+    let g1 = sb.blocks_generation();
+    assert!(g1 > g0);
+
+    sb.scroll(ScrollCmd::Top);
+    let g2 = sb.blocks_generation();
+    assert!(g2 > g1);
+
+    sb.scroll(ScrollCmd::Bottom);
+    let g3 = sb.blocks_generation();
+    assert!(g3 > g2);
+
+    sb.wheel(2, 0, 0, 0);
+    let g4 = sb.blocks_generation();
+    assert!(g4 > g3);
+
+    assert!(sb.scroll_to_bottom_if_needed());
+    let g5 = sb.blocks_generation();
+    assert!(g5 > g4);
+
+    // No-op scroll_to_bottom_if_needed at bottom does not bump.
+    assert!(!sb.scroll_to_bottom_if_needed());
+    assert_eq!(sb.blocks_generation(), g5);
+
+    // PrevPrompt / NextPrompt (jump_prompt) bump blocks_generation.
+    sb.scroll(ScrollCmd::PrevPrompt);
+    let g6 = sb.blocks_generation();
+    assert!(g6 > g5);
+    sb.scroll(ScrollCmd::NextPrompt);
+    let g7 = sb.blocks_generation();
+    assert!(g7 > g6);
+
+    // search -> scroll_to_point bumps blocks_generation when scrolling to a match off-screen.
+    assert!(sb.search(Some("FIND_TOP"), SearchDirection::Backward));
+    let g8 = sb.blocks_generation();
+    assert!(g8 > g7);
+}
+
+#[test]
+fn extract_row_plain_preserves_styled_trailing_spaces_before_concealed_blanks() {
+    let mut t = term(30, 4);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
+    // Line 0: "foo" + two green-bg trailing spaces + three concealed blank cells.
+    // The concealed blanks are past `last_non_blank_len` and must NOT strip the styled spaces.
+    t.advance(b"foo\x1b[42m  \x1b[0m\x1b[8m   \x1b[28m\r\n");
+    // Line 1: "bar" + concealed non-space secret at end -> must be blanked and trimmed to "bar".
+    t.advance(b"bar\x1b[8mSECRET\x1b[28m\r\n");
+    t.advance(b"\x1b]133;D;0\x07");
+
+    let block_id = t.command_blocks()[0].id;
+    let out = t.block_output_text(block_id, 0).expect("block output");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "foo  ", "styled trailing spaces must be preserved: {lines:?}");
+    assert_eq!(lines[1], "bar", "trailing concealed secret must be blanked and trimmed: {lines:?}");
+}
+
+#[test]
+fn scrollback_search_finds_soft_wrapped_non_ascii_ech_and_space_combining_marks() {
+    // 1. Soft-wrapped non-ASCII row with trailing blank cells on >= 32-row scrollback must not
+    // be skipped by search_candidate_lines (PLAIN trims trailing spaces, yet the remaining
+    // multi-byte UTF-8 byte length is still >= cols).
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    for i in 0..40 {
+        t.advance(format!("pad-{i:02}\r\n").as_bytes());
+    }
+    // 18 columns of 2-byte UTF-8 (`é` x 18 = 36 UTF-8 bytes >= 20 cols) + 2 spaces + "NEXT"
+    // soft-wraps onto the next row while ending in 2 trailing spaces that PLAIN trims.
+    let mut seq = String::new();
+    for _ in 0..18 {
+        seq.push('é');
+    }
+    seq.push_str("  NEXT\r\n");
+    t.advance(seq.as_bytes());
+    // Also verify overwriting a non-blank cell near the right margin with space on a wrapped
+    // non-ASCII row preserves the wrap and matches across the resulting 3 spaces.
+    let mut ov_seq = String::new();
+    for _ in 0..17 {
+        ov_seq.push('é');
+    }
+    ov_seq.push_str("X  CONT");
+    t.advance(ov_seq.as_bytes());
+    t.advance(b"\x1b[1A\x1b[18G \x1b[1B\r\n");
+    for i in 0..10 {
+        t.advance(format!("after-{i:02}\r\n").as_bytes());
+    }
+    let total1 = t.vt.history() + t.rows;
+    let refs1 = t
+        .vt
+        .row_refs(0, (total1 - 1) as u32)
+        .expect("row refs for wrapped non-ASCII test");
+    let re1 = regex::Regex::new("é  NEXT").unwrap();
+    assert!(
+        t.vt.search_candidate_lines(&refs1, &re1, t.cols).is_some(),
+        "formatter prefilter must stay active (not fall back) for wrapped non-ASCII test"
+    );
+    assert!(
+        t.search(Some("é  NEXT"), SearchDirection::Backward),
+        "search must find match spanning trailing spaces on soft-wrapped non-ASCII row"
+    );
+    assert!(
+        t.search(Some("é   CONT"), SearchDirection::Backward),
+        "search must find match spanning space-erased trailing cells on soft-wrapped non-ASCII row"
+    );
+
+    // 2. Combining mark attached to a space-base cell (`' '` + U+0301) on >= 32-row scrollback
+    // must be found by Terminal::search even when PLAIN formatting strips it.
+    let mut t2 = Terminal::new(
+        PaneSize {
+            cols: 30,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    t2.advance(b"\x1b[?2027h");
+    for i in 0..40 {
+        if i == 15 {
+            // Trailing space + combining acute accent (U+0301) after ASCII prefix.
+            t2.advance("prefix \u{0301}\r\n".as_bytes());
+        } else if i == 25 {
+            // Trailing space + combining acute accent (U+0301) after non-ASCII prefix.
+            t2.advance("café \u{0301}\r\n".as_bytes());
+        } else {
+            t2.advance(format!("row-{i:02} ordinary ascii\r\n").as_bytes());
+        }
+    }
+    let total2 = t2.vt.history() + t2.rows;
+    let refs2 = t2
+        .vt
+        .row_refs(0, (total2 - 1) as u32)
+        .expect("row refs for combining-mark test");
+    let re2 = regex::Regex::new(" \u{0301}").unwrap();
+    let cands2 = t2
+        .vt
+        .search_candidate_lines(&refs2, &re2, t2.cols)
+        .expect("formatter prefilter must stay active for combining-mark test");
+    assert!(
+        cands2.contains(&15),
+        "row 15 with space + combining mark must be a candidate: {cands2:?}"
+    );
+    assert!(
+        cands2.contains(&25),
+        "row 25 with non-ASCII prefix + space + combining mark must be a candidate: {cands2:?}"
+    );
+    let re_cafe = regex::Regex::new("café \u{0301}").unwrap();
+    let cands_cafe = t2
+        .vt
+        .search_candidate_lines(&refs2, &re_cafe, t2.cols)
+        .expect("formatter prefilter must stay active for non-ASCII prefix combining-mark test");
+    assert!(
+        cands_cafe.contains(&25),
+        "row 25 must be a candidate for non-ASCII prefix query: {cands_cafe:?}"
+    );
+    assert!(
+        t2.search(Some(" \u{0301}"), SearchDirection::Backward),
+        "search must find combining mark attached to space-base cell on >= 32-row scrollback"
+    );
+    assert!(
+        t2.search(Some(" \u{0301}"), SearchDirection::Forward),
+        "forward search must also find space + combining mark"
+    );
+    assert!(
+        t2.search(Some("café \u{0301}"), SearchDirection::Backward),
+        "backward search must find non-ASCII prefix + space + combining mark"
+    );
+    assert!(
+        t2.search(Some("café \u{0301}"), SearchDirection::Forward),
+        "forward search must find non-ASCII prefix + space + combining mark"
+    );
+}
+
+#[test]
+fn blocks_generation_bumps_on_scroll_and_ed3_in_single_advance_with_zero_net_history_change() {
+    let mut t = term(40, 6);
+    t.advance(
+        b"above0\r\nabove1\r\n\x1b]133;A\x07$ \x1b]133;B\x07keep\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+    );
+    assert_eq!(t.vt.history(), 0);
+    let prev_blocks = t.command_blocks();
+    assert_eq!(prev_blocks.len(), 1);
+    assert_eq!(prev_blocks[0].prompt_abs_row, 2);
+    let prev_hist = t.vt.history();
+    let prev_gen = t.blocks_generation();
+
+    // Scroll 2 rows into scrollback and immediately erase scrollback in one advance():
+    // net vt.history() stays 0 while the surviving active-screen block shifts up to row 0.
+    t.advance(b"\x1b[2S\x1b[3J");
+
+    let now_blocks = t.command_blocks();
+    assert_eq!(t.vt.history(), prev_hist);
+    assert_eq!(now_blocks.len(), 1);
+    assert_eq!(now_blocks[0].id, prev_blocks[0].id);
+    assert_eq!(now_blocks[0].prompt_abs_row, 0);
+    assert_ne!(now_blocks[0].prompt_abs_row, prev_blocks[0].prompt_abs_row);
+    assert!(
+        t.blocks_generation() > prev_gen,
+        "combined scroll + ED3 with zero net history change must bump blocks_generation"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn discard_scrollback_in_copy_mode_with_folded_block_bumps_fold_and_blocks_generations() {
+    let mut t = term(40, 10);
+    run_shell_cmd(&mut t, "foldme", "out1\r\nout2\r\nout3\r\nout4\r\n", 0, 5);
+    assert_eq!(t.vt.history(), 0);
+    let block_id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(block_id), Some(true));
+    assert!(t.fold_projection_active());
+
+    let mut view = ClientView::default();
+    let _ = t.snapshot(1, &mut view).expect("folded snapshot");
+
+    t.enter_copy_mode();
+    assert!(t.copy_mode_snapshot().is_some());
+    assert!(!t.fold_projection_active());
+    let _ = t.snapshot(1, &mut view).expect("copy-mode snapshot");
+
+    let prev_fold_gen = t.fold_generation;
+    let prev_blocks_gen = t.blocks_generation();
+
+    t.discard_scrollback();
+
+    assert!(t.copy_mode_snapshot().is_none());
+    assert!(t.fold_projection_active());
+    assert!(
+        t.fold_generation > prev_fold_gen,
+        "discard_scrollback exiting copy mode with a folded block must bump fold_generation"
+    );
+    assert!(
+        t.blocks_generation() > prev_blocks_gen,
+        "discard_scrollback exiting copy mode with a folded block must bump blocks_generation"
+    );
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].folded);
+    let after = t.snapshot(1, &mut view).expect("post-discard snapshot");
+    let after_text: String = after
+        .frame
+        .lines
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !after_text.contains("out2"),
+        "post-discard folded frame must hide folded output lines: {after_text:?}"
+    );
+}
+
+#[test]
+fn search_preserves_soft_wrap_across_2048_row_chunk_boundary() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 3_000,
+            ..Default::default()
+        },
+    );
+    let mut seed = Vec::with_capacity(2_100 * 16);
+    for i in 0..2_047usize {
+        seed.extend_from_slice(format!("r{i:04}\r\n").as_bytes());
+    }
+    // Row 2047 fills all 20 columns and soft-wraps onto row 2048 with "NEXT".
+    seed.extend_from_slice(b"0123456789abcdefghijNEXT\r\n");
+    for i in 0..10usize {
+        seed.extend_from_slice(format!("tail-{i}\r\n").as_bytes());
+    }
+    t.advance(&seed);
+
+    let r2047 = t.vt.screen_ref(0, 2_047).expect("row 2047 ref");
+    let r2048 = t.vt.screen_ref(0, 2_048).expect("row 2048 ref");
+    assert!(
+        vt::row_wrapped(&r2047),
+        "row 2047 must soft-wrap across the 2048-row chunk boundary"
+    );
+    assert!(!vt::row_wrapped(&r2048), "row 2048 must end the wrapped line");
+
+    assert!(
+        t.search(Some("ghijNEXT"), SearchDirection::Forward),
+        "match spanning the 2047->2048 chunk boundary wrap must be found"
+    );
+    assert!(
+        !t.search(Some("^NEXT"), SearchDirection::Forward),
+        "start-anchored query must not match a soft-wrap continuation at row 2048"
+    );
+}
+
+#[test]
+fn search_skips_prefilter_when_deccolm_widens_vt_beyond_pane_cols() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    // Enable DEC mode 40 (allow 80/132 column switching) and DEC mode 3 (DECCOLM -> 132 cols).
+    t.advance(b"\x1b[?40h\x1b[?3h");
+    assert_eq!(t.cols, 80);
+    assert_eq!(t.vt.cols(), 132);
+    for i in 0..40usize {
+        if i == 10 {
+            t.advance(b"hit\r\n");
+        } else {
+            t.advance(format!("row-{i:02}\r\n").as_bytes());
+        }
+    }
+    let total = t.vt.history() + t.rows;
+    let refs = t.vt.row_refs(0, (total - 1) as u32).expect("refs");
+    let re = regex::Regex::new("^hit {77}$").unwrap();
+    assert!(
+        t.vt.search_candidate_lines(&refs, &re, t.cols).is_none(),
+        "prefilter must bail out when VT width differs from scanner width"
+    );
+    assert!(
+        t.search(Some("^hit {77}$"), SearchDirection::Forward),
+        "exact scanner must find 80-column anchored match when DECCOLM widened VT to 132"
+    );
+}
+
+#[test]
+fn search_finds_match_across_concealed_del_end_to_end() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    for i in 0..40usize {
+        if i == 12 {
+            t.advance(b"left\x1b[8m\x7f\x1b[28mright\r\n");
+        } else {
+            t.advance(format!("line-{i:02}\r\n").as_bytes());
+        }
+    }
+    assert!(
+        t.search(Some("left right"), SearchDirection::Forward),
+        "search must match space-blanked SGR 8 DEL cell on >= 32-row scrollback"
+    );
+}
+
+#[test]
+fn blocks_generation_bumps_when_inline_output_tail_changes_at_fixed_cursor() {
+    let mut t = term(60, 10);
+    // Inline OSC 133;C (no newline before C), followed by newline leaving cursor at col 0 on
+    // output_abs + 1 while the output row's tail is still unchanged.
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo\x1b]133;C\x07\r\n");
+    let before = t.command_blocks();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].phase, BlockPhase::Running);
+    assert_eq!(before[0].total_output_lines, 0);
+    let gen_before = t.blocks_generation();
+    let cursor_before = t.vt.cursor();
+    assert_eq!(cursor_before.0, 0);
+
+    // Move up to the output row tail, write text, and restore the exact cursor position in one
+    // advance(): history, rows, and cursor coordinates are all unchanged, yet the block gained
+    // output.
+    t.advance(b"\x1b7\x1b[1A\x1b[7Gout\x1b8");
+    assert_eq!(t.vt.cursor(), cursor_before);
+    let after = t.command_blocks();
+    assert_eq!(after[0].total_output_lines, 1);
+    assert!(
+        t.blocks_generation() > gen_before,
+        "editing inline output tail at fixed cursor must bump blocks_generation"
+    );
+}
+
+#[test]
+fn blocks_generation_bumps_after_in_place_scroll_region_shift() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 8,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    // Row 0 header, rows 1..=5 hold a completed block inside a scroll region starting at row 2
+    // (1-based: top=2, bottom=6).
+    t.advance(b"header\r\n\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+    // Set DECSTBM rows 2..=6 and place cursor at the bottom margin (row 6, col 1).
+    t.advance(b"\x1b[2;6r\x1b[6;1H");
+    let before = t.command_blocks();
+    assert_eq!(before.len(), 1);
+    let hist_before = t.vt.history();
+    let cursor_before = t.vt.cursor();
+    let gen_before = t.blocks_generation();
+
+    // Line feed at bottom margin scrolls rows 2..=6 up in-place without changing history or cursor.
+    t.advance(b"\n");
+    assert_eq!(t.vt.history(), hist_before);
+    assert_eq!(t.vt.cursor(), cursor_before);
+    let after = t.command_blocks();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].prompt_abs_row + 1, before[0].prompt_abs_row);
+    assert!(
+        t.blocks_generation() > gen_before,
+        "in-place DECSTBM scroll region shift must bump blocks_generation"
+    );
+}
+
+#[test]
+fn blocks_generation_bumps_when_finished_block_final_row_soft_wraps() {
+    let mut t = term(20, 8);
+    // Finish a block with a short output line (no newline before D so cursor remains on its final
+    // row, or move back to that row and soft-wrap it without scrolling).
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07short\x1b]133;D;0\x07");
+    let before = t.command_blocks();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].phase, BlockPhase::Finished);
+    assert_eq!(before[0].total_output_lines, 1);
+    let end_before = before[0].end_abs_row;
+    let hist_before = t.vt.history();
+    let gen_before = t.blocks_generation();
+
+    // Write enough characters on the finished block's final row to soft-wrap it onto the next row
+    // without scrolling history.
+    t.advance(b"0123456789abcdefWRAP");
+    assert_eq!(t.vt.history(), hist_before);
+    let after = t.command_blocks();
+    assert_eq!(after[0].end_abs_row, end_before + 1);
+    assert_eq!(after[0].total_output_lines, 2);
+    assert!(
+        t.blocks_generation() > gen_before,
+        "soft-wrapping a finished block's final row must bump blocks_generation"
+    );
+}
+
+#[test]
+fn block_output_text_small_cap_on_large_block_preserves_prefix() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 2_000,
+            ..Default::default()
+        },
+    );
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07big\r\n\x1b]133;C\x07");
+    let mut body = Vec::with_capacity(1_000 * 16);
+    for i in 0..1_000usize {
+        body.extend_from_slice(format!("line-{i:04}\r\n").as_bytes());
+    }
+    body.extend_from_slice(b"\x1b]133;D;0\x07");
+    t.advance(&body);
+
+    let id = t.command_blocks()[0].id;
+    assert_eq!(t.block_output_text(id, 1).as_deref(), Some("l"));
+    assert_eq!(
+        t.block_output_text(id, 15).as_deref(),
+        Some("line-0000\nline-")
+    );
+}
+
+#[test]
+fn active_top_continues_wrap_matches_extend_end_abs_across_active_mutations() {
+    let cases: &[(&str, &[u8])] = &[
+        ("ed2", b"\x1b[2J"),
+        ("ed1", b"\x1b[1J"),
+        ("el0_row0", b"\x1b[H\x1b[K"),
+        ("el2_row0", b"\x1b[H\x1b[2K"),
+        ("il_row0", b"\x1b[H\x1b[L"),
+        ("dl_row0", b"\x1b[H\x1b[M"),
+        ("scroll_down", b"\x1b[T"),
+        ("scroll_up", b"\x1b[S"),
+        ("newline_scroll", b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"),
+    ];
+    for &(name, seq) in cases {
+        let mut t = Terminal::new(
+            PaneSize {
+                cols: 20,
+                rows: 6,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            EngineConfig {
+                scrollback: 200,
+                ..Default::default()
+            },
+        );
+        // Finish a block mid-row and wrap its final line across history into active row 0.
+        t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07seed\x1b]133;D;0\x07");
+        t.advance(&[b'x'; 20 * 10 + 5]);
+        assert!(t.vt.history() > 0, "{name}: expected scrollback history");
+        assert!(
+            t.active_top_continues_wrap(),
+            "{name}: expected active row 0 to continue wrap"
+        );
+        let gen_before = t.blocks_generation();
+        let end_before = t.command_blocks()[0].end_abs_row;
+
+        t.advance(seq);
+        let history = t.vt.history();
+        let end_after = t.command_blocks()[0].end_abs_row;
+        if !t.active_top_continues_wrap() {
+            assert!(
+                end_after < history,
+                "{name}: extend_end_abs_across_wraps crossed into active screen (end={end_after}, history={history}) despite !active_top_continues_wrap()"
+            );
+            if end_before >= history {
+                assert!(
+                    t.blocks_generation() > gen_before,
+                    "{name}: breaking active wrap continuation must bump blocks_generation"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn finished_unfolded_block_streaming_wrap_skips_historical_walk_on_writes() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 8,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 2_000,
+            ..Default::default()
+        },
+    );
+    // Finish an unfolded block mid-row with no trailing newline.
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07seed\x1b]133;D;0\x07");
+    assert_eq!(t.blocks.len(), 1);
+    assert!(!t.blocks[0].folded);
+
+    // Push the finished block's anchors deep into scrollback while continuously wrapping its final
+    // logical line across 400 rows.
+    t.advance(&vec![b'a'; 20 * 400]);
+    assert!(
+        t.blocks[0]
+            .end_anchor
+            .as_ref()
+            .is_some_and(|a| a.has_value() && a.active_point().is_none()),
+        "end_anchor must live in scrollback history"
+    );
+    assert!(
+        !t.blocks[0].fully_in_scrollback,
+        "block whose wrap chain still crosses into active screen must stay active"
+    );
+
+    // Subsequent writes extending the same wrapped line must not walk historical rows via
+    // screen_ref, while still bumping blocks_generation and preserving exact reader metadata.
+    let gen_before = t.blocks_generation();
+    let hist_before = t.vt.history();
+    vt::reset_test_screen_ref_probes();
+    for _ in 0..25 {
+        t.advance(&[b'b'; 20]);
+    }
+    assert_eq!(
+        vt::test_screen_ref_probes().0,
+        0,
+        "advance() must not walk historical scrollback rows for a finished block's wrap chain"
+    );
+    assert_eq!(t.vt.history(), hist_before + 25);
+    assert!(
+        t.blocks_generation() > gen_before,
+        "blocks_generation must bump as the active wrap tail grows"
+    );
+    let views = t.command_blocks();
+    assert_eq!(views.len(), 1);
+    let expected_end = t.vt.history() + usize::from(t.vt.cursor().1);
+    assert_eq!(views[0].end_abs_row, expected_end);
+
+    // Ending the wrapped line and scrolling it past active row 0 seals the block in scrollback
+    // without walking history.
+    vt::reset_test_screen_ref_probes();
+    t.advance(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n");
+    assert_eq!(
+        vt::test_screen_ref_probes().0,
+        0,
+        "archiving a finished block once active wrap continuation breaks must not walk history"
+    );
+    assert!(
+        t.blocks[0].fully_in_scrollback,
+        "finished block must archive once active row 0 is no longer a wrap continuation"
+    );
+    let sealed_end = t.command_blocks()[0].end_abs_row;
+    assert_eq!(sealed_end, expected_end);
+}
+
+#[test]
+fn forward_search_early_match_does_not_extend_trailing_wrapped_line_at_chunk_boundary() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 4_000,
+            ..Default::default()
+        },
+    );
+    let mut seed = Vec::with_capacity(2_600 * 24);
+    // Line 0 (screen row 0) matches the forward query immediately.
+    seed.extend_from_slice(b"NEEDLE_HIT\r\n");
+    // Rows 1..2047 are complete non-matching lines.
+    for i in 1..2_047usize {
+        seed.extend_from_slice(format!("r{i:04}\r\n").as_bytes());
+    }
+    // Row 2047 begins a 500-row soft-wrapped logical line spanning rows 2047..=2546, containing
+    // a match across the 2047->2048 boundary and another match on its final row.
+    seed.extend_from_slice(b"0123456789abcdefNEED");
+    seed.extend_from_slice(b"LE_HIT");
+    seed.extend_from_slice(&vec![b'z'; 20 * 498 - 6]);
+    seed.extend_from_slice(b"TAIL_NEEDLE_HIT\r\n");
+    for i in 0..10usize {
+        seed.extend_from_slice(format!("after-{i}\r\n").as_bytes());
+    }
+    t.advance(&seed);
+
+    let r2047 = t.vt.screen_ref(0, 2_047).expect("row 2047");
+    let r2546 = t.vt.screen_ref(0, 2_546).expect("row 2546");
+    assert!(vt::row_wrapped(&r2047), "row 2047 must soft-wrap");
+    assert!(!vt::row_wrapped(&r2546), "row 2546 must terminate the 500-row wrapped line");
+
+    let top = -(t.vt.history() as i32);
+    let bottom = t.rows as i32 - 1;
+    let re = regex::Regex::new("NEEDLE_HIT").unwrap();
+
+    // Stopping on the first match must not fetch any rows past the initial 2048-row chunk
+    // (row index 2047).
+    vt::reset_test_screen_ref_probes();
+    let first_only = find_matches(&t, &re, top, bottom, 1);
+    let (_, max_probed_y) = vt::test_screen_ref_probes();
+    assert_eq!(first_only.len(), 1);
+    assert_eq!(first_only[0].0, Point::new(top, 0));
+    assert!(
+        max_probed_y.is_some_and(|y| y <= 2_047),
+        "early-exit forward search must not extend across row 2047 (max_probed_y={max_probed_y:?})"
+    );
+
+    // Continuing past line 0 lazily extends the trailing 500-row wrapped line and finds both
+    // the boundary-spanning match (2047->2048) and the tail match on row 2546.
+    let all = find_matches(&t, &re, top, bottom, 10);
+    assert_eq!(all.len(), 3, "expected line 0, boundary-spanning, and tail matches: {all:?}");
+    assert_eq!(all[0].0.line, top);
+    assert_eq!(all[1].0.line, top + 2_047);
+    assert_eq!(all[1].1.line, top + 2_048);
+    assert_eq!(all[2].0.line, top + 2_546);
+}
+
+#[test]
+fn grid_fallback_preserves_escaped_trailing_space_and_allows_late_633e() {
+    // 1. No 633;E: grid fallback keeps escaped trailing space in lens_command_line.
+    let mut t = term(80, 10);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07rg foo\\ \x1b]133;C\x07\r\nout\r\n\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot");
+    assert_eq!(snap.command_line.as_deref(), Some("rg foo\\ "));
+    let blocks = t.command_blocks();
+    assert_eq!(blocks[0].command, "rg foo\\");
+
+    // 2. Late 633;E after 133;C overrides grid-derived lens_command_line.
+    let mut t2 = term(80, 10);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07rg bar\\\x1b]133;C\x07\x1b]633;E;rg bar\\ \x07\r\nout\r\n\x1b]133;D;0\x07",
+    );
+    let snap2 = t2
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot with late 633;E");
+    assert_eq!(snap2.command_line.as_deref(), Some("rg bar\\ "));
+}
+
+#[test]
+fn tab_boundaries_stay_aligned_across_wrap_and_rejoin_resize() {
+    let mut t = term(26, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    // Wraps across two rows at width 26 with tabs on both physical rows.
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Widen so the wrapped logical line rejoins onto a single row before OSC 133;D.
+    t.resize(PaneSize {
+        cols: 80,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    t.advance(b"\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot");
+    let line = snap.lines.first().expect("gh pr list line");
+    assert_eq!(
+        line.tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "text={:?}",
+        line.text
+    );
+
+    // Overwriting one tab cell suppresses partial tab_fields for that logical line.
+    let mut t2 = term(80, 10);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"1\t2\t3\rXXXX\r\n\x1b]133;D;0\x07");
+    let snap2 = t2
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot 2");
+    assert!(
+        snap2.lines[0].tab_fields.is_empty(),
+        "overwritten tab must drop partial tab_fields: {:?}",
+        snap2.lines[0]
+    );
+}
+
+#[test]
+fn tab_span_crossing_soft_wrap_after_narrowing_stays_valid() {
+    let mut t = term(80, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    // "#42" occupies cols 0..3; tab expands to cols 3..8 (width 5).
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Narrow to width 6 so the first tab splits across rows: cols 3..6 on row 0, cols 0..2 on row 1.
+    t.resize(PaneSize {
+        cols: 6,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let blocks = t.command_blocks();
+    let running_id = blocks[0].id;
+    let narrowed_lines = t
+        .block_lens_lines(running_id, 4096)
+        .expect("narrowed lens lines");
+    let narrowed_line = narrowed_lines.first().expect("narrowed gh pr list line");
+    assert_eq!(
+        narrowed_line.tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "narrowed text={:?}",
+        narrowed_line.text
+    );
+
+    // Widen back to 80 and finish: tab_fields must remain intact and pins must be released after.
+    t.resize(PaneSize {
+        cols: 80,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    t.advance(b"\x1b]133;D;0\x07");
+    let snap = t
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            TermEvent::CommandLensReady(s) => Some(*s),
+            _ => None,
+        })
+        .expect("lens snapshot after widen");
+    assert_eq!(
+        snap.lines[0].tab_fields,
+        vec!["#42", "Add lenses", "feat/cmd", "OPEN"],
+        "widened text={:?}",
+        snap.lines[0].text
+    );
+    assert_eq!(t.block_tab_span_count(running_id), 0);
+}
+
+#[test]
+fn tab_boundaries_suppress_overwritten_wrapped_tab_cells() {
+    let mut t = term(80, 12);
+    t.set_lens_capture_enabled(true);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t.advance(b"#42\tAdd lenses\tfeat/cmd\tOPEN\r\n");
+    // Narrow so the first tab crosses rows (cols 3..6 on row 0, cols 0..2 on row 1).
+    t.resize(PaneSize {
+        cols: 6,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    });
+    let running_id = t.command_blocks()[0].id;
+    let cont_row = t
+        .screen_text()
+        .lines()
+        .position(|l| l.starts_with("#42"))
+        .expect("wrapped row")
+        + 1;
+    t.advance(format!("\x1b[{};1HX", cont_row + 1).as_bytes());
+    let lines = t.block_lens_lines(running_id, 4096).expect("lens lines");
+    assert!(
+        lines[0].tab_fields.is_empty(),
+        "overwritten wrapped tab must suppress tab_fields: {:?}",
+        lines[0].tab_fields
+    );
+}
+
+#[test]
+fn finished_blocks_release_tab_span_pins_across_all_paths() {
+    // 1. With lens capture enabled, OSC 133;D extracts snapshot then drops pins.
+    let mut t1 = term(80, 12);
+    t1.set_lens_capture_enabled(true);
+    t1.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t1.advance(b"a\tb\tc\r\n");
+    let id1 = t1.command_blocks()[0].id;
+    assert!(t1.block_tab_span_count(id1) > 0, "running block tracks tabs");
+    t1.advance(b"\x1b]133;D;0\x07");
+    assert_eq!(t1.block_tab_span_count(id1), 0, "finished block releases pins");
+
+    // 2. Implicit finalization at OSC 133;A (prompt start) drops pins.
+    let mut t2 = term(80, 12);
+    t2.set_lens_capture_enabled(true);
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t2.advance(b"a\tb\tc\r\n");
+    let id2 = t2.command_blocks()[0].id;
+    assert!(t2.block_tab_span_count(id2) > 0);
+    t2.advance(b"\x1b]133;A\x07$ ");
+    assert_eq!(t2.block_tab_span_count(id2), 0, "prompt-start finalize releases pins");
+
+    // 3. Implicit finalization at OSC 133;C (command start) drops pins.
+    let mut t3 = term(80, 12);
+    t3.set_lens_capture_enabled(true);
+    t3.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t3.advance(b"a\tb\tc\r\n");
+    let id3 = t3.command_blocks()[0].id;
+    assert!(t3.block_tab_span_count(id3) > 0);
+    t3.advance(b"\x1b]133;C\x07");
+    assert_eq!(t3.block_tab_span_count(id3), 0, "command-start finalize releases pins");
+
+    // 4. Entering alt-screen clears pins on the running block immediately.
+    let mut t4 = term(80, 12);
+    t4.set_lens_capture_enabled(true);
+    t4.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;gh pr list\x07\r\n\x1b]133;C\x07");
+    t4.advance(b"a\tb\tc\r\n");
+    let id4 = t4.command_blocks()[0].id;
+    assert!(t4.block_tab_span_count(id4) > 0);
+    t4.advance(b"\x1b[?1049h");
+    assert_eq!(t4.block_tab_span_count(id4), 0, "alt-screen entry releases pins");
+}
+
+#[test]
+fn share_attach_snapshot_redacts_active_command_label() {
+    use base64::Engine;
+    let secret = "SECRET_TOKEN_XYZ_987";
+    let cmd = format!("curl --token {secret}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+
+    let mut src = term(80, 12);
+    src.advance(
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07running\r\n")
+            .as_bytes(),
+    );
+    let src_id = src.command_blocks()[0].id;
+
+    let (owner_bytes, share_bytes) = src
+        .capture_attach_snapshot()
+        .serialize_for_targets(proto::codec::MAX_ATTACH_BYTES, true, true);
+    let owner_bytes = owner_bytes.expect("owner snapshot");
+    let share_bytes = share_bytes.expect("share snapshot");
+
+    let owner_str = String::from_utf8_lossy(&owner_bytes);
+    let share_str = String::from_utf8_lossy(&share_bytes);
+    assert!(owner_str.contains(&encoded), "owner retains encoded command line");
+    assert!(!share_str.contains(&encoded), "share must omit encoded command line");
+    assert!(!share_str.contains(secret), "share must omit raw secret");
+
+    let mut owner_dst = term(80, 12);
+    owner_dst.replay(&owner_bytes);
+    let owner_blk = &owner_dst.command_blocks()[0];
+    assert_eq!(owner_blk.id, src_id);
+    assert_eq!(owner_blk.command, cmd);
+
+    let mut share_dst = term(80, 12);
+    share_dst.replay(&share_bytes);
+    let share_blk = &share_dst.command_blocks()[0];
+    assert_eq!(share_blk.id, src_id, "share preserves block identity");
+    assert!(share_blk.command.is_empty(), "share has no command label");
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn share_attach_snapshot_with_flow_card_redacts_active_command_label() {
+    use base64::Engine;
+    let secret = "FLOW_CARD_SECRET_771";
+    let cmd = format!("curl --token {secret}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&cmd);
+    let card_json =
+        br#"{"v":1,"id":"c1","title":"Build","icon":"hammer.fill","nodes":[{"kind":"text","text":"passed"}]}"#;
+
+    let mut src = term(80, 12);
+    let mut stream = b"before\r\n".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(
+        format!("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;{cmd}\x07\r\n\x1b]133;C\x07running\r\n")
+            .as_bytes(),
+    );
+    src.advance(&stream);
+    assert_eq!(src.flow_cards().len(), 1, "source pane retains flow card");
+    let src_id = src.command_blocks()[0].id;
+
+    let (owner_bytes, share_bytes) = src
+        .capture_attach_snapshot()
+        .serialize_for_targets(proto::codec::MAX_ATTACH_BYTES, true, true);
+    let owner_bytes = owner_bytes.expect("owner snapshot");
+    let share_bytes = share_bytes.expect("share snapshot");
+
+    let owner_str = String::from_utf8_lossy(&owner_bytes);
+    let share_str = String::from_utf8_lossy(&share_bytes);
+    assert!(owner_str.contains(&encoded), "owner retains encoded command line");
+    assert!(owner_str.contains("thurm;flow"), "owner retains flow card frame");
+    assert!(!share_str.contains(&encoded), "share must omit encoded command line");
+    assert!(!share_str.contains(secret), "share must omit raw secret");
+    assert!(share_str.contains("thurm;flow"), "share retains flow card frame");
+
+    let mut share_dst = term(80, 12);
+    share_dst.replay(&share_bytes);
+    assert_eq!(share_dst.flow_cards().len(), 1, "replayed share preserves flow card");
+    let share_blk = &share_dst.command_blocks()[0];
+    assert_eq!(share_blk.id, src_id, "share preserves block identity");
+    assert!(share_blk.command.is_empty(), "share has no command label");
+}
+
+#[test]
+fn attach_mid_command_after_output_start_evicted_retains_surviving_output() {
+    let mut src = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 100,
+            ..Default::default()
+        },
+    );
+    src.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;seq 1 20\x07\r\n\x1b]133;C\x07");
+    for i in 1..=20 {
+        src.advance(format!("line-{i:02}\r\n").as_bytes());
+    }
+    let replay = src.capture_attach_snapshot().serialize();
+
+    // Smaller-scrollback client only retains the tail of the running command's output.
+    let mut dst = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        EngineConfig {
+            scrollback: 4,
+            ..Default::default()
+        },
+    );
+    dst.replay(&replay);
+    // Finish at column 0 after a newline.
+    dst.advance(b"\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let out = dst.block_output_text(blocks[0].id, 4096).unwrap_or_default();
+    assert!(out.contains("line-20"), "surviving output lost: {out:?}");
+}
+
+#[test]
+fn attach_mid_command_preserves_display_command_label_and_safe_encoding() {
+    let mut src = term(80, 12);
+    // Include `;` (escaped as `\x3b` per OSC 633;E) and trailing escaped space: display command
+    // strips trailing space, and lens_command_line must NOT leak through block_active.
+    src.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]633;E;echo a\\x3b printf x\\\\ \x07\r\n\x1b]133;C\x07running\r\n",
+    );
+    let replay = src.capture_attach_snapshot().serialize();
+
+    let mut dst = term(80, 12);
+    dst.replay(&replay);
+    assert!(
+        dst.blocks.back().unwrap().lens_command_line.is_none(),
+        "block_active must not transmit lens_command_line"
+    );
+    dst.advance(b"\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].command, "echo a; printf x\\");
+}
+
+#[test]
+fn attach_inline_command_preserves_pre_c_tail_hash_for_right_prompt() {
+    let mut src = term(40, 8);
+    src.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true");
+    // Draw a right prompt on the same row past the cursor, then return cursor to after `true`.
+    src.advance(b"\x1b[1;35HRIGHT\x1b[1;7H\x1b]133;C\x07");
+    // Snapshot mid-command while inline command is still running on the prompt row.
+    let replay = src.capture_attach_snapshot().serialize();
+
+    let mut dst = term(40, 8);
+    dst.replay(&replay);
+    // Move to next row col 0 without modifying the right prompt tail, then finish.
+    dst.advance(b"\r\n\x1b]133;D;0\x07");
+    let blocks = dst.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let out = dst.block_output_text(blocks[0].id, 4096).unwrap_or_default();
+    assert!(
+        out.is_empty(),
+        "untouched right prompt must not be treated as output after attach: {out:?}"
+    );
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_anchor_forward_alt_screen_eviction_and_validation() {
+    let cfg = EngineConfig {
+        kitty_graphics: false, // Flow cards must work even with kitty graphics off.
+        scrollback: 20,
+        ..EngineConfig::default()
+    };
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        cfg,
+    );
+
+    let card_spec = thurm_proto::ext::FlowCardSpec {
+        v: thurm_proto::ext::FLOW_APC_VERSION,
+        id: Some("c1".into()),
+        title: Some("Build".into()),
+        icon: Some("hammer.fill".into()),
+        nodes: vec![thurm_proto::ext::WidgetNode::Text {
+            text: "passed".into(),
+            tone: thurm_proto::ext::BadgeTone::Neutral,
+            style: thurm_proto::ext::TextStyle::Body,
+            multiline: false,
+        }],
+    };
+    let card_json =
+        br#"{"v":1,"id":"c1","title":"Build","icon":"hammer.fill","nodes":[{"kind":"text","text":"passed"}]}"#;
+    let (_, _, canonical_bytes) =
+        thurm_proto::ext::parse_and_validate_flow_card(card_json).unwrap();
+    let canonical_frame = crate::flow::encode_flow_apc_frame(&canonical_bytes);
+    let mut expected_fwd = b"line0\r\n".to_vec();
+    expected_fwd.extend_from_slice(&canonical_frame);
+    expected_fwd.extend_from_slice(b"line1\r\n");
+
+    let mut stream = b"line0\r\n".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(b"line1\r\n");
+    let fwd = t.advance_forward(&stream);
+
+    // No PTY echo, no VT grid pollution.
+    let evs = t.drain_events();
+    assert!(!evs.iter().any(|e| matches!(e, TermEvent::PtyWrite(_))));
+    let screen = t.screen_text();
+    assert!(screen.contains("line0"));
+    assert!(screen.contains("line1"));
+    assert!(!screen.contains("thurm;flow"));
+    assert!(!screen.contains("passed"));
+
+    let cards = t.flow_cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].seq, 1);
+    assert_eq!(cards[0].id.as_deref(), Some(card_spec.id.as_deref().unwrap()));
+    assert_eq!(cards[0].title.as_deref(), Some("Build"));
+    assert_eq!(cards[0].icon.as_deref(), Some("hammer.fill"));
+    assert_eq!(cards[0].abs_row, 1);
+    assert_eq!(cards[0].viewport_row, Some(1));
+    assert_eq!(t.flow_cards_dropped(), 0);
+
+    // Forwarded stream includes the complete canonical flow APC for thurmd -> client replay.
+    assert_eq!(fwd, expected_fwd);
+
+    // Invalid JSON, bad URL, bidi scalar, and oversized payload are silently dropped & counted.
+    let bad_frames: &[&[u8]] = &[
+        b"{not json",
+        br#"{"v":2,"nodes":[{"kind":"text","text":"bad ver"}]}"#,
+        br#"{"v":1,"nodes":[{"kind":"markdown","text":"[x](javascript:alert(1))"}]}"#,
+        "{\"v\":1,\"title\":\"bad\\u202E\",\"nodes\":[{\"kind\":\"text\",\"text\":\"x\"}]}".as_bytes(),
+    ];
+    let mut dropped_fwd = Vec::new();
+    for bad in bad_frames {
+        dropped_fwd.extend_from_slice(&t.advance_forward(&encode_flow_apc_frame(bad)));
+    }
+    let mut huge = b"\x1b_thurm;flow;".to_vec();
+    huge.extend(std::iter::repeat_n(b'a', crate::flow::FLOW_MAX_APC_BYTES + 128));
+    huge.extend_from_slice(b"\x1b\\");
+    dropped_fwd.extend_from_slice(&t.advance_forward(&huge));
+    assert_eq!(t.flow_cards().len(), 1);
+    assert_eq!(t.flow_cards_dropped(), 5);
+    assert!(!dropped_fwd.windows(b"\x1b_thurm;flow;".len()).any(|w| w == b"\x1b_thurm;flow;"));
+
+    // Alternate screen ignores incoming flow cards and hides primary ones until exit.
+    let gen_before_alt = t.flow_generation();
+    t.advance(b"\x1b[?1049h");
+    assert!(t.flow_cards().is_empty());
+    assert!(t.flow_generation() > gen_before_alt);
+    t.advance(&encode_flow_apc_frame(card_json));
+    assert_eq!(t.flow_cards_dropped(), 6);
+    t.advance(b"\x1b[?1049l");
+    assert_eq!(t.flow_cards().len(), 1);
+
+    // Clear scrollback (ED 3) clears flow cards.
+    t.advance(b"\x1b[3J");
+    assert!(t.flow_cards().is_empty());
+
+    // RIS (ESC c) clears flow cards.
+    t.advance(&encode_flow_apc_frame(card_json));
+    assert_eq!(t.flow_cards().len(), 1);
+    t.advance(b"\x1bc");
+    assert!(t.flow_cards().is_empty());
+
+    // Per-pane cap evicts oldest cards past FLOW_MAX_CARDS.
+    for i in 0..(FLOW_MAX_CARDS + 5) {
+        let j = format!(r#"{{"v":1,"id":"c{i}","nodes":[{{"kind":"text","text":"n{i}"}}]}}"#);
+        t.advance(&encode_flow_apc_frame(j.as_bytes()));
+    }
+    let capped = t.flow_cards();
+    assert_eq!(capped.len(), FLOW_MAX_CARDS);
+    assert_eq!(capped.first().unwrap().id.as_deref(), Some("c5"));
+    assert_eq!(capped.last().unwrap().id.as_deref(), Some("c68"));
+
+    // Scrolling past scrollback limit evicts old anchored cards.
+    t.clear_scrollback();
+    assert!(t.flow_cards().is_empty());
+    t.advance(&encode_flow_apc_frame(card_json));
+    assert_eq!(t.flow_cards().len(), 1);
+    let filler = "x".repeat(70);
+    for i in 0..1000 {
+        t.advance(format!("scroll-{i}-{filler}\r\n").as_bytes());
+    }
+    assert!(t.flow_cards().is_empty());
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_round_trip_unicode_escape_and_track_layout_generation() {
+    let make_term = || {
+        Terminal::new(
+            PaneSize {
+                cols: 60,
+                rows: 6,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback: 100,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let mut daemon = make_term();
+    let mut client = make_term();
+
+    // Emit a flow card using \u2713 (UTF-8 ✓ contains byte 0x9c!).
+    let card_json = br#"{"v":1,"id":"u1","title":"Check \u2713","nodes":[{"kind":"text","text":"done \u2713"}]}"#;
+    let mut stream = b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(b"out1\r\nout2\r\nout3\r\n\x1b]133;D;0\x07");
+
+    let fwd = daemon.advance_forward(&stream);
+    client.advance(&fwd);
+
+    // Client grid must remain empty of APC JSON / checkmark leak, and card arrives intact.
+    let client_screen = client.screen_text();
+    assert!(!client_screen.contains("thurm;flow"));
+    assert!(!client_screen.contains("done"));
+    assert!(!client_screen.contains('✓'));
+    let client_cards = client.flow_cards();
+    assert_eq!(client_cards.len(), 1);
+    assert_eq!(client_cards[0].id.as_deref(), Some("u1"));
+    assert_eq!(client_cards[0].title.as_deref(), Some("Check ✓"));
+    assert!(client_cards[0].nodes_json.contains('✓'));
+
+    // Output scrolling bumps flow_generation without bumping blocks_generation for flow-only changes.
+    let fg0 = client.flow_generation();
+    let bg0 = client.blocks_generation();
+    let pure_flow = encode_flow_apc_frame(
+        br#"{"v":1,"id":"u2","nodes":[{"kind":"text","text":"second"}]}"#,
+    );
+    client.advance(&pure_flow);
+    assert!(client.flow_generation() > fg0);
+    assert_eq!(client.blocks_generation(), bg0);
+
+    let fg1 = client.flow_generation();
+    client.advance(b"line\r\nline\r\nline\r\nline\r\n");
+    assert!(client.flow_generation() > fg1, "output scroll must bump flow_generation");
+
+    // resize() bumps flow_generation.
+    let fg2 = client.flow_generation();
+    client.resize(PaneSize {
+        cols: 40,
+        rows: 4,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    assert!(client.flow_generation() > fg2, "resize must bump flow_generation");
+
+    // scroll(Top/Bottom) bumps flow_generation.
+    let fg3 = client.flow_generation();
+    client.scroll(ScrollCmd::Top);
+    assert!(client.flow_generation() > fg3, "scroll Top must bump flow_generation");
+    let fg4 = client.flow_generation();
+    client.scroll(ScrollCmd::Bottom);
+    assert!(client.flow_generation() > fg4, "scroll Bottom must bump flow_generation");
+
+    // apply_block_fold() hides anchored cards inside folded span and restores them on unfold.
+    let block_id = client.command_blocks()[0].id;
+    let fg5 = client.flow_generation();
+    assert_eq!(client.apply_block_fold(block_id, true), Some(true));
+    assert!(client.flow_generation() > fg5, "apply_block_fold must bump flow_generation");
+    let folded_cards = client.flow_cards();
+    let u1_folded = folded_cards.iter().find(|c| c.id.as_deref() == Some("u1")).unwrap();
+    assert_eq!(u1_folded.viewport_row, None, "card inside folded output must be hidden");
+    assert_eq!(client.apply_block_fold(block_id, false), Some(false));
+    let unfolded_cards = client.flow_cards();
+    let u1_unfolded = unfolded_cards.iter().find(|c| c.id.as_deref() == Some("u1")).unwrap();
+    assert!(u1_unfolded.viewport_row.is_some(), "card must reappear after unfolding");
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_ordered_clear_alt_ed3_scroll_isolation_reflow_attach_and_parking() {
+    let make_term = |cols: u16, rows: u16, scrollback: usize| {
+        Terminal::new(
+            PaneSize {
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let card_frame = |id: &str, text: &str| {
+        let j = format!(r#"{{"v":1,"id":"{id}","nodes":[{{"kind":"text","text":"{text}"}}]}}"#);
+        encode_flow_apc_frame(j.as_bytes())
+    };
+
+    // 1. ED 3 / RIS followed by a card produces identical results in one read vs split reads.
+    for seq in [&b"\x1b[3J"[..], &b"\x1bc"[..]] {
+        let mut one = make_term(60, 8, 100);
+        let mut split = make_term(60, 8, 100);
+        one.advance(&card_frame("old", "old"));
+        split.advance(&card_frame("old", "old"));
+        let mut combined = seq.to_vec();
+        combined.extend_from_slice(&card_frame("new", "new"));
+        one.advance(&combined);
+        split.advance(seq);
+        split.advance(&card_frame("new", "new"));
+        assert_eq!(one.flow_cards().len(), 1);
+        assert_eq!(one.flow_cards()[0].id.as_deref(), Some("new"));
+        assert_eq!(split.flow_cards().len(), 1);
+        assert_eq!(split.flow_cards()[0].id.as_deref(), Some("new"));
+    }
+
+    // 2. ED 3 on the alternate screen preserves primary flow cards.
+    let mut alt = make_term(60, 8, 100);
+    alt.advance(&card_frame("p1", "primary"));
+    alt.advance(b"\x1b[?1049h\x1b[3J\x1b[?1049l");
+    assert_eq!(alt.flow_cards().len(), 1);
+    assert_eq!(alt.flow_cards()[0].id.as_deref(), Some("p1"));
+
+    // 3. Scrolling a flow-only pane bumps flow_generation without bumping blocks_generation.
+    let mut flow_only = make_term(60, 4, 100);
+    flow_only.advance(&card_frame("f1", "hello"));
+    for i in 0..8 {
+        flow_only.advance(format!("line {i}\r\n").as_bytes());
+    }
+    let fg_before = flow_only.flow_generation();
+    let bg_before = flow_only.blocks_generation();
+    flow_only.scroll(ScrollCmd::Top);
+    assert!(flow_only.flow_generation() > fg_before);
+    assert_eq!(flow_only.blocks_generation(), bg_before);
+    flow_only.scroll(ScrollCmd::Bottom);
+    assert_eq!(flow_only.blocks_generation(), bg_before);
+
+    // 4. Width-only reflow keeps the same card seq attached to its text marker at the new row.
+    let mut reflow = make_term(40, 8, 100);
+    reflow.advance(b"123456789012345678901234567890\r\n"); // wraps when narrowed to 20 cols
+    reflow.advance(b"ANCHOR");
+    reflow.advance(&card_frame("r1", "reflowed"));
+    let before = reflow.flow_cards();
+    assert_eq!(before.len(), 1);
+    let seq_id = before[0].seq;
+    let find_marker_row = |term: &Terminal, marker: &str| {
+        let total = term.total_rows();
+        let hist = term.vt.history() as i32;
+        (0..total).find(|&abs| {
+            let line = abs as i32 - hist;
+            let row = term.read_row(line);
+            row.cells.iter().map(|c| c.ch).collect::<String>().contains(marker)
+        })
+    };
+    assert_eq!(before[0].abs_row, find_marker_row(&reflow, "ANCHOR").unwrap());
+    reflow.resize(PaneSize {
+        cols: 20,
+        rows: 8,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    let after = reflow.flow_cards();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].seq, seq_id);
+    assert_eq!(after[0].abs_row, find_marker_row(&reflow, "ANCHOR").unwrap());
+    assert!(after[0].abs_row > before[0].abs_row);
+
+    // 5. Full attach snapshot preserves primary flow cards (even when captured on alt screen).
+    let mut src = make_term(60, 6, 100);
+    src.advance(b"row0\r\nrow1");
+    src.advance(&card_frame("a1", "attached"));
+    src.advance(b"\r\nrow2\r\n\x1b[?1049halt");
+    let snap = src.capture_attach_snapshot().serialize();
+    let mut dst = make_term(60, 6, 100);
+    dst.replay(&snap);
+    assert!(dst.is_alt_screen());
+    dst.advance(b"\x1b[?1049l");
+    let dst_cards = dst.flow_cards();
+    assert_eq!(dst_cards.len(), 1);
+    assert_eq!(dst_cards[0].id.as_deref(), Some("a1"));
+    assert_eq!(dst_cards[0].abs_row, 1);
+
+    // 6. Parking preserves both parked-history cards and cards emitted while parked.
+    let mut park = make_term(60, 4, 100);
+    park.advance(b"hist0\r\nhist1");
+    park.advance(&card_frame("parked", "in-history"));
+    for i in 0..8 {
+        park.advance(format!("\r\nscroll{i}").as_bytes());
+    }
+    let saved = park
+        .capture_scrollback_snapshot(1)
+        .expect("should capture")
+        .serialize();
+    park.discard_scrollback();
+    park.advance(&card_frame("live", "while-parked"));
+    assert_eq!(park.flow_cards().len(), 1);
+    assert_eq!(park.flow_cards()[0].id.as_deref(), Some("live"));
+    park.restore_scrollback(&saved).unwrap();
+    let parked_cards = park.flow_cards();
+    let ids: Vec<Option<&str>> = parked_cards.iter().map(|c| c.id.as_deref()).collect();
+    assert!(ids.contains(&Some("parked")), "missing parked card in {ids:?}");
+    assert!(ids.contains(&Some("live")), "missing while-parked card in {ids:?}");
+
+    // 7. Alt-screen ED 3 preserves flow cards AND does not set scrollback_cleared (protecting
+    // parked primary scrollback/cards in the daemon).
+    let mut alt_clear = make_term(60, 8, 100);
+    alt_clear.advance(&card_frame("keep-park", "primary"));
+    let _ = alt_clear.take_scrollback_cleared();
+    alt_clear.advance(b"\x1b[?1049h\x1b[3J");
+    assert!(!alt_clear.take_scrollback_cleared());
+    alt_clear.advance(b"\x1b[?1049l");
+    assert_eq!(alt_clear.flow_cards().len(), 1);
+    assert_eq!(alt_clear.flow_cards()[0].id.as_deref(), Some("keep-park"));
+
+    // 8. AttachSnapshot::serialize_with_max_bytes drops whole excess cards while keeping text
+    // snapshot intact, and fits at the exact boundary (preferring newest cards).
+    let mut budget_t = make_term(60, 8, 100);
+    budget_t.advance(b"hello\r\n");
+    budget_t.advance(&card_frame("old", "first"));
+    budget_t.advance(b"\r\n");
+    budget_t.advance(&card_frame("new", "second"));
+    let base_len = budget_t.capture_attach_snapshot().serialize_with_max_bytes(0).len();
+    let one_card_len = {
+        let mut s = make_term(60, 8, 100);
+        s.advance(b"hello\r\n");
+        s.advance(&card_frame("new", "second"));
+        s.capture_attach_snapshot().serialize().len()
+    };
+    let tight = budget_t
+        .capture_attach_snapshot()
+        .serialize_with_max_bytes(base_len);
+    assert_eq!(tight.len(), base_len);
+    let mut tight_dst = make_term(60, 8, 100);
+    tight_dst.replay(&tight);
+    assert!(tight_dst.screen_text().contains("hello"));
+    assert!(tight_dst.flow_cards().is_empty());
+
+    let fits_one = budget_t
+        .capture_attach_snapshot()
+        .serialize_with_max_bytes(one_card_len + 64);
+    assert!(fits_one.len() <= one_card_len + 64);
+    let mut one_dst = make_term(60, 8, 100);
+    one_dst.replay(&fits_one);
+    assert_eq!(one_dst.flow_cards().len(), 1);
+    assert_eq!(one_dst.flow_cards()[0].id.as_deref(), Some("new"));
+
+    // 9. Wide-character wrap boundary round-trip keeps exact anchor rows across AttachSnapshot
+    // and ScrollbackSnapshot.
+    let mut wide = make_term(3, 6, 100);
+    wide.advance(b"ab");
+    wide.advance(&card_frame("w0", "row0"));
+    wide.advance("界".as_bytes());
+    wide.advance(&card_frame("w1", "row1"));
+    wide.advance("界".as_bytes());
+    wide.advance(&card_frame("w2", "row2"));
+    let wide_expected: Vec<(Option<String>, usize)> = wide
+        .flow_cards()
+        .into_iter()
+        .map(|c| (c.id, c.abs_row))
+        .collect();
+    assert_eq!(wide_expected.len(), 3);
+    let wide_snap = wide.capture_attach_snapshot().serialize();
+    let mut wide_dst = make_term(3, 6, 100);
+    wide_dst.replay(&wide_snap);
+    let wide_actual: Vec<(Option<String>, usize)> = wide_dst
+        .flow_cards()
+        .into_iter()
+        .map(|c| (c.id, c.abs_row))
+        .collect();
+    assert_eq!(wide_actual, wide_expected);
+
+    // Push into scrollback and verify ScrollbackSnapshot wide wrap round-trip too.
+    for i in 0..8 {
+        wide.advance(format!("\r\n{i}").as_bytes());
+    }
+    let wide_sb = wide
+        .capture_scrollback_snapshot(1)
+        .expect("should capture wide scrollback")
+        .serialize();
+    wide.discard_scrollback();
+    wide.restore_scrollback(&wide_sb).unwrap();
+    let restored_ids: Vec<(Option<String>, usize)> = wide
+        .flow_cards()
+        .into_iter()
+        .map(|c| (c.id, c.abs_row))
+        .collect();
+    assert_eq!(restored_ids, wide_expected);
+
+    // 10. Reverse-row emission order is preserved across AttachSnapshot and cap eviction.
+    let mut rev = make_term(60, 8, 100);
+    rev.advance(b"\x1b[5;1H");
+    rev.advance(&card_frame("first-emitted", "older"));
+    rev.advance(b"\x1b[2;1H");
+    rev.advance(&card_frame("second-emitted", "newer"));
+    let rev_snap = rev.capture_attach_snapshot().serialize();
+    let mut rev_dst = make_term(60, 8, 100);
+    rev_dst.replay(&rev_snap);
+    let rev_cards = rev_dst.flow_cards();
+    assert_eq!(rev_cards.len(), 2);
+    assert_eq!(rev_cards[0].id.as_deref(), Some("first-emitted"));
+    assert_eq!(rev_cards[0].abs_row, 4);
+    assert_eq!(rev_cards[1].id.as_deref(), Some("second-emitted"));
+    assert_eq!(rev_cards[1].abs_row, 1);
+    assert!(rev_cards[0].seq < rev_cards[1].seq);
+
+    // 11. Zero-net-history page prune invalidates surviving history card positions and bumps
+    // flow_generation.
+    let make_prune_flow_term = || {
+        Terminal::new(
+            PaneSize {
+                cols: 200,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            EngineConfig {
+                scrollback: 1,
+                ..Default::default()
+            },
+        )
+    };
+    let walk_to_page1 = |term: &mut Terminal| -> usize {
+        let page0_node = term.vt.screen_ref(0, 0).expect("page 0 ref").node;
+        for i in 0..500 {
+            let cur_y = term.vt.history() + term.vt.cursor().1 as usize;
+            if term
+                .vt
+                .screen_ref(0, cur_y as u32)
+                .is_some_and(|r| r.node != page0_node)
+            {
+                return cur_y;
+            }
+            term.advance(format!("warm-{i}\r\n").as_bytes());
+        }
+        panic!("expected output to spill onto a second Ghostty page");
+    };
+    let mut probe = make_prune_flow_term();
+    let page0_rows = walk_to_page1(&mut probe);
+    probe.advance(&card_frame("keep", "survivor"));
+    let mut steps_before_prune = None;
+    for i in 0..1_200 {
+        let prev_hist = probe.vt.history();
+        probe.advance(format!("tick-{i}\r\n").as_bytes());
+        if probe.vt.history() <= prev_hist {
+            steps_before_prune = Some(i);
+            break;
+        }
+    }
+    let steps_before_prune = steps_before_prune.expect("expected page 0 prune");
+    let mut pt = make_prune_flow_term();
+    assert_eq!(walk_to_page1(&mut pt), page0_rows);
+    pt.advance(&card_frame("keep", "survivor"));
+    for i in 0..steps_before_prune {
+        pt.advance(format!("tick-{i}\r\n").as_bytes());
+    }
+    let prev_hist = pt.vt.history();
+    let prev_fg = pt.flow_generation();
+    let prev_row = pt.flow_cards()[0].abs_row;
+    let mut batch = String::new();
+    for i in 0..page0_rows {
+        batch.push_str(&format!("batch-{i}\r\n"));
+    }
+    pt.advance(batch.as_bytes());
+    assert_eq!(pt.vt.history(), prev_hist);
+    let now_cards = pt.flow_cards();
+    assert_eq!(now_cards.len(), 1);
+    assert_eq!(now_cards[0].id.as_deref(), Some("keep"));
+    assert!(now_cards[0].abs_row < prev_row, "surviving card must shift up on page prune");
+    assert_ne!(pt.flow_generation(), prev_fg, "flow_generation must bump on page prune");
+
+    // 12. Persistent scrollback keeps a card-only pane and a card on a blank row below text.
+    let mut card_only = make_term(60, 6, 100);
+    card_only.advance(&card_frame("only", "card-only"));
+    let only_sb = card_only
+        .capture_persistent_scrollback_snapshot()
+        .expect("card-only pane must persist")
+        .serialize();
+    let mut only_dst = make_term(60, 6, 100);
+    only_dst.restore_scrollback(&only_sb).unwrap();
+    assert_eq!(only_dst.flow_cards().len(), 1);
+    assert_eq!(only_dst.flow_cards()[0].id.as_deref(), Some("only"));
+
+    let mut blank_row_card = make_term(60, 6, 100);
+    blank_row_card.advance(b"top\r\n\r\n\r\n");
+    blank_row_card.advance(&card_frame("below", "blank-row"));
+    let blank_sb = blank_row_card
+        .capture_persistent_scrollback_snapshot()
+        .expect("blank-row card must persist")
+        .serialize();
+    let mut blank_dst = make_term(60, 6, 100);
+    blank_dst.restore_scrollback(&blank_sb).unwrap();
+    assert_eq!(blank_dst.flow_cards().len(), 1);
+    assert_eq!(blank_dst.flow_cards()[0].id.as_deref(), Some("below"));
+    assert_eq!(blank_dst.flow_cards()[0].abs_row, 3);
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_round3_ed3_wrap_join_split_sgr_prune_ordinals_and_alt_head_pin() {
+    let make_term = |cols: u16, rows: u16, scrollback: usize| {
+        Terminal::new(
+            PaneSize {
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let card_frame = |id: &str, text: &str| {
+        let json = format!(r#"{{"v":1,"id":"{id}","nodes":[{{"kind":"text","text":"{text}"}}]}}"#);
+        crate::flow::encode_flow_apc_frame(json.as_bytes())
+    };
+
+    // 1. ED 3 with trailing semicolon (`CSI 3;J`) erases Ghostty history AND clears cards.
+    let mut ed3 = make_term(40, 4, 50);
+    for i in 0..8 {
+        ed3.advance(format!("hist-{i}\r\n").as_bytes());
+    }
+    ed3.advance(&card_frame("c-ed3", "gone"));
+    assert!(ed3.vt.history() > 0);
+    assert_eq!(ed3.flow_cards().len(), 1);
+    let _ = ed3.take_scrollback_cleared();
+    ed3.advance(b"\x1b[3;J");
+    assert_eq!(ed3.vt.history(), 0, "CSI 3;J must erase Ghostty history");
+    assert!(ed3.take_scrollback_cleared(), "CSI 3;J must report scrollback cleared");
+    assert!(ed3.flow_cards().is_empty(), "CSI 3;J must clear primary flow cards");
+
+    // 2. Truncated ED parameter before `;0` does NOT erase history or clear cards.
+    let mut ed_trunc = make_term(40, 4, 50);
+    for i in 0..8 {
+        ed_trunc.advance(format!("hist-{i}\r\n").as_bytes());
+    }
+    ed_trunc.advance(&card_frame("c-trunc", "keep"));
+    let hist_before = ed_trunc.vt.history();
+    let _ = ed_trunc.take_scrollback_cleared();
+    ed_trunc.advance(b"\x1b[0000000000000003;0J");
+    assert_eq!(ed_trunc.vt.history(), hist_before);
+    assert!(!ed_trunc.take_scrollback_cleared());
+    assert_eq!(ed_trunc.flow_cards().len(), 1);
+
+    // 3. Intact soft-wrap join (full-width row) and wide-char leading-spacer join anchor a
+    //    live-row-0 card on the continuation row where live text actually materializes.
+    let mut wrap_full = make_term(10, 4, 50);
+    wrap_full.advance(b"0123456789abcdefghij");
+    wrap_full.advance(b"\r\nnext1\r\nnext2\r\nnext3\r\nnext4");
+    // Construct parked (row 0 = "0123456789" wrapped) + live (row 0 = "abcdefghij" with card).
+    let mut parked_src = make_term(10, 4, 50);
+    parked_src.advance(b"0123456789");
+    parked_src.advance(b"abcdefghij\r\nl2\r\nl3\r\nl4\r\nl5");
+    let parked_snap = parked_src.capture_scrollback_snapshot(1).unwrap().serialize();
+    let mut live_full = make_term(10, 4, 50);
+    live_full.advance(b"abcdefghij");
+    live_full.advance(&card_frame("wrap-live", "after-wrap"));
+    live_full.advance(b"\r\nl2\r\nl3");
+    live_full.scrollback_join_intact = true;
+    live_full.restore_scrollback(&parked_snap).unwrap();
+    let wf_cards = live_full.flow_cards();
+    assert_eq!(wf_cards.len(), 1);
+    let wf_text = live_full.export_lines(-(live_full.vt.history() as i32), live_full.rows as i32 - 1, false);
+    assert!(
+        wf_text[wf_cards[0].abs_row].0.contains("abcdefghij"),
+        "expected card row {} to contain continuation text; rows={wf_text:?}",
+        wf_cards[0].abs_row
+    );
+
+    // Wide-char leading-spacer join: 9 ASCII + wide char at col 9 wraps to next row.
+    let mut wide_src = make_term(10, 4, 50);
+    wide_src.advance("012345678漢字\r\nw2\r\nw3\r\nw4\r\nw5".as_bytes());
+    let wide_parked = wide_src.capture_scrollback_snapshot(1).unwrap().serialize();
+    let mut wide_live = make_term(10, 4, 50);
+    wide_live.advance("漢字".as_bytes());
+    wide_live.advance(&card_frame("wide-live", "after-spacer"));
+    wide_live.advance(b"\r\nw2\r\nw3");
+    wide_live.scrollback_join_intact = true;
+    wide_live.restore_scrollback(&wide_parked).unwrap();
+    let wl_cards = wide_live.flow_cards();
+    assert_eq!(wl_cards.len(), 1);
+    let wl_text = wide_live.export_lines(-(wide_live.vt.history() as i32), wide_live.rows as i32 - 1, false);
+    assert!(
+        wl_text[wl_cards[0].abs_row].0.contains('漢'),
+        "expected card row {} to contain wide continuation; rows={wl_text:?}",
+        wl_cards[0].abs_row
+    );
+
+    // 4. Split SGR across alternate-screen attach carry + live output stays intact when snapshot
+    //    contains a retained primary card.
+    let mut alt_src = make_term(40, 6, 50);
+    alt_src.advance(b"prim-row\r\n");
+    alt_src.advance(&card_frame("prim-card", "kept"));
+    alt_src.advance(b"\x1b[?1049halt-top");
+    let mut attach_bytes = alt_src.capture_attach_snapshot().serialize();
+    attach_bytes.extend_from_slice(b"\x1b[38;2;255;0;");
+    let mut alt_dst = make_term(40, 6, 50);
+    alt_dst.replay(&attach_bytes);
+    alt_dst.advance(b"128mRED");
+    let screen = alt_dst.screen_text();
+    assert!(screen.contains("RED"), "expected RED on screen, got {screen:?}");
+    assert!(
+        !screen.contains("128m"),
+        "split SGR must not leak literal 128m onto screen: {screen:?}"
+    );
+    alt_dst.advance(b"\x1b[?1049l");
+    assert_eq!(alt_dst.flow_cards().len(), 1);
+    assert_eq!(alt_dst.flow_cards()[0].id.as_deref(), Some("prim-card"));
+
+    // 5. Smaller receiver scrollback prunes evicted cards and maps surviving cards to exact rows
+    //    rather than clamping to the last row.
+    let mut big_src = make_term(200, 4, 10_000);
+    for i in 0..800 {
+        big_src.advance(format!("L{i:03}").as_bytes());
+        if i == 2 {
+            big_src.advance(&card_frame("evicted", "old"));
+        } else if i == 785 {
+            big_src.advance(&card_frame("kept785", "mid"));
+        }
+        if i + 1 < 800 {
+            big_src.advance(b"\r\n");
+        }
+    }
+    let big_snap = big_src.capture_attach_snapshot().serialize();
+    let mut small_dst = make_term(200, 4, 1);
+    small_dst.replay(&big_snap);
+    assert!(
+        small_dst.vt.history() < big_src.vt.history(),
+        "test setup must trigger Ghostty page pruning ({} vs {})",
+        small_dst.vt.history(),
+        big_src.vt.history()
+    );
+    let kept = small_dst.flow_cards();
+    assert!(
+        kept.iter().all(|c| c.id.as_deref() != Some("evicted")),
+        "evicted card must be dropped, got {kept:?}"
+    );
+    let kept785 = kept
+        .iter()
+        .find(|c| c.id.as_deref() == Some("kept785"))
+        .expect("surviving card must remain");
+    let small_lines = small_dst.export_lines(-(small_dst.vt.history() as i32), small_dst.rows as i32 - 1, false);
+    assert!(
+        small_lines[kept785.abs_row].0.contains("L785"),
+        "kept785 row {} should contain L785; got {:?}",
+        kept785.abs_row,
+        small_lines[kept785.abs_row].0
+    );
+
+    // 6. Autosave merge at FLOW_MAX_CARDS using replay_preserving_flow_seq keeps the newest live
+    //    card when all parked ordinals are > 1.
+    let mut cap_src = make_term(40, 4, 200);
+    // Emit 2 throwaway cards so surviving parked cards start at seq >= 3.
+    cap_src.advance(&card_frame("drop1", "d1"));
+    cap_src.advance(&card_frame("drop2", "d2"));
+    for i in 0..FLOW_MAX_CARDS {
+        cap_src.advance(format!("p{i}\r\n").as_bytes());
+        cap_src.advance(&card_frame(&format!("parked-{i}"), "p"));
+    }
+    cap_src.advance(b"live0\r\n");
+    cap_src.advance(&card_frame("newest-live", "nl"));
+    cap_src.advance(b"\r\nlive1\r\nlive2");
+    let parked_cap = cap_src.capture_scrollback_snapshot(1).unwrap().serialize();
+    let live_cap_snap = {
+        // Capture only the live portion (last 4 rows) with the newest card's original ordinal.
+        let mut t = make_term(40, 4, 200);
+        let mut live_snap = cap_src.capture_attach_snapshot();
+        let h = cap_src.vt.history();
+        live_snap.primary_rows.drain(..h);
+        live_snap.flow_cards.retain(|c| c.row >= h);
+        for c in &mut live_snap.flow_cards {
+            c.row -= h;
+        }
+        let bytes = live_snap.serialize();
+        t.replay_preserving_flow_seq(&bytes);
+        t
+    };
+    let mut merged = live_cap_snap;
+    merged.restore_scrollback(&parked_cap).unwrap();
+    let merged_cards = merged.flow_cards();
+    assert_eq!(merged_cards.len(), FLOW_MAX_CARDS);
+    assert!(
+        merged_cards.iter().any(|c| c.id.as_deref() == Some("newest-live")),
+        "newest live card must survive autosave merge at cap"
+    );
+
+    // 7. Replay ending on alternate screen still captures the primary scrollback head pin so
+    //    returning to primary and pruning a page at equal net history bumps flow_generation.
+    let mut prune_src = make_term(200, 4, 1);
+    let page0_node = prune_src.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    let mut page0_rows = 0usize;
+    for i in 0..500 {
+        let cur_y = prune_src.vt.history() + prune_src.vt.cursor().1 as usize;
+        if prune_src
+            .vt
+            .screen_ref(0, cur_y as u32)
+            .is_some_and(|r| r.node != page0_node)
+        {
+            page0_rows = cur_y;
+            break;
+        }
+        prune_src.advance(format!("warm-{i}\r\n").as_bytes());
+    }
+    assert!(page0_rows > 0, "expected page 1 spill");
+    prune_src.advance(&card_frame("alt-pin", "pinned"));
+    prune_src.advance(b"\x1b[?1049halt");
+    let alt_prune_snap = prune_src.capture_attach_snapshot().serialize();
+    let mut prune_dst = make_term(200, 4, 1);
+    prune_dst.replay(&alt_prune_snap);
+    assert!(
+        prune_dst.flow_scrollback_top_pin.is_some(),
+        "primary head pin must be captured before returning to alternate screen"
+    );
+    prune_dst.advance(b"\x1b[?1049l");
+    // Step right up to the page-0 prune boundary, then trigger a zero-net-history batch prune.
+    let mut saw_prune_bump = false;
+    for i in 0..1_500 {
+        let prev_hist = prune_dst.vt.history();
+        let prev_fg = prune_dst.flow_generation();
+        prune_dst.advance(format!("tick-{i}\r\n").as_bytes());
+        if prune_dst.vt.history() <= prev_hist {
+            assert_ne!(
+                prune_dst.flow_generation(),
+                prev_fg,
+                "flow_generation must bump when page prunes after exiting alt screen"
+            );
+            saw_prune_bump = true;
+            break;
+        }
+    }
+    assert!(saw_prune_bump, "expected page prune after exiting alt screen");
+}
+
+#[cfg(feature = "flow-cards")]
+#[test]
+fn flow_cards_round4_blank_wrap_and_prune_before_cap() {
+    let make_term = |cols: u16, rows: u16, scrollback: usize| {
+        Terminal::new(
+            PaneSize {
+                cols,
+                rows,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_graphics: false,
+                scrollback,
+                ..EngineConfig::default()
+            },
+        )
+    };
+    let card_frame = |id: &str, text: &str| {
+        let json = format!(r#"{{"v":1,"id":"{id}","nodes":[{{"kind":"text","text":"{text}"}}]}}"#);
+        crate::flow::encode_flow_apc_frame(json.as_bytes())
+    };
+
+    // 1. Blank soft-wrap continuation row preserves row-0 and row-1 card anchors across attach.
+    let mut wrap_src = make_term(4, 2, 10);
+    wrap_src.advance(b"ABCD");
+    wrap_src.advance(&card_frame("row0", "on-abcd"));
+    wrap_src.advance(b" ");
+    wrap_src.advance(&card_frame("row1", "on-blank-cont"));
+    assert_eq!(wrap_src.vt.history(), 0);
+    let src_cards = wrap_src.flow_cards();
+    assert_eq!(src_cards.len(), 2);
+    assert_eq!(src_cards[0].abs_row, 0);
+    assert_eq!(src_cards[1].abs_row, 1);
+
+    let snap = wrap_src.capture_attach_snapshot().serialize();
+    let mut wrap_dst = make_term(4, 2, 10);
+    wrap_dst.replay(&snap);
+    let dst_cards = wrap_dst.flow_cards();
+    assert_eq!(dst_cards.len(), 2, "both cards must survive blank soft-wrap continuation");
+    let row0 = dst_cards.iter().find(|c| c.id.as_deref() == Some("row0")).unwrap();
+    let row1 = dst_cards.iter().find(|c| c.id.as_deref() == Some("row1")).unwrap();
+    assert_eq!(row0.abs_row, 0, "row0 card must stay on row 0");
+    assert_eq!(row1.abs_row, 1, "row1 card must stay on blank continuation row 1");
+
+    // Build a parked snapshot with `surv` (seq 1) on page 1, `newer-pruned` (seq 2) on page 0,
+    // and the remaining FLOW_MAX_CARDS - 2 cards on page 1.
+    let mut parked = make_term(200, 4, 1);
+    let page0_node = parked.vt.screen_ref(0, 0).expect("page 0 ref").node;
+    let mut boundary_row = 0usize;
+    for i in 0..500 {
+        let cur_y = parked.vt.history() + parked.vt.cursor().1 as usize;
+        if parked
+            .vt
+            .screen_ref(0, cur_y as u32)
+            .is_some_and(|r| r.node != page0_node)
+        {
+            boundary_row = cur_y;
+            break;
+        }
+        parked.advance(format!("p{i}\r\n").as_bytes());
+    }
+    assert!(boundary_row > 0, "expected page 0 -> page 1 boundary");
+    let cur_y = parked.vt.history() + parked.vt.cursor().1 as usize;
+    assert_eq!(cur_y, boundary_row);
+    // Emit `surv` (seq 1) on page 1 first, then move up to page 0 and emit `newer-pruned` (seq 2).
+    parked.advance(b"surv-marker");
+    parked.advance(&card_frame("surv", "keep-me"));
+    parked.advance(b"\x1b[A");
+    assert_eq!(
+        parked
+            .vt
+            .screen_ref(0, (parked.vt.history() + parked.vt.cursor().1 as usize) as u32)
+            .unwrap()
+            .node,
+        page0_node,
+        "cursor after CUU must sit on page 0"
+    );
+    parked.advance(&card_frame("newer-pruned", "will-be-pruned"));
+    // Return to page 1 and emit the remaining FLOW_MAX_CARDS - 2 parked cards (seq 3..=64).
+    parked.advance(b"\x1b[B\r\n");
+    for i in 2..FLOW_MAX_CARDS {
+        parked.advance(&card_frame(&format!("pk-{i}"), "pk"));
+    }
+    parked.advance(b"after-park\r\n");
+    // Advance enough lines so all 64 cards live inside `capture_scrollback_snapshot` (above the
+    // active 4-row screen) without pruning page 0 yet.
+    for i in 0..4 {
+        parked.advance(format!("pad-{i}\r\n").as_bytes());
+    }
+    assert_eq!(parked.flow_cards().len(), FLOW_MAX_CARDS);
+    assert!(
+        parked.flow_cards().iter().any(|c| c.id.as_deref() == Some("newer-pruned")),
+        "newer-pruned must still be present before live restore prunes page 0"
+    );
+    let parked_bytes = parked.capture_scrollback_snapshot(1).unwrap().serialize();
+
+    // Probe the exact line count after `parked_bytes` that prunes page 0 (`newer-pruned`) while
+    // keeping page 1 (`surv` and `pk-2..pk-63`).
+    let mut probe = make_term(200, 4, 1);
+    probe.restore_scrollback(&parked_bytes).unwrap();
+    let mut live_lines = None;
+    for i in 1..1_500 {
+        probe.advance(format!("probe-{i}\r\n").as_bytes());
+        let cards = probe.flow_cards();
+        if cards.iter().all(|c| c.id.as_deref() != Some("newer-pruned")) {
+            live_lines = Some(i + 2);
+            break;
+        }
+    }
+    let live_lines = live_lines.expect("expected live growth to prune page 0");
+
+    // Build a live terminal of exactly that length plus 1 live card (`live-new`), so total
+    // pre-reconciliation cards = FLOW_MAX_CARDS + 1 and only `newer-pruned` is invalid.
+    let mut live = make_term(200, 4, 1);
+    for i in 0..live_lines {
+        live.advance(format!("live-{i}\r\n").as_bytes());
+    }
+    live.advance(&card_frame("live-new", "newest"));
+    live.advance(b"\r\nlive-end");
+    live.restore_scrollback(&parked_bytes).unwrap();
+
+    let merged = live.flow_cards();
+    assert!(
+        merged.iter().all(|c| c.id.as_deref() != Some("newer-pruned")),
+        "newer-pruned must be pruned after restore"
+    );
+    assert!(
+        merged.iter().any(|c| c.id.as_deref() == Some("surv")),
+        "surv (older seq on surviving page 1) must not be evicted by pruned seq 2; got {} cards",
+        merged.len()
+    );
+    assert!(
+        merged.iter().any(|c| c.id.as_deref() == Some("live-new")),
+        "live-new must survive restore merge"
+    );
+    assert_eq!(merged.len(), FLOW_MAX_CARDS);
+}
+
+#[cfg(not(feature = "flow-cards"))]
+#[test]
+fn flow_cards_disabled_strips_apc_without_leaking_or_forwarding() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            kitty_graphics: false,
+            scrollback: 20,
+            ..EngineConfig::default()
+        },
+    );
+    let card_json = br#"{"v":1,"nodes":[{"kind":"text","text":"secret"}]}"#;
+    let mut stream = b"before\r\n".to_vec();
+    stream.extend_from_slice(&crate::flow::encode_flow_apc_frame(card_json));
+    stream.extend_from_slice(b"after\r\n");
+    let fwd = t.advance_forward(&stream);
+    let screen = t.screen_text();
+    assert!(screen.contains("before"));
+    assert!(screen.contains("after"));
+    assert!(!screen.contains("thurm;flow"));
+    assert!(!screen.contains("secret"));
+    assert!(!fwd.windows(b"\x1b_thurm;flow;".len()).any(|w| w == b"\x1b_thurm;flow;"));
+    assert!(t.flow_cards().is_empty());
+    assert_eq!(t.flow_generation(), 0);
+    assert_eq!(t.flow_cards_dropped(), 1);
 }

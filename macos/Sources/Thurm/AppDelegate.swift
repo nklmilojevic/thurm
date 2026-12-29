@@ -2,9 +2,19 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    /// URLs and files that arrive before the session is up (a cold launch).
+    /// URLs, Finder folders, and Handoff payload that arrive before the session is up (a cold launch).
     private var sessionStarted = false
+    var isSessionReadyOverride: (() -> Bool)?
     private var pendingExternalURLs: [URL] = []
+    private(set) var pendingFinderOpens: [(directory: String, newWindow: Bool)] = []
+    private(set) var pendingHandoffPayload: HandoffPayload?
+
+    private var isAutomationSessionReady: Bool {
+        if let override = isSessionReadyOverride {
+            return override()
+        }
+        return sessionStarted && SessionManager.shared.sessionReady
+    }
 
     // MARK: Lifecycle
 
@@ -38,16 +48,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         FontShaper.settings = { (SessionManager.shared.config, SessionManager.shared.effectiveFontSize) }
         FontShaper.registerBundledFonts()
+        DisplayAccessibilityObserver.shared.start()
         Integrations.shared.migrateLaunchAgentIfNeeded()
         Notifications.shared.setup()
         SecureInput.shared.restoreUserPreference()
+        HandoffCoordinator.shared.warmLocalHostNames()
+        NSApp.servicesProvider = FinderServicesProvider.shared
+        FinderServicesProvider.shared.isSessionReady = { [weak self] in
+            self?.isAutomationSessionReady ?? SessionManager.shared.sessionReady
+        }
+        FinderServicesProvider.shared.enqueueColdLaunchOpen = { [weak self] directories, newWindow in
+            self?.enqueuePendingFinderDirectories(directories, newWindow: newWindow)
+        }
         // Queued URLs run once the session is restored; a failed start never restores them.
         SessionManager.shared.onSessionReady = { [weak self] in
             DispatchQueue.main.async { self?.sessionDidBecomeReady() }
         }
         SessionManager.shared.start()
+        MenuBarController.shared.applyConfig(SessionManager.shared.config)
         Updater.shared.start()
         NSApp.activate()
+    }
+
+    func enqueuePendingFinderDirectories(_ directories: [String], newWindow: Bool) {
+        let cap = AutomationValidation.maxFinderBatchSize
+        guard pendingFinderOpens.count < cap else { return }
+        var seen = Set(pendingFinderOpens.map(\.directory))
+        var openedFirstInBatch = false
+        for dir in directories {
+            guard pendingFinderOpens.count < cap else { break }
+            guard seen.insert(dir).inserted else { continue }
+            let useNewWindow = newWindow && !openedFirstInBatch && pendingFinderOpens.isEmpty
+            openedFirstInBatch = true
+            pendingFinderOpens.append((dir, useNewWindow))
+        }
+    }
+
+    @discardableResult
+    func enqueuePendingHandoff(_ activity: NSUserActivity) -> Bool {
+        guard let payload = HandoffPayload.decode(from: activity) else { return false }
+        pendingHandoffPayload = payload
+        return true
+    }
+
+    func drainPendingAutomationQueues(
+        bridge: AutomationBridge = .shared,
+        handoff: HandoffCoordinator = .shared
+    ) {
+        let pendingFolders = pendingFinderOpens
+        pendingFinderOpens = []
+        for (idx, item) in pendingFolders.enumerated() {
+            _ = try? bridge.openTerminal(
+                directory: item.directory,
+                host: localHost,
+                newWindow: item.newWindow,
+                activate: idx == pendingFolders.count - 1
+            )
+        }
+
+        if let payload = pendingHandoffPayload {
+            pendingHandoffPayload = nil
+            _ = handoff.continuePayload(payload)
+        }
     }
 
     private func sessionDidBecomeReady() {
@@ -55,6 +117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let pending = pendingExternalURLs
         pendingExternalURLs = []
         pending.forEach(openExternal)
+
+        drainPendingAutomationQueues()
+        HandoffCoordinator.shared.refreshFromSession()
     }
 
     /// `thurm://` URLs, and files or folders from Finder (Open With, a Dock drop, `open -a Thurm`).
@@ -144,11 +209,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Updater.shared.stopBackgroundWork()
+        HandoffCoordinator.shared.invalidate()
+        DiagnosticsWindowController.shared.stopTimersForTermination()
         SecureInput.shared.releaseAll()
+        BrowserManager.shared.cancelAllExtRequests()
+        for id in Array(BrowserManager.shared.controllers.keys) {
+            BrowserManager.shared.closeSurface(id: id)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        SessionManager.shared.config.quitAfterLastWindow
+        let cfg = SessionManager.shared.config
+        return cfg.quitAfterLastWindow && cfg.appIconVisibility != .menuBarOnly
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -160,10 +233,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         SessionManager.shared.appDidBecomeActive()
+        HandoffCoordinator.shared.refreshFromSession()
     }
 
     func applicationDidResignActive(_ notification: Notification) {
         SessionManager.shared.appDidResignActive()
+        HandoffCoordinator.shared.resignActive()
+    }
+
+    // MARK: Scripting & Continuity Handoff
+
+    func application(_ sender: NSApplication, delegateHandlesKey key: String) -> Bool {
+        ScriptingBridgeHandler.handlesKey(key)
+    }
+
+    func application(_ application: NSApplication, willContinueUserActivityWithType userActivityType: String) -> Bool {
+        HandoffCoordinator.canContinueActivityType(userActivityType)
+    }
+
+    func application(
+        _ application: NSApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        guard HandoffCoordinator.canContinueActivityType(userActivity.activityType) else {
+            return false
+        }
+        guard isAutomationSessionReady else {
+            return enqueuePendingHandoff(userActivity)
+        }
+        return HandoffCoordinator.shared.handleIncoming(userActivity)
+    }
+
+    func application(
+        _ application: NSApplication,
+        didFailToContinueUserActivityWithType userActivityType: String,
+        error: any Error
+    ) {
+        tlog("handoff continue failed (\(userActivityType)): \(error.localizedDescription)")
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
@@ -171,11 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "New Tab", action: #selector(newTab(_:)), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "New Workspace", action: #selector(newWorkspace(_:)), keyEquivalent: ""))
-        for item in menu.items { item.target = self }
-        return menu
+        MenuBarController.shared.buildDockMenu()
     }
 
     /// Opens a file or folder, or runs a `thurm://` route. Invalid input does nothing.
@@ -203,6 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             SettingsWindow.shared.show()
         case .workspace(let name):
             session.showWorkspace(named: name)
+        case .session(let target):
+            session.openSessionLinkWhenReady(target)
         }
     }
 
@@ -212,22 +317,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.newTab(from: SessionManager.shared.currentController)
     }
 
+    @objc func closeCurrent(_ sender: Any?) {
+        closeWindowOrPane(NSApp.keyWindow ?? NSApp.mainWindow, sender: sender)
+    }
+
+    func closeWindowOrPane(_ window: NSWindow?, sender: Any? = nil) {
+        guard let window else { return }
+        if let terminal = window.windowController as? TerminalWindowController {
+            terminal.closePane(sender)
+        } else if window.styleMask.contains(.closable) {
+            window.performClose(sender)
+        }
+    }
+
+    func validateCloseCurrent(_ menuItem: NSMenuItem, for window: NSWindow?) -> Bool {
+        guard let window else {
+            menuItem.title = "Close Window"
+            return false
+        }
+        if let terminal = window.windowController as? TerminalWindowController {
+            menuItem.title = "Close Pane"
+            return !terminal.isClosed
+        }
+        menuItem.title = "Close Window"
+        return window.styleMask.contains(.closable)
+    }
+
+    @objc func undoClose(_ sender: Any?) {
+        SessionManager.shared.undoClose()
+    }
+
     @objc func openConfig(_ sender: Any?) {
         SessionManager.shared.openConfigFile()
     }
 
     @objc func showSettings(_ sender: Any?) {
         SettingsWindow.shared.show()
+        MenuBarController.shared.activateAppForWindowFocus()
+    }
+
+    @objc func showDiagnostics(_ sender: Any?) {
+        DiagnosticsWindowController.shared.show()
+    }
+
+    @objc func copyDebugInfo(_ sender: Any?) {
+        _ = DebugInfoExporter.copyDebugInfo()
+        SessionManager.shared.currentController?.content.focusedView?.showToast(
+            "Copied sanitized debug info", duration: 2.5)
     }
 
     @objc func reloadConfig(_ sender: Any?) {
         SessionManager.shared.reloadConfig(notifyDaemon: true)
     }
 
-    /// A Commands menu item: the `[[commands]]` entry it names.
+    /// A Commands menu item: the `[[commands]]` or plugin action it names.
     @objc func runUserCommand(_ sender: NSMenuItem) {
         if let entry = sender.representedObject as? [String: String], let name = entry["name"] {
-            SessionManager.shared.runUserCommand(name, args: entry["args"])
+            SessionManager.shared.runUserCommand(name, args: entry["args"], host: entry["host"])
         } else if let name = sender.representedObject as? String {
             SessionManager.shared.runUserCommand(name)
         }
@@ -239,6 +385,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func forwardPort(_ sender: Any?) {
         SessionManager.shared.showForwardPortPicker()
+    }
+
+    @objc func closePortForward(_ sender: Any?) {
+        SessionManager.shared.showClosePortForwardPicker()
     }
 
     @objc func showProcesses(_ sender: Any?) {
@@ -282,8 +432,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.toggleSidebarUsage(.codex)
     }
 
+    @objc func toggleSidebarUsageAgy(_ sender: Any?) {
+        SessionManager.shared.toggleSidebarUsage(.agy)
+    }
+
     @objc func newWorkspace(_ sender: Any?) {
         SessionManager.shared.newWorkspace()
+    }
+
+    @objc func newAgentTask(_ sender: Any?) {
+        NewTaskSheetPresenter.shared.present(mode: .single)
+    }
+
+    @objc func compareAgentsInArena(_ sender: Any?) {
+        NewTaskSheetPresenter.shared.present(mode: .compare)
     }
 
     @objc func switchWorkspace(_ sender: Any?) {
@@ -306,6 +468,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.showAgentPicker()
     }
 
+    @objc func showAgentAttentionInbox(_ sender: Any?) {
+        SessionManager.shared.showAgentAttentionInbox()
+    }
+
+    @objc func peekNextWaitingAgent(_ sender: Any?) {
+        BringToMiddleCoordinator.shared.peekNextWaiting(from: SessionManager.shared.currentRegularController)
+    }
+
     @objc func renameWorkspace(_ sender: Any?) {
         if let ws = SessionManager.shared.currentWorkspace { SessionManager.shared.renameWorkspace(ws) }
     }
@@ -317,6 +487,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// Cmd+B: collapse or expand the vertical tab sidebar of the front window.
     @objc func toggleTabSidebar(_ sender: Any?) {
         SessionManager.shared.currentController?.tabSplit?.toggleSidebarAnimated()
+    }
+
+    /// Cmd+Option+B: collapse or expand the right-side todo inspector drawer of the front window.
+    @objc func toggleTodoInspector(_ sender: Any?) {
+        SessionManager.shared.currentController?.toggleTodoInspector(sender)
+    }
+
+    /// Cmd+Option+G: collapse or expand the right-side git diff inspector drawer of the front window.
+    @objc func toggleDiffInspector(_ sender: Any?) {
+        SessionManager.shared.currentController?.toggleDiffInspector(sender)
     }
 
     @objc func toggleQuickTerminal(_ sender: Any?) {
@@ -343,9 +523,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.resetFontSize()
     }
 
+    @objc func newBrowserPreview(_ sender: Any?) {
+        SessionManager.shared.showNewBrowserPreviewPicker(in: SessionManager.shared.currentController)
+    }
+
     // MARK: NSMenuItemValidation
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(closeCurrent(_:)) {
+            return validateCloseCurrent(menuItem, for: NSApp.keyWindow ?? NSApp.mainWindow)
+        }
+        if menuItem.action == #selector(undoClose(_:)) {
+            return SessionManager.shared.canAttemptUndoClose
+        }
         if menuItem.action == #selector(toggleSecureInput(_:)) {
             menuItem.state = SecureInput.shared.globalEnabled ? .on : .off
         }
@@ -367,6 +557,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return false
             }
             menuItem.title = split.sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar"
+        }
+        if menuItem.action == #selector(toggleTodoInspector(_:)) {
+            guard let ctrl = SessionManager.shared.currentController, !ctrl.isQuick else {
+                menuItem.title = "Show Todo Inspector"
+                return false
+            }
+            menuItem.title = (ctrl.isInspectorOpen && ctrl.inspectorMode == .tasks)
+                ? "Hide Todo Inspector"
+                : "Show Todo Inspector"
+        }
+        if menuItem.action == #selector(toggleDiffInspector(_:)) {
+            guard let ctrl = SessionManager.shared.currentController, !ctrl.isQuick else {
+                menuItem.title = "Show Diff Inspector"
+                return false
+            }
+            menuItem.title = (ctrl.isInspectorOpen && ctrl.inspectorMode == .diff)
+                ? "Hide Diff Inspector"
+                : "Show Diff Inspector"
         }
         if menuItem.action == #selector(toggleSidebarTabs(_:)) {
             menuItem.state = SessionManager.shared.config.sidebarTabs ? .on : .off
@@ -392,10 +600,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return config.sidebarTabs && !overridden
         }
         let usage: [Selector: UsageProvider] = [#selector(toggleSidebarUsageClaude(_:)): .claude,
-                                                #selector(toggleSidebarUsageCodex(_:)): .codex]
+                                                #selector(toggleSidebarUsageCodex(_:)): .codex,
+                                                #selector(toggleSidebarUsageAgy(_:)): .agy]
         if let action = menuItem.action, let provider = usage[action] {
             menuItem.state = SessionManager.shared.config.sidebarUsage.contains(provider) ? .on : .off
             return SessionManager.shared.config.sidebarTabs
+        }
+        if menuItem.action == #selector(newBrowserPreview(_:)) {
+            return SessionManager.shared.currentController?.isQuick != true
         }
         return true
     }

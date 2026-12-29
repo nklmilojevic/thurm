@@ -30,11 +30,31 @@ final class QuickTerminalWindow: NSPanel {
             makeKeyAndOrderFront(nil)
             return
         }
+        if event.type == .keyDown {
+            if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
+                return
+            }
+            if BringToMiddleCoordinator.shared.shouldRecordTyping(for: event, in: self) {
+                BringToMiddleCoordinator.shared.recordUserTyping()
+            }
+        }
         super.sendEvent(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+        if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .performKeyEquivalent) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           !(firstResponder is NSText || firstResponder is NSTextField || firstResponder is NSTextView),
+           MainMenu.commandKeyFallback(event) {
+            return
+        }
+        super.keyDown(with: event)
     }
 
     /// There is no close button, which makes AppKit's performClose beep: Close Tab (⌘⇧W).
@@ -67,6 +87,18 @@ final class QuickTerminalWindow: NSPanel {
         layer.cornerCurve = .continuous
         layer.masksToBounds = true
         invalidateShadow()
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(toggleFullScreen(_:)),
+             #selector(mergeAllWindows(_:)),
+             #selector(moveTabToNewWindow(_:)),
+             #selector(performMiniaturize(_:)):
+            return false
+        default:
+            return super.validateUserInterfaceItem(item)
+        }
     }
 
     override func toggleFullScreen(_ sender: Any?) {}
@@ -114,6 +146,16 @@ final class QuickTerminal {
     /// The hotkey: hide when it has focus, else bring it (back) in front.
     func toggle() {
         if isShown, NSApp.isActive, controller?.window?.isKeyWindow == true {
+            hide(restoreFocus: true)
+        } else {
+            show()
+        }
+    }
+
+    /// Invoked from a Dock or Menu Bar menu item (menu tracking drops `isKeyWindow`, so toggle
+    /// strictly on visibility).
+    func toggleFromMenu() {
+        if isShown {
             hide(restoreFocus: true)
         } else {
             show()

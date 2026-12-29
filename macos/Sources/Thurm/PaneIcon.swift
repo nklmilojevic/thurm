@@ -48,31 +48,53 @@ enum PaneIcon: Equatable, Sendable {
                 .withSymbolConfiguration(config) ?? NSImage()
         }
         image.isTemplate = true
-        Self.cache[key] = image
+        Self.storeCached(image, forKey: key)
         return image
+    }
+
+    /// The fill and glyph colors of this icon's tile. When `themed` is on, neutral terminal and
+    /// process tiles (the shell, unrecognized processes, and programs without an explicit brand
+    /// `color`) adopt the theme's `iconTile` fill and `contentPrimary` ink.
+    @MainActor
+    func tileColors(chrome: ChromePalette, themed: Bool) -> (fill: NSColor, ink: NSColor) {
+        switch self {
+        case .claude: return (NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1), .white)
+        case .codex: return (.white, .black)
+        case .pi: return (NSColor(srgbRed: 0.14, green: 0.58, blue: 0.53, alpha: 1), .white)
+        case .agy: return (NSColor(srgbRed: 0.18, green: 0.45, blue: 0.92, alpha: 1), .white)
+        case .opencode: return (NSColor(srgbRed: 0.13, green: 0.15, blue: 0.19, alpha: 1), .white)
+        case .agent: return (NSColor(srgbRed: 0.35, green: 0.38, blue: 0.9, alpha: 1), .white)
+        case .program(let p?):
+            if let color = p.color {
+                return (colorFromRGB(color),
+                        p.ink.map { colorFromRGB($0) } ?? NSColor(white: 0.88, alpha: 1))
+            }
+            if themed {
+                return (chrome.iconTile, p.ink.map { colorFromRGB($0) } ?? chrome.contentPrimary)
+            }
+            return (NSColor(white: 0.11, alpha: 1),
+                    p.ink.map { colorFromRGB($0) } ?? NSColor(white: 0.88, alpha: 1))
+        case .shell, .program(nil):
+            if themed {
+                return (chrome.iconTile, chrome.contentPrimary)
+            }
+            return (NSColor(white: 0.11, alpha: 1),
+                    NSColor(srgbRed: 0.35, green: 0.85, blue: 0.4, alpha: 1))
+        }
     }
 
     /// A rounded tile with the glyph on it, for sidebar rows.
     @MainActor
-    func tile(size: CGFloat) -> NSImage {
-        let key = "tile-\(self)-\(size)"
+    func tile(size: CGFloat, chrome: ChromePalette? = nil, themed: Bool? = nil) -> NSImage {
+        let cfg = SessionManager.shared.config
+        let resolvedChrome = chrome ?? cfg.chrome
+        let isThemed = themed ?? cfg.themeIcons
+        let (fill, ink) = tileColors(chrome: resolvedChrome, themed: isThemed)
+        let key = "tile-\(self)-\(size)-\(Self.colorKey(fill))-\(Self.colorKey(ink))"
         if let cached = Self.cache[key] { return cached }
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             let radius = size * 0.26
             let shape = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-            let (fill, ink): (NSColor, NSColor)
-            switch self {
-            case .claude: (fill, ink) = (NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1), .white)
-            case .codex: (fill, ink) = (.white, .black)
-            case .pi: (fill, ink) = (NSColor(srgbRed: 0.14, green: 0.58, blue: 0.53, alpha: 1), .white)
-            case .agy: (fill, ink) = (NSColor(srgbRed: 0.18, green: 0.45, blue: 0.92, alpha: 1), .white)
-            case .opencode: (fill, ink) = (NSColor(srgbRed: 0.13, green: 0.15, blue: 0.19, alpha: 1), .white)
-            case .agent: (fill, ink) = (NSColor(srgbRed: 0.35, green: 0.38, blue: 0.9, alpha: 1), .white)
-            case .program(let p?):
-                (fill, ink) = (p.color.map { colorFromRGB($0) } ?? NSColor(white: 0.11, alpha: 1),
-                               p.ink.map { colorFromRGB($0) } ?? NSColor(white: 0.88, alpha: 1))
-            case .shell, .program: (fill, ink) = (NSColor(white: 0.11, alpha: 1), NSColor(srgbRed: 0.35, green: 0.85, blue: 0.4, alpha: 1))
-            }
             NSGraphicsContext.saveGraphicsState()
             // Clip fill, sheen, and inner bevel to the tile silhouette so nothing bleeds outside
             // the edge onto the selection pill behind it.
@@ -98,7 +120,7 @@ enum PaneIcon: Equatable, Sendable {
             }
             return true
         }
-        Self.cache[key] = image
+        Self.storeCached(image, forKey: key)
         return image
     }
 
@@ -203,6 +225,29 @@ enum PaneIcon: Equatable, Sendable {
 
     @MainActor
     private static var cache: [String: NSImage] = [:]
+    private static let maxCacheEntries = 256
+
+    /// Clears cached rendered glyphs and tiles (called when the config/theme reloads).
+    @MainActor
+    static func invalidateCache() {
+        cache.removeAll()
+    }
+
+    @MainActor
+    private static func storeCached(_ image: NSImage, forKey key: String) {
+        if cache.count >= maxCacheEntries { cache.removeAll(keepingCapacity: true) }
+        cache[key] = image
+    }
+
+    private static func colorKey(_ color: NSColor) -> String {
+        let isP3 = color.colorSpace == .displayP3
+        guard let c = color.usingColorSpace(isP3 ? .displayP3 : .sRGB) else { return color.description }
+        let r = Int((c.redComponent * 1000).rounded())
+        let g = Int((c.greenComponent * 1000).rounded())
+        let b = Int((c.blueComponent * 1000).rounded())
+        let a = Int((c.alphaComponent * 1000).rounded())
+        return "\(isP3 ? "p3" : "srgb"):\(r),\(g),\(b),\(a)"
+    }
 
     /// SF Symbols for the kinds of program in `programs.rs`' `CATEGORIES`.
     private static let categorySymbols: [String: String] = [

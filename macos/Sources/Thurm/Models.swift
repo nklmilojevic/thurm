@@ -83,6 +83,7 @@ enum TermMode {
     static let altScreen: UInt32 = 1 << 12
     static let mouseDrag: UInt32 = 1 << 13
     static let mouseAny: UInt32 = (1 << 3) | (1 << 6) | (1 << 13)
+    static let kittyKeyboardProtocol: UInt32 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22)
 }
 
 enum CursorShapeCode {
@@ -137,8 +138,9 @@ struct Variant {
 
 enum JSON {
     /// Serializes a JSONSerialization-compatible value (use NSNull for `null`).
-    static func encode(_ object: Any) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.fragmentsAllowed]),
+    static func encode(_ object: Any, sorted: Bool = false) -> String {
+        let options: JSONSerialization.WritingOptions = sorted ? [.fragmentsAllowed, .sortedKeys] : .fragmentsAllowed
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: options),
               let text = String(data: data, encoding: .utf8)
         else {
             tlog("could not encode JSON object \(object)")
@@ -204,6 +206,9 @@ enum AgentStatus: String, Sendable {
 
 struct AgentState: Equatable, Sendable {
     var updatedAtMs: UInt64? = nil
+    /// When the current status run began (Unix ms), from `PaneStatus` (`CAP_AGENT_STATUS_SINCE`).
+    /// Nil on older daemons.
+    var statusSinceMs: UInt64? = nil
     var name: String
     var kind: String
     var status: AgentStatus
@@ -228,6 +233,7 @@ extension AgentState {
               let statusName = jsonString(a["status"]),
               let status = AgentStatus(rawValue: statusName) else { return nil }
         self.init(updatedAtMs: Self.activityTimestamp(payload["updated_at_ms"]),
+                  statusSinceMs: Self.activityTimestamp(payload["status_since_ms"]),
                   name: jsonString(a["name"]) ?? "Agent",
                   kind: jsonString(a["kind"]) ?? "",
                   status: status,
@@ -536,6 +542,8 @@ struct PaneInfo: Sendable {
     var id: UInt64
     /// The daemon it came from.
     var host: HostId
+    /// Non-reused per-pane session identifier (`CAP_PANE_UID`), nil on older daemons.
+    var uid: String? = nil
     var title: String
     /// Raw terminal/shell title (OSC 0/2) preserved alongside generated agent topics when the
     /// daemon supports `pane-titles`.
@@ -555,12 +563,17 @@ struct PaneInfo: Sendable {
     var git: GitInfo?
     var programs: [ProgramRecord] = []
 
+    static let singleVariantNames: Set<String> = ["PaneInfo", "PaneActivity", "PaneTitles", "PaneIdentity", "PaneStatus"]
+    static let listVariantNames: Set<String> = ["Panes", "PanesWithActivity", "PanesWithTitles", "PanesWithIdentity", "PanesWithStatus"]
+
     init?(json: Any?, host: HostId = localHost) {
         guard let payload = json as? [String: Any] else { return nil }
         let d = payload["info"] as? [String: Any] ?? payload
         guard let id = jsonUInt64(d["id"]) else { return nil }
         self.id = id
         self.host = host
+        let rawUID = jsonString(payload["uid"]) ?? jsonString(d["uid"])
+        uid = rawUID.flatMap { $0.isEmpty ? nil : $0 }
         title = jsonString(d["title"]) ?? ""
         shellTitle = jsonString(payload["shell_title"]) ?? jsonString(d["shell_title"])
         cwd = jsonString(d["cwd"])
@@ -642,16 +655,335 @@ struct PaneInfo: Sendable {
         "zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "nu", "pwsh", "elvish", "xonsh", "login",
     ]
 
-    /// True when the foreground process is something other than an idle shell.
-    var hasRunningProcess: Bool {
-        guard alive, var name = foregroundName, !name.isEmpty else { return false }
+    /// Strips any leading `"-"` login marker and directory prefix from a foreground process name.
+    static func normalizedExecutableName(_ raw: String?) -> String? {
+        guard var name = raw, !name.isEmpty else { return nil }
         if name.hasPrefix("-") { name.removeFirst() }
         name = (name as NSString).lastPathComponent
+        if name.hasPrefix("-") { name.removeFirst() }
+        return name.isEmpty ? nil : name
+    }
+
+    /// True when the foreground process is something other than an idle shell.
+    var hasRunningProcess: Bool {
+        guard alive, let name = Self.normalizedExecutableName(foregroundName) else { return false }
         return !PaneInfo.shells.contains(name)
     }
 }
 
 // MARK: - Layout (mirrors crates/thurm-proto/src/layout.rs)
+
+struct PluginBlockKey: Hashable, Equatable, Codable, Sendable {
+    var host: HostId?
+    var id: String
+
+    init(host: HostId? = nil, id: String) {
+        self.host = (host == localHost) ? nil : host
+        self.id = id
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawHost = try c.decodeIfPresent(HostId.self, forKey: .host)
+        self.host = (rawHost == localHost) ? nil : rawHost
+        self.id = try c.decode(String.self, forKey: .id)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+}
+
+enum SurfaceKey: Hashable, Equatable, Sendable {
+    case pane(PaneKey)
+    case browser(String)
+    case pluginBlock(PluginBlockKey)
+
+    var paneKey: PaneKey? {
+        if case .pane(let key) = self { return key }
+        return nil
+    }
+
+    var browserID: String? {
+        if case .browser(let id) = self { return id }
+        return nil
+    }
+
+    var pluginBlockKey: PluginBlockKey? {
+        if case .pluginBlock(let key) = self { return key }
+        return nil
+    }
+
+    var pluginBlockID: String? { pluginBlockKey?.id }
+
+    var isBrowser: Bool { browserID != nil }
+    var isPluginBlock: Bool { pluginBlockKey != nil }
+    var isPane: Bool { paneKey != nil }
+}
+
+/// Pure Foundation specification for a full-pane Lua plugin block surface (shared with `thurm-ios`).
+struct PluginBlockSpec: Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var plugin: String
+    var kind: String
+    var title: String
+    var icon: String?
+    var host: HostId?
+    var pane: UInt64?
+
+    init(id: String, plugin: String, kind: String, title: String, icon: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
+        self.id = id
+        self.plugin = plugin
+        self.kind = kind
+        self.title = title
+        self.icon = icon
+        self.host = host
+        self.pane = pane
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+    var key: PluginBlockKey { PluginBlockKey(host: host, id: id) }
+}
+
+/// Mirrors `LayoutNode::Browser` in `crates/thurm-proto/src/layout.rs`.
+struct BrowserSurfaceSpec: Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var url: String
+    var title: String?
+    var host: HostId?
+    var pane: UInt64?
+
+    init(id: String, url: String, title: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.host = host
+        self.pane = pane
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+
+    var pairedPaneKey: PaneKey? {
+        pane.map { PaneKey(effectiveHost, $0) }
+    }
+}
+
+/// Pure Foundation-only URL & ID validator matching `thurm_proto::validate_browser_url` /
+/// `validate_browser_id` (shared with `thurm-ios`).
+enum BrowserURLValidator {
+    static let maxURLBytes = 8192
+    static let maxIDBytes = 64
+
+    static func isValidBrowserID(_ id: String) -> Bool {
+        let utf8 = Array(id.utf8)
+        guard !utf8.isEmpty, utf8.count <= maxIDBytes else { return false }
+        return utf8.allSatisfy { b in
+            (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || (b >= 0x30 && b <= 0x39)
+                || b == 0x5F
+                || b == 0x2D
+        }
+    }
+
+    static func hasUnsafeScalars(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isUnsafeScalar)
+    }
+
+    private static func isUnsafeScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v <= 0x1F || v == 0x7F || (0x80...0x9F).contains(v) {
+            return true
+        }
+        if (0x0600...0x0605).contains(v)
+            || v == 0x061C
+            || (0x200B...0x200F).contains(v)
+            || (0x2028...0x202E).contains(v)
+            || (0x2060...0x206F).contains(v)
+            || v == 0xFEFF {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private static func isIPv4NumericPart(_ part: Substring) -> Bool {
+        if part.hasPrefix("0x") || part.hasPrefix("0X") {
+            let hex = part.dropFirst(2)
+            return !hex.isEmpty && hex.utf8.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+            }
+        }
+        return !part.isEmpty && part.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    }
+
+    private static func isCanonicalIPv4Part(_ part: Substring) -> Bool {
+        guard !part.isEmpty else { return false }
+        if part != "0" && part.hasPrefix("0") { return false }
+        guard part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+              let value = Int(part), (0...255).contains(value) else {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidIPv6Address(_ inner: String) -> Bool {
+        guard !inner.isEmpty, !inner.contains("%") else { return false }
+        let halves = inner.components(separatedBy: "::")
+        guard halves.count <= 2 else { return false }
+
+        func parseSide(_ side: String, allowTrailingIPv4: Bool) -> Int? {
+            if side.isEmpty { return 0 }
+            let parts = side.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.contains(where: \.isEmpty) { return nil }
+            var groups = 0
+            for (idx, part) in parts.enumerated() {
+                if allowTrailingIPv4 && idx == parts.count - 1 && part.contains(".") {
+                    let octets = part.split(separator: ".", omittingEmptySubsequences: false)
+                    guard octets.count == 4 && octets.allSatisfy(isCanonicalIPv4Part) else { return nil }
+                    groups += 2
+                } else {
+                    guard (1...4).contains(part.count),
+                          part.utf8.allSatisfy({ hexNibble($0) != nil }) else { return nil }
+                    groups += 1
+                }
+            }
+            return groups
+        }
+
+        if halves.count == 1 {
+            return parseSide(halves[0], allowTrailingIPv4: true) == 8
+        }
+        guard let left = parseSide(halves[0], allowTrailingIPv4: false),
+              let right = parseSide(halves[1], allowTrailingIPv4: true) else {
+            return false
+        }
+        return left + right < 8
+    }
+
+    private static func validateAuthority(_ authority: String) -> Bool {
+        guard !authority.isEmpty else { return false }
+        if authority.contains("@") || authority.contains("\\") || authority.contains("%") {
+            return false
+        }
+        let host: String
+        let portStr: String?
+        if authority.hasPrefix("[") {
+            guard let closeIdx = authority.firstIndex(of: "]") else { return false }
+            let inner = String(authority[authority.index(after: authority.startIndex)..<closeIdx])
+            guard isValidIPv6Address(inner) else { return false }
+            let rest = authority[authority.index(after: closeIdx)...]
+            if rest.isEmpty {
+                portStr = nil
+            } else {
+                guard rest.hasPrefix(":") else { return false }
+                portStr = String(rest.dropFirst())
+            }
+            host = "[\(inner)]"
+        } else {
+            if authority.contains("[") || authority.contains("]") { return false }
+            if let colon = authority.firstIndex(of: ":") {
+                let h = String(authority[..<colon])
+                let p = String(authority[authority.index(after: colon)...])
+                if p.contains(":") { return false }
+                host = h
+                portStr = p
+            } else {
+                host = authority
+                portStr = nil
+            }
+        }
+
+        if let portStr {
+            guard !portStr.isEmpty,
+                  portStr.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let port = Int(portStr),
+                  (1...65535).contains(port) else {
+                return false
+            }
+        }
+
+        guard !host.isEmpty else { return false }
+        if !authority.hasPrefix("[") {
+            let trimmed = host.hasSuffix(".") ? String(host.dropLast()) : host
+            guard !trimmed.isEmpty else { return false }
+            let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+            if parts.contains(where: \.isEmpty) { return false }
+            let invalidBytes: Set<UInt8> = [0x3C, 0x3E, 0x22, 0x60, 0x5E, 0x7B, 0x7D, 0x7C, 0x3B, 0x2C]
+            if trimmed.utf8.contains(where: { invalidBytes.contains($0) }) { return false }
+            if (1...4).contains(parts.count) && parts.allSatisfy(isIPv4NumericPart) {
+                let isCanonical = !host.hasSuffix(".")
+                    && parts.count == 4
+                    && parts.allSatisfy(isCanonicalIPv4Part)
+                if !isCanonical { return false }
+            }
+        }
+        return true
+    }
+
+    static func validate(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw.utf8.count <= maxURLBytes else { return nil }
+        for scalar in raw.unicodeScalars {
+            if isUnsafeScalar(scalar) || scalar.properties.isWhitespace {
+                return nil
+            }
+        }
+
+        let bytes = Array(raw.utf8)
+        var decoded: [UInt8] = []
+        decoded.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25, i + 2 < bytes.count,
+               let hi = hexNibble(bytes[i + 1]),
+               let lo = hexNibble(bytes[i + 2]) {
+                let val = (hi << 4) | lo
+                if val < 0x20 || val == 0x7F {
+                    return nil
+                }
+                decoded.append(val)
+                i += 3
+            } else {
+                decoded.append(bytes[i])
+                i += 1
+            }
+        }
+        let decodedString = String(decoding: decoded, as: UTF8.self)
+        if hasUnsafeScalars(decodedString) {
+            return nil
+        }
+
+        guard let schemeRange = raw.range(of: "://") else { return nil }
+        let scheme = String(raw[..<schemeRange.lowerBound])
+        let after = String(raw[schemeRange.upperBound...])
+        let lowerScheme = scheme.lowercased()
+        guard lowerScheme == "http" || lowerScheme == "https" else { return nil }
+
+        let endIdx = after.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? after.endIndex
+        let authority = String(after[..<endIdx])
+        guard validateAuthority(authority) else { return nil }
+
+        let normalized = "\(lowerScheme)://\(after)"
+        guard let url = URL(string: normalized),
+              let urlScheme = url.scheme?.lowercased(),
+              urlScheme == "http" || urlScheme == "https",
+              let urlHost = url.host, !urlHost.isEmpty else {
+            return nil
+        }
+        return normalized
+    }
+}
 
 enum SplitDirName: String, Codable, Sendable {
     case right, down, left, up
@@ -660,10 +992,15 @@ enum SplitDirName: String, Codable, Sendable {
 indirect enum LayoutNode: Codable, Equatable, Sendable {
     /// A pane of this Mac's daemon, or (with `host`) of a remote one's.
     case pane(PaneKey)
+    /// A native `WKWebView` browser preview surface.
+    case browser(BrowserSurfaceSpec)
+    /// A full-pane declarative Lua plugin block surface.
+    case pluginBlock(PluginBlockSpec)
     case split(dir: SplitDirName, ratio: Double, first: LayoutNode, second: LayoutNode)
 
     private enum CodingKeys: String, CodingKey {
-        case type, id, host, dir, ratio, first, second
+        case type, id, host, dir, ratio, first, second, url, title, pane
+        case plugin, kind, icon
     }
 
     init(from decoder: Decoder) throws {
@@ -673,6 +1010,22 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         case "pane":
             let host = try c.decodeIfPresent(String.self, forKey: .host) ?? localHost
             self = .pane(PaneKey(host, try c.decode(UInt64.self, forKey: .id)))
+        case "browser":
+            let id = try c.decode(String.self, forKey: .id)
+            let url = try c.decode(String.self, forKey: .url)
+            let title = try c.decodeIfPresent(String.self, forKey: .title)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+            self = .browser(BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane))
+        case "plugin_block":
+            let id = try c.decode(String.self, forKey: .id)
+            let plugin = try c.decode(String.self, forKey: .plugin)
+            let kind = try c.decode(String.self, forKey: .kind)
+            let title = try c.decodeIfPresent(String.self, forKey: .title) ?? kind
+            let icon = try c.decodeIfPresent(String.self, forKey: .icon)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+            self = .pluginBlock(PluginBlockSpec(id: id, plugin: plugin, kind: kind, title: title, icon: icon, host: host, pane: pane))
         case "split":
             let dir = try c.decode(SplitDirName.self, forKey: .dir)
             let ratio = try c.decodeIfPresent(Double.self, forKey: .ratio) ?? 0.5
@@ -692,6 +1045,24 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encode("pane", forKey: .type)
             try c.encode(key.id, forKey: .id)
             if key.isRemote { try c.encode(key.host, forKey: .host) }
+        case .browser(let spec):
+            try c.encode("browser", forKey: .type)
+            try c.encode(spec.id, forKey: .id)
+            try c.encode(spec.url, forKey: .url)
+            try c.encodeIfPresent(spec.title, forKey: .title)
+            try c.encodeIfPresent(spec.host, forKey: .host)
+            try c.encodeIfPresent(spec.pane, forKey: .pane)
+        case .pluginBlock(let spec):
+            try c.encode("plugin_block", forKey: .type)
+            try c.encode(spec.id, forKey: .id)
+            try c.encode(spec.plugin, forKey: .plugin)
+            try c.encode(spec.kind, forKey: .kind)
+            try c.encode(spec.title, forKey: .title)
+            try c.encodeIfPresent(spec.icon, forKey: .icon)
+            if let host = spec.host, host != localHost {
+                try c.encode(host, forKey: .host)
+            }
+            try c.encodeIfPresent(spec.pane, forKey: .pane)
         case .split(let dir, let ratio, let first, let second):
             try c.encode("split", forKey: .type)
             try c.encode(dir, forKey: .dir)
@@ -705,21 +1076,315 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         switch self {
         case .pane(let key):
             return [key]
+        case .browser, .pluginBlock:
+            return []
         case .split(_, _, let first, let second):
             return first.panes + second.panes
         }
     }
 
-    /// Drops panes for which `keep` is false, collapsing splits. Nil when nothing is left.
-    func retaining(_ keep: (PaneKey) -> Bool) -> LayoutNode? {
+    var browsers: [BrowserSurfaceSpec] {
+        switch self {
+        case .pane, .pluginBlock:
+            return []
+        case .browser(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.browsers + second.browsers
+        }
+    }
+
+    var pluginBlocks: [PluginBlockSpec] {
+        switch self {
+        case .pane, .browser:
+            return []
+        case .pluginBlock(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.pluginBlocks + second.pluginBlocks
+        }
+    }
+
+    var browserIDs: [String] {
+        browsers.map(\.id)
+    }
+
+    var pluginBlockIDs: [String] {
+        pluginBlocks.map(\.id)
+    }
+
+    var surfaces: [SurfaceKey] {
+        switch self {
+        case .pane(let key):
+            return [.pane(key)]
+        case .browser(let spec):
+            return [.browser(spec.id)]
+        case .pluginBlock(let spec):
+            return [.pluginBlock(spec.key)]
+        case .split(_, _, let first, let second):
+            return first.surfaces + second.surfaces
+        }
+    }
+
+    /// Drops panes, browsers, or plugin blocks for which the predicate is false, collapsing splits. Nil when nothing is left.
+    func retaining(
+        retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+        retainingPluginBlocks keepPluginBlock: (PluginBlockSpec) -> Bool = { _ in true },
+        _ keep: (PaneKey) -> Bool
+    ) -> LayoutNode? {
         switch self {
         case .pane(let key):
             return keep(key) ? self : nil
+        case .browser(let spec):
+            return keepBrowser(spec.id) ? self : nil
+        case .pluginBlock(let spec):
+            return keepPluginBlock(spec) ? self : nil
         case .split(let dir, let ratio, let first, let second):
-            let a = first.retaining(keep)
-            let b = second.retaining(keep)
+            let a = first.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
+            let b = second.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
             if let a = a, let b = b { return .split(dir: dir, ratio: ratio, first: a, second: b) }
             return a ?? b
+        }
+    }
+
+    func sanitizingBrowsers() -> LayoutNode? {
+        switch self {
+        case .pane, .pluginBlock:
+            return self
+        case .browser(var spec):
+            guard BrowserURLValidator.isValidBrowserID(spec.id),
+                  let normalized = BrowserURLValidator.validate(spec.url) else {
+                return nil
+            }
+            spec.url = normalized
+            return .browser(spec)
+        case .split(let dir, let ratio, let first, let second):
+            let a = first.sanitizingBrowsers()
+            let b = second.sanitizingBrowsers()
+            if let a, let b { return .split(dir: dir, ratio: ratio, first: a, second: b) }
+            return a ?? b
+        }
+    }
+}
+
+/// `thurm_proto::FloatingBrowser`: a browser preview surface floating above `root`.
+struct FloatingBrowser: Codable, Equatable, Sendable {
+    var id: String
+    var url: String
+    var title: String? = nil
+    var host: HostId? = nil
+    var pane: UInt64? = nil
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    var frame: [Double]
+    var zoomed = false
+    var minimized = false
+    var chip: [Double]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, title, host, pane, frame, zoomed, minimized, chip
+    }
+
+    init(
+        id: String,
+        url: String,
+        title: String? = nil,
+        host: HostId? = nil,
+        pane: UInt64? = nil,
+        frame: [Double],
+        zoomed: Bool = false,
+        minimized: Bool = false,
+        chip: [Double]? = nil
+    ) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.host = host
+        self.pane = pane
+        self.frame = frame
+        self.zoomed = zoomed
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        frame = try c.decode([Double].self, forKey: .frame)
+        zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        chip = try c.decodeIfPresent([Double].self, forKey: .chip).flatMap { $0.count == 2 ? $0 : nil }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(url, forKey: .url)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(host, forKey: .host)
+        try c.encodeIfPresent(pane, forKey: .pane)
+        try c.encode(frame, forKey: .frame)
+        if zoomed { try c.encode(true, forKey: .zoomed) }
+        if minimized { try c.encode(true, forKey: .minimized) }
+        if let chip { try c.encode(chip, forKey: .chip) }
+    }
+
+    var spec: BrowserSurfaceSpec {
+        BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+}
+
+/// `thurm_proto::FloatingPluginBlock`: a full-pane plugin block surface floating above `root`.
+struct FloatingPluginBlock: Codable, Equatable, Sendable {
+    var id: String
+    var plugin: String
+    var kind: String
+    var title: String
+    var icon: String? = nil
+    var host: HostId? = nil
+    var pane: UInt64? = nil
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    var frame: [Double]
+    var zoomed = false
+    var minimized = false
+    var chip: [Double]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, plugin, kind, title, icon, host, pane, frame, zoomed, minimized, chip
+    }
+
+    init(
+        id: String,
+        plugin: String,
+        kind: String,
+        title: String,
+        icon: String? = nil,
+        host: HostId? = nil,
+        pane: UInt64? = nil,
+        frame: [Double],
+        zoomed: Bool = false,
+        minimized: Bool = false,
+        chip: [Double]? = nil
+    ) {
+        self.id = id
+        self.plugin = plugin
+        self.kind = kind
+        self.title = title
+        self.icon = icon
+        self.host = host
+        self.pane = pane
+        self.frame = frame
+        self.zoomed = zoomed
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        plugin = try c.decode(String.self, forKey: .plugin)
+        kind = try c.decode(String.self, forKey: .kind)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? kind
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        frame = try c.decode([Double].self, forKey: .frame)
+        zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        chip = try c.decodeIfPresent([Double].self, forKey: .chip).flatMap { $0.count == 2 ? $0 : nil }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(plugin, forKey: .plugin)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(icon, forKey: .icon)
+        if let host, host != localHost {
+            try c.encode(host, forKey: .host)
+        }
+        try c.encodeIfPresent(pane, forKey: .pane)
+        try c.encode(frame, forKey: .frame)
+        if zoomed { try c.encode(true, forKey: .zoomed) }
+        if minimized { try c.encode(true, forKey: .minimized) }
+        if let chip { try c.encode(chip, forKey: .chip) }
+    }
+
+    var spec: PluginBlockSpec {
+        PluginBlockSpec(id: id, plugin: plugin, kind: kind, title: title, icon: icon, host: host, pane: pane)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+    var key: PluginBlockKey { PluginBlockKey(host: host, id: id) }
+}
+
+/// Identifies a floating card in `TabLayout.floatingOrder` (back to front).
+/// Matches Rust `thurm_proto::layout::FloatingSurfaceRef`.
+enum FloatingSurfaceRef: Codable, Equatable, Hashable, Sendable {
+    case pane(PaneKey)
+    case browser(String)
+    case pluginBlock(PluginBlockKey)
+
+    private enum CodingKeys: String, CodingKey {
+        case type, id, host
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "pane":
+            let id = try c.decode(UInt64.self, forKey: .id)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            self = .pane(PaneKey(host ?? localHost, id))
+        case "browser":
+            let id = try c.decode(String.self, forKey: .id)
+            self = .browser(id)
+        case "plugin_block":
+            let id = try c.decode(String.self, forKey: .id)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            self = .pluginBlock(PluginBlockKey(host: host, id: id))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: c,
+                debugDescription: "unknown floating surface ref type: \(type)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .pane(let key):
+            try c.encode("pane", forKey: .type)
+            try c.encode(key.id, forKey: .id)
+            if key.host != localHost {
+                try c.encode(key.host, forKey: .host)
+            }
+        case .browser(let id):
+            try c.encode("browser", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .pluginBlock(let key):
+            try c.encode("plugin_block", forKey: .type)
+            try c.encode(key.id, forKey: .id)
+            if let host = key.host, host != localHost {
+                try c.encode(host, forKey: .host)
+            }
+        }
+    }
+
+    var surfaceKey: SurfaceKey {
+        switch self {
+        case .pane(let k): return .pane(k)
+        case .browser(let id): return .browser(id)
+        case .pluginBlock(let k): return .pluginBlock(k)
         }
     }
 }
@@ -738,18 +1403,75 @@ struct TabLayout: Codable, Equatable, Sendable {
     /// Panes floating above `root`, back to front (see FloatingPanes.swift). Nil rather than
     /// empty, so a tab without them is stored as before.
     var floating: [FloatingPane]? = nil
+    /// Browser surfaces floating above `root`, back to front.
+    var floatingBrowsers: [FloatingBrowser]? = nil
+    /// Plugin block surfaces floating above `root`, back to front.
+    var floatingPluginBlocks: [FloatingPluginBlock]? = nil
+    /// Optional back-to-front stacking order across floating panes, browsers, and plugin blocks.
+    var floatingOrder: [FloatingSurfaceRef]? = nil
     /// The floating panes are hidden (their programs keep running); nil when shown.
     var floatingHidden: Bool? = nil
+    /// When set, names the focused browser surface in this tab (takes precedence over `focused`).
+    var focusedBrowser: String? = nil
+    /// Browser surface of `root` shown zoomed within the tab.
+    var zoomedBrowser: String? = nil
+    /// When set, names the focused plugin block surface in this tab.
+    var focusedPluginBlock: String? = nil
+    /// Optional host qualifier for `focusedPluginBlock` (`nil` = local or legacy layout).
+    var focusedPluginBlockHost: String? = nil
+    /// Plugin block surface of `root` shown zoomed within the tab.
+    var zoomedPluginBlock: String? = nil
+    /// Optional host qualifier for `zoomedPluginBlock` (`nil` = local or legacy layout).
+    var zoomedPluginBlockHost: String? = nil
     var pinned: Bool? = nil
+    var muted: Bool? = nil
+    var unread: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case title, root, focused, zoomed, handoff, wall, floating, pinned
+        case title, root, focused, zoomed, handoff, wall, floating, pinned, muted, unread
+        case floatingBrowsers = "floating_browsers"
+        case floatingPluginBlocks = "floating_plugin_blocks"
+        case floatingOrder = "floating_order"
         case floatingHidden = "floating_hidden"
+        case focusedBrowser = "focused_browser"
+        case zoomedBrowser = "zoomed_browser"
+        case focusedPluginBlock = "focused_plugin_block"
+        case focusedPluginBlockHost = "focused_plugin_block_host"
+        case zoomedPluginBlock = "zoomed_plugin_block"
+        case zoomedPluginBlockHost = "zoomed_plugin_block_host"
     }
 
     /// The tab's panes: those of `root`, then the floating ones.
     var panes: [PaneKey] {
         root.panes + (floating ?? []).map(\.pane)
+    }
+
+    /// All browser surfaces in this tab (`root`, then `floatingBrowsers`).
+    var allBrowsers: [BrowserSurfaceSpec] {
+        root.browsers + (floatingBrowsers ?? []).map(\.spec)
+    }
+
+    /// All browser surface IDs in this tab.
+    var browserIDs: [String] {
+        allBrowsers.map(\.id)
+    }
+
+    /// All plugin block surfaces in this tab (`root`, then `floatingPluginBlocks`).
+    var allPluginBlocks: [PluginBlockSpec] {
+        root.pluginBlocks + (floatingPluginBlocks ?? []).map(\.spec)
+    }
+
+    /// All plugin block surface IDs in this tab.
+    var pluginBlockIDs: [String] {
+        allPluginBlocks.map(\.id)
+    }
+
+    /// All surfaces in this tab (tiled + floating panes + floating browsers + floating plugin blocks).
+    var surfaces: [SurfaceKey] {
+        root.surfaces
+            + (floating ?? []).map { .pane($0.pane) }
+            + (floatingBrowsers ?? []).map { .browser($0.id) }
+            + (floatingPluginBlocks ?? []).map { .pluginBlock($0.key) }
     }
 
     /// The panes that `focused` and `zoomed` name.
@@ -760,6 +1482,134 @@ struct TabLayout: Codable, Equatable, Sendable {
 
     var zoomedKey: PaneKey? {
         zoomed.flatMap { z in root.panes.first { $0.id == z } }
+    }
+
+    var focusedSurface: SurfaceKey {
+        if let fpb = focusedPluginBlock {
+            let match: PluginBlockSpec?
+            if let host = focusedPluginBlockHost {
+                let target = PluginBlockKey(host: host, id: fpb)
+                match = allPluginBlocks.first(where: { $0.key == target })
+            } else {
+                match = allPluginBlocks.first(where: { $0.id == fpb && $0.effectiveHost == localHost })
+                    ?? allPluginBlocks.first(where: { $0.id == fpb })
+            }
+            if let spec = match {
+                return .pluginBlock(spec.key)
+            }
+        }
+        if let fb = focusedBrowser, browserIDs.contains(fb) {
+            return .browser(fb)
+        }
+        return .pane(focusedKey)
+    }
+
+    var zoomedSurface: SurfaceKey? {
+        if let zpb = zoomedPluginBlock {
+            let match: PluginBlockSpec?
+            if let host = zoomedPluginBlockHost {
+                let target = PluginBlockKey(host: host, id: zpb)
+                match = root.pluginBlocks.first(where: { $0.key == target })
+            } else {
+                match = root.pluginBlocks.first(where: { $0.id == zpb && $0.effectiveHost == localHost })
+                    ?? root.pluginBlocks.first(where: { $0.id == zpb })
+            }
+            if let spec = match {
+                return .pluginBlock(spec.key)
+            }
+        }
+        if let zb = zoomedBrowser, root.browserIDs.contains(zb) {
+            return .browser(zb)
+        }
+        return zoomedKey.map { .pane($0) }
+    }
+
+    func sanitizingBrowsers() -> TabLayout? {
+        var tab = self
+        var validFloatingBrowsers: [FloatingBrowser] = (tab.floatingBrowsers ?? []).compactMap { fb in
+            guard BrowserURLValidator.isValidBrowserID(fb.id),
+                  let normalized = BrowserURLValidator.validate(fb.url),
+                  fb.frame.count == 4,
+                  fb.frame.allSatisfy(\.isFinite),
+                  fb.frame[2] > 0, fb.frame[3] > 0,
+                  (fb.chip.map { $0.count == 2 && $0.allSatisfy(\.isFinite) } ?? true) else {
+                return nil
+            }
+            var copy = fb
+            copy.url = normalized
+            return copy
+        }
+        var validFloatingBlocks: [FloatingPluginBlock] = (tab.floatingPluginBlocks ?? []).filter { fp in
+            !fp.id.isEmpty && !fp.plugin.isEmpty && !fp.kind.isEmpty
+                && fp.frame.count == 4
+                && fp.frame.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) })
+                && fp.frame[2] > 0 && fp.frame[3] > 0
+                && (fp.chip.map { $0.count == 2 && $0.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) }) } ?? true)
+        }
+        var floatingPanes = tab.floating ?? []
+        let sanitizedRoot = tab.root.sanitizingBrowsers()
+            ?? floatingPanes.popLast().map { .pane($0.pane) }
+            ?? validFloatingBrowsers.popLast().map { .browser($0.spec) }
+            ?? validFloatingBlocks.popLast().map { .pluginBlock($0.spec) }
+        guard let root = sanitizedRoot else { return nil }
+
+        let tiledPanes = root.panes.map(\.id)
+        if !tiledPanes.contains(tab.focused) && !floatingPanes.contains(where: { $0.pane.id == tab.focused }) {
+            tab.focused = tiledPanes.first ?? floatingPanes.first?.pane.id ?? 0
+        }
+        if let z = tab.zoomed, !tiledPanes.contains(z) { tab.zoomed = nil }
+
+        let allBIDs = Set(root.browserIDs + validFloatingBrowsers.map(\.id))
+        if let fb = tab.focusedBrowser, !allBIDs.contains(fb) { tab.focusedBrowser = nil }
+        if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
+
+        let allBlockKeys = Set(root.pluginBlocks.map(\.key) + validFloatingBlocks.map(\.key))
+        let tiledBlockKeys = Set(root.pluginBlocks.map(\.key))
+        if let fpb = tab.focusedPluginBlock {
+            if let host = tab.focusedPluginBlockHost {
+                if !allBlockKeys.contains(PluginBlockKey(host: host, id: fpb)) {
+                    tab.focusedPluginBlock = nil
+                    tab.focusedPluginBlockHost = nil
+                }
+            } else if !allBlockKeys.contains(where: { $0.id == fpb }) {
+                tab.focusedPluginBlock = nil
+            }
+        } else {
+            tab.focusedPluginBlockHost = nil
+        }
+        if let zpb = tab.zoomedPluginBlock {
+            if let host = tab.zoomedPluginBlockHost {
+                if !tiledBlockKeys.contains(PluginBlockKey(host: host, id: zpb)) {
+                    tab.zoomedPluginBlock = nil
+                    tab.zoomedPluginBlockHost = nil
+                }
+            } else if !tiledBlockKeys.contains(where: { $0.id == zpb }) {
+                tab.zoomedPluginBlock = nil
+            }
+        } else {
+            tab.zoomedPluginBlockHost = nil
+        }
+
+        let survivingFloatingKeys = Set(
+            floatingPanes.map { SurfaceKey.pane($0.pane) }
+                + validFloatingBrowsers.map { SurfaceKey.browser($0.id) }
+                + validFloatingBlocks.map { SurfaceKey.pluginBlock($0.key) }
+        )
+        let filteredOrder = tab.floatingOrder?.filter { survivingFloatingKeys.contains($0.surfaceKey) }
+        tab.floatingOrder = (filteredOrder?.isEmpty == false) ? filteredOrder : nil
+        tab.root = root
+        tab.floating = floatingPanes.isEmpty ? nil : floatingPanes
+        tab.floatingBrowsers = validFloatingBrowsers.isEmpty ? nil : validFloatingBrowsers
+        tab.floatingPluginBlocks = validFloatingBlocks.isEmpty ? nil : validFloatingBlocks
+        if floatingPanes.isEmpty && validFloatingBrowsers.isEmpty && validFloatingBlocks.isEmpty {
+            tab.floatingHidden = nil
+        }
+        tab.wall = tab.wall.map { origins in
+            origins.compactMap { o in
+                o.tab.sanitizingBrowsers().map { WallOrigin(index: o.index, after: o.after, tab: $0) }
+            }
+        }
+        return tab
     }
 }
 
@@ -962,24 +1812,44 @@ struct WorkspaceLayout: Codable, Equatable, Sendable {
 }
 
 /// Same semantics as `retain_tabs` on the Rust side.
-func retainTabs(_ tabs: [TabLayout], _ keep: (PaneKey) -> Bool) -> [TabLayout] {
+func retainTabs(
+    _ tabs: [TabLayout],
+    retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+    retainingPluginBlocks keepPluginBlock: (PluginBlockSpec) -> Bool = { _ in true },
+    _ keep: (PaneKey) -> Bool
+) -> [TabLayout] {
     tabs.compactMap { tab in
         var tab = tab
         var floating = (tab.floating ?? []).filter { keep($0.pane) }
-        // The splits gone, the frontmost floating pane takes their place.
-        guard let root = tab.root.retaining(keep) ?? floating.popLast().map({ .pane($0.pane) }) else { return nil }
+        var floatingBrowsers = (tab.floatingBrowsers ?? []).filter { keepBrowser($0.id) }
+        var floatingPluginBlocks = (tab.floatingPluginBlocks ?? []).filter { keepPluginBlock($0.spec) }
+        // The splits gone, the frontmost floating pane (or floating browser / plugin block) takes their place.
+        guard let root = tab.root.retaining(retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep)
+            ?? floating.popLast().map({ .pane($0.pane) })
+            ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+            ?? floatingPluginBlocks.popLast().map({ .pluginBlock($0.spec) })
+        else { return nil }
         let ids = root.panes.map(\.id)
-        if !ids.contains(tab.focused), !floating.contains(where: { $0.pane.id == tab.focused }),
-           let first = ids.first {
-            tab.focused = first
+        if !ids.contains(tab.focused), !floating.contains(where: { $0.pane.id == tab.focused }) {
+            tab.focused = ids.first ?? floating.first?.pane.id ?? 0
         }
         if let z = tab.zoomed, !ids.contains(z) { tab.zoomed = nil }
+        let browserIDs = Set(root.browserIDs + floatingBrowsers.map(\.id))
+        if let fb = tab.focusedBrowser, !browserIDs.contains(fb) { tab.focusedBrowser = nil }
+        if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
+        let blockIDs = Set(root.pluginBlockIDs + floatingPluginBlocks.map(\.id))
+        if let fpb = tab.focusedPluginBlock, !blockIDs.contains(fpb) { tab.focusedPluginBlock = nil }
+        if let zpb = tab.zoomedPluginBlock, !root.pluginBlockIDs.contains(zpb) { tab.zoomedPluginBlock = nil }
         tab.root = root
         tab.floating = floating.isEmpty ? nil : floating
-        if floating.isEmpty { tab.floatingHidden = nil }
+        tab.floatingBrowsers = floatingBrowsers.isEmpty ? nil : floatingBrowsers
+        tab.floatingPluginBlocks = floatingPluginBlocks.isEmpty ? nil : floatingPluginBlocks
+        if floating.isEmpty && floatingBrowsers.isEmpty && floatingPluginBlocks.isEmpty { tab.floatingHidden = nil }
         tab.wall = tab.wall.map { origins in
             origins.compactMap { o in
-                retainTabs([o.tab], keep).first.map { WallOrigin(index: o.index, after: o.after, tab: $0) }
+                retainTabs([o.tab], retainingBrowsers: keepBrowser, retainingPluginBlocks: keepPluginBlock, keep).first.map {
+                    WallOrigin(index: o.index, after: o.after, tab: $0)
+                }
             }
         }
         return tab
@@ -1021,6 +1891,30 @@ struct Layout: Codable, Equatable, Sendable {
             .flatMap { $0.panes }
     }
 
+    var allBrowsers: [BrowserSurfaceSpec] {
+        (windows.flatMap { $0.tabs } + workspaces.flatMap { $0.tabs } + (quick.map { [$0] } ?? []))
+            .flatMap { $0.allBrowsers }
+    }
+
+    mutating func sanitizeBrowsers() {
+        for wi in windows.indices {
+            windows[wi].tabs = windows[wi].tabs.compactMap { $0.sanitizingBrowsers() }
+            if windows[wi].selectedTab >= windows[wi].tabs.count {
+                windows[wi].selectedTab = max(0, windows[wi].tabs.count - 1)
+            }
+        }
+        windows.removeAll { $0.tabs.isEmpty }
+        for i in workspaces.indices {
+            workspaces[i].tabs = workspaces[i].tabs.compactMap { $0.sanitizingBrowsers() }
+            if workspaces[i].selectedTab >= workspaces[i].tabs.count {
+                workspaces[i].selectedTab = max(0, workspaces[i].tabs.count - 1)
+            }
+        }
+        let shown = Set(windows.map { $0.workspace })
+        workspaces.removeAll { $0.tabs.isEmpty && !shown.contains($0.id) }
+        quick = quick?.sanitizingBrowsers()
+    }
+
     /// Same semantics as `Layout::retain_panes` on the Rust side (which only sees its own).
     mutating func retainPanes(_ keep: (PaneKey) -> Bool) {
         for wi in windows.indices {
@@ -1056,5 +1950,179 @@ struct Layout: Codable, Equatable, Sendable {
             tlog("could not decode stored layout: \(error)")
             return nil
         }
+    }
+}
+
+// MARK: - Semantic Command Blocks (OSC 133 / 633)
+
+/// `config.terminal.command_blocks_gutter`: when command block left gutter rails render.
+enum CommandBlockGutterMode: String, Sendable {
+    case quiet, always, off
+}
+
+/// `config.terminal.command_blocks_sticky_header`: when the sticky command header docks at the top edge.
+enum CommandBlockStickyHeaderMode: String, Sendable {
+    case scrollback, always, off
+}
+
+enum CommandBlockPhase: String, Codable, Equatable, Sendable {
+    case prompt
+    case running
+    case finished
+}
+
+struct CommandBlockInfo: Codable, Equatable, Sendable, Identifiable {
+    let id: UInt64
+    let daemonId: UInt64?
+    let phase: CommandBlockPhase
+    let command: String
+    let exitCode: Int32?
+    let durationMs: UInt64?
+    let folded: Bool
+    let totalOutputLines: UInt32
+    let hiddenOutputLines: UInt32
+    let promptAbsRow: Int
+    let commandAbsRow: Int
+    let outputAbsRow: Int
+    let endAbsRow: Int
+    let viewportPromptRow: Int?
+    let viewportEndRow: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, phase, command, folded
+        case daemonId = "daemon_id"
+        case exitCode = "exit_code"
+        case durationMs = "duration_ms"
+        case totalOutputLines = "total_output_lines"
+        case hiddenOutputLines = "hidden_output_lines"
+        case promptAbsRow = "prompt_abs_row"
+        case commandAbsRow = "command_abs_row"
+        case outputAbsRow = "output_abs_row"
+        case endAbsRow = "end_abs_row"
+        case viewportPromptRow = "viewport_prompt_row"
+        case viewportEndRow = "viewport_end_row"
+    }
+
+    init(
+        id: UInt64,
+        daemonId: UInt64? = nil,
+        phase: CommandBlockPhase,
+        command: String = "",
+        exitCode: Int32? = nil,
+        durationMs: UInt64? = nil,
+        folded: Bool = false,
+        totalOutputLines: UInt32 = 0,
+        hiddenOutputLines: UInt32 = 0,
+        promptAbsRow: Int = 0,
+        commandAbsRow: Int = 0,
+        outputAbsRow: Int = 0,
+        endAbsRow: Int = 0,
+        viewportPromptRow: Int? = nil,
+        viewportEndRow: Int? = nil
+    ) {
+        self.id = id
+        self.daemonId = daemonId
+        self.phase = phase
+        self.command = command
+        self.exitCode = exitCode
+        self.durationMs = durationMs
+        self.folded = folded
+        self.totalOutputLines = totalOutputLines
+        self.hiddenOutputLines = hiddenOutputLines
+        self.promptAbsRow = promptAbsRow
+        self.commandAbsRow = commandAbsRow
+        self.outputAbsRow = outputAbsRow
+        self.endAbsRow = endAbsRow
+        self.viewportPromptRow = viewportPromptRow
+        self.viewportEndRow = viewportEndRow
+    }
+}
+
+struct CommandBlockFailureContext: Codable, Equatable, Sendable {
+    let id: UInt64
+    let command: String
+    let exitCode: Int32?
+    let durationMs: UInt64?
+    let cwd: String?
+    let outputTail: String
+    let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, command, cwd, truncated
+        case exitCode = "exit_code"
+        case durationMs = "duration_ms"
+        case outputTail = "output_tail"
+    }
+
+    init(
+        id: UInt64,
+        command: String,
+        exitCode: Int32? = nil,
+        durationMs: UInt64? = nil,
+        cwd: String? = nil,
+        outputTail: String = "",
+        truncated: Bool = false
+    ) {
+        self.id = id
+        self.command = command
+        self.exitCode = exitCode
+        self.durationMs = durationMs
+        self.cwd = cwd
+        self.outputTail = outputTail
+        self.truncated = truncated
+    }
+}
+
+enum CommandBlockDurationFormatter {
+    /// Minimum duration (ms) before a successful command surfaces a duration badge,
+    /// keeping trivial instant commands/prompts uncluttered. Failed commands (`exitCode != 0`)
+    /// always surface their status badge regardless of duration.
+    static let minimumDisplayMilliseconds: UInt64 = 100
+
+    static func shouldShowBadge(phase: CommandBlockPhase, exitCode: Int32?, durationMs: UInt64?) -> Bool {
+        guard phase == .finished else { return false }
+        if let exitCode, exitCode != 0 { return true }
+        guard let durationMs else { return false }
+        return durationMs >= minimumDisplayMilliseconds
+    }
+
+    static func format(milliseconds ms: UInt64) -> String {
+        if ms < 10 {
+            return "<10ms"
+        }
+        if ms < 1000 {
+            return "\(ms)ms"
+        }
+        if ms < 60_000 {
+            let tenths = (ms + 50) / 100
+            if tenths >= 600 {
+                return "1m 00s"
+            }
+            return "\(tenths / 10).\(tenths % 10)s"
+        }
+        let totalSeconds = ms / 1000
+        if totalSeconds < 3600 {
+            return String(format: "%dm %02ds", totalSeconds / 60, totalSeconds % 60)
+        }
+        return String(format: "%dh %02dm", totalSeconds / 3600, (totalSeconds % 3600) / 60)
+    }
+
+    /// Formats the compact badge label for a finished command block, or `nil` when trivial.
+    static func badgeText(phase: CommandBlockPhase, exitCode: Int32?, durationMs: UInt64?) -> String? {
+        guard shouldShowBadge(phase: phase, exitCode: exitCode, durationMs: durationMs) else {
+            return nil
+        }
+        if let exitCode, exitCode != 0 {
+            if let durationMs, durationMs >= minimumDisplayMilliseconds {
+                return "✗ \(exitCode) · \(format(milliseconds: durationMs))"
+            }
+            return "✗ \(exitCode)"
+        }
+        guard let durationMs else { return nil }
+        return format(milliseconds: durationMs)
+    }
+
+    static func badgeText(for block: CommandBlockInfo) -> String? {
+        badgeText(phase: block.phase, exitCode: block.exitCode, durationMs: block.durationMs)
     }
 }

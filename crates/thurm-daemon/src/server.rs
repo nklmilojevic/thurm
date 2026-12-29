@@ -12,19 +12,113 @@ use thurm_proto::{Envelope, Request, Response, ServerMessage};
 
 use crate::daemon::Daemon;
 
-const MAX_ACTIVE_CLIENTS: usize = 256;
+pub(crate) const MAX_ACTIVE_CLIENTS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const DESKTOP_SILENCE: Duration = Duration::from_secs(60);
 const FRAME_PREALLOC_CAP: usize = 64 * 1024;
 const FRAME_SCRATCH_LEN: usize = 16 * 1024;
 
-struct ClientSlot {
+pub(crate) enum DaemonStream {
+    Unix(UnixStream),
+    Wg(thurm_wg::WgTcpStream),
+    Iroh(thurm_iroh::IrohStream),
+}
+
+impl From<UnixStream> for DaemonStream {
+    fn from(s: UnixStream) -> Self {
+        Self::Unix(s)
+    }
+}
+
+impl From<thurm_wg::WgTcpStream> for DaemonStream {
+    fn from(s: thurm_wg::WgTcpStream) -> Self {
+        Self::Wg(s)
+    }
+}
+
+impl From<thurm_iroh::IrohStream> for DaemonStream {
+    fn from(s: thurm_iroh::IrohStream) -> Self {
+        Self::Iroh(s)
+    }
+}
+
+impl DaemonStream {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+            Self::Wg(s) => s.try_clone().map(Self::Wg),
+            Self::Iroh(s) => s.try_clone().map(Self::Iroh),
+        }
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_read_timeout(dur),
+            Self::Wg(s) => s.set_read_timeout(dur),
+            Self::Iroh(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_write_timeout(dur),
+            Self::Wg(s) => s.set_write_timeout(dur),
+            Self::Iroh(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.shutdown(how),
+            Self::Wg(s) => s.shutdown(how),
+            Self::Iroh(s) => s.shutdown(how),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_unix(&self) -> Option<&UnixStream> {
+        match self {
+            Self::Unix(s) => Some(s),
+            Self::Wg(_) | Self::Iroh(_) => None,
+        }
+    }
+}
+
+impl Read for DaemonStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Wg(s) => s.read(buf),
+            Self::Iroh(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for DaemonStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Wg(s) => s.write(buf),
+            Self::Iroh(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Wg(s) => s.flush(),
+            Self::Iroh(s) => s.flush(),
+        }
+    }
+}
+
+pub(crate) struct ClientSlot {
     active: Arc<AtomicUsize>,
 }
 
 impl ClientSlot {
-    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+    pub(crate) fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
         active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < limit).then_some(n + 1)
@@ -43,7 +137,7 @@ impl Drop for ClientSlot {
 }
 
 pub fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
-    let active = Arc::new(AtomicUsize::new(0));
+    let active = Arc::clone(&daemon.active_clients);
     for stream in listener.incoming() {
         if daemon.shutdown.load(Ordering::Relaxed) {
             break;
@@ -210,19 +304,23 @@ fn ended_mid_frame() -> std::io::Error {
     )
 }
 
+enum StartFrame {
+    Ingress(thurm_proto::IngressPreamble, bool),
+    Frame(Vec<u8>),
+}
+
 /// Reads how a connection starts: an ingress preamble (`thurm_proto::tailnet`), or the first
 /// frame, returned whole so it isn't lost.
-fn read_start<R: Read>(
-    r: &mut R,
-) -> std::io::Result<(Option<thurm_proto::Principal>, Option<Vec<u8>>)> {
+fn read_start<R: Read>(r: &mut R) -> std::io::Result<StartFrame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len);
     if len == thurm_proto::tailnet::INGRESS_MAGIC {
-        return Ok((Some(thurm_proto::tailnet::read_ingress(r)?), None));
+        let (preamble, is_owner) = thurm_proto::tailnet::read_ingress_with_share(r)?;
+        return Ok(StartFrame::Ingress(preamble, is_owner));
     }
     let frame = codec::read_payload(r, len as usize)?;
-    Ok((None, Some(frame)))
+    Ok(StartFrame::Frame(frame))
 }
 
 fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
@@ -235,6 +333,11 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
             desktop_silence: desktop_silence(),
         },
     );
+}
+
+#[cfg(test)]
+pub(crate) fn serve_one_for_test(daemon: Arc<Daemon>, stream: UnixStream) {
+    handle_client(daemon, stream);
 }
 
 #[cfg(test)]
@@ -278,6 +381,140 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
     );
 }
 
+pub fn handle_wg_client(
+    daemon: Arc<Daemon>,
+    stream: thurm_wg::WgTcpStream,
+    principal: thurm_proto::Principal,
+) {
+    handle_wg_client_with_timeouts(
+        daemon,
+        stream,
+        principal,
+        ClientTimeouts {
+            handshake: handshake_timeout(),
+            write_stall: write_stall_timeout(),
+            desktop_silence: desktop_silence(),
+        },
+    );
+}
+
+fn handle_wg_client_with_timeouts(
+    daemon: Arc<Daemon>,
+    stream: thurm_wg::WgTcpStream,
+    principal: thurm_proto::Principal,
+    timeouts: ClientTimeouts,
+) {
+    crate::daemon::interactive_qos();
+    if principal.kind != thurm_proto::PrincipalKind::WireGuard
+        || principal.node.as_deref().is_none_or(str::is_empty)
+    {
+        log::warn!("rejecting wireguard client with invalid principal");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    if timeouts.handshake.is_zero() {
+        return;
+    }
+    let stream = DaemonStream::Wg(stream);
+    let reader = std::io::BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("clone wg stream: {e}");
+            return;
+        }
+    });
+    let handshake_deadline = Instant::now() + timeouts.handshake;
+    let _ = reader.get_ref().set_read_timeout(Some(timeouts.handshake));
+    // Intentionally skips `read_start` / `INGRESS_MAGIC`: a WireGuard peer cannot inject a
+    // spoofed ingress preamble and goes straight into length-prefixed frame decoding.
+    handle_connected_client(
+        daemon,
+        stream,
+        reader,
+        principal,
+        None,
+        None,
+        None,
+        false,
+        0,
+        handshake_deadline,
+        timeouts,
+    );
+}
+
+#[cfg(test)]
+pub fn handle_iroh_client(
+    daemon: Arc<Daemon>,
+    stream: thurm_iroh::IrohStream,
+    principal: thurm_proto::Principal,
+) {
+    handle_iroh_client_with_generation(daemon, stream, principal, 0);
+}
+
+pub fn handle_iroh_client_with_generation(
+    daemon: Arc<Daemon>,
+    stream: thurm_iroh::IrohStream,
+    principal: thurm_proto::Principal,
+    iroh_generation: u64,
+) {
+    handle_iroh_client_with_timeouts(
+        daemon,
+        stream,
+        principal,
+        iroh_generation,
+        ClientTimeouts {
+            handshake: handshake_timeout(),
+            write_stall: write_stall_timeout(),
+            desktop_silence: desktop_silence(),
+        },
+    );
+}
+
+fn handle_iroh_client_with_timeouts(
+    daemon: Arc<Daemon>,
+    stream: thurm_iroh::IrohStream,
+    principal: thurm_proto::Principal,
+    iroh_generation: u64,
+    timeouts: ClientTimeouts,
+) {
+    crate::daemon::interactive_qos();
+    if principal.kind != thurm_proto::PrincipalKind::Iroh
+        || !principal.node.as_deref().is_some_and(|n| !n.is_empty())
+    {
+        log::warn!("rejecting iroh client with invalid principal");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    if timeouts.handshake.is_zero() {
+        return;
+    }
+    let stream = DaemonStream::Iroh(stream);
+    let reader = std::io::BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("clone iroh stream: {e}");
+            return;
+        }
+    });
+    let handshake_deadline = Instant::now() + timeouts.handshake;
+    let _ = reader.get_ref().set_read_timeout(Some(timeouts.handshake));
+    // Intentionally skips `read_start` / `INGRESS_MAGIC`: an Iroh QUIC peer cannot inject a
+    // spoofed ingress preamble and goes straight into length-prefixed frame decoding.
+    handle_connected_client(
+        daemon,
+        stream,
+        reader,
+        principal,
+        None,
+        None,
+        None,
+        false,
+        iroh_generation,
+        handshake_deadline,
+        timeouts,
+    );
+}
+
 fn handle_client_with_timeouts_and_trust(
     daemon: Arc<Daemon>,
     stream: UnixStream,
@@ -293,6 +530,7 @@ fn handle_client_with_timeouts_and_trust(
     if timeout.is_zero() {
         return;
     }
+    let stream = DaemonStream::Unix(stream);
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -304,48 +542,123 @@ fn handle_client_with_timeouts_and_trust(
     let _ = reader.get_ref().set_read_timeout(Some(timeout));
     // A tailnet caller's connection starts with who it is (from the Tailscale helper); any
     // other starts with its first frame.
-    let (principal, first_frame) = match read_start(&mut reader) {
+    let start = match read_start(&mut reader) {
         Ok(start) => start,
         Err(e) => {
             log::debug!("connection dropped before its first message: {e}");
             return;
         }
     };
-    let peer_pid = thurm_config::peer_pid(&stream);
-    if principal
-        .as_ref()
-        .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
-    {
-        let trusted_ingress = peer_pid.is_some_and(|pid| daemon.tailnet.is_helper_pid(pid))
-            || allow_unverified_ingress;
-        if !trusted_ingress {
-            log::warn!(
-                "rejecting tailnet ingress from unauthorized peer pid {:?}",
-                peer_pid
-            );
-            return;
+    let unix = stream
+        .as_unix()
+        .expect("unix client stream must be DaemonStream::Unix");
+    let peer_pid = thurm_config::peer_pid(unix);
+    let (principal, share_id, first_frame, tailnet_owner) = match start {
+        StartFrame::Ingress(preamble, is_owner) => {
+            let came_from_helper = peer_pid.is_some_and(|pid| daemon.tailnet.is_helper_pid(pid));
+            if preamble.principal.kind == thurm_proto::PrincipalKind::Tailscale {
+                let trusted_ingress = came_from_helper || allow_unverified_ingress;
+                if !trusted_ingress {
+                    log::warn!(
+                        "rejecting tailnet ingress from unauthorized peer pid {:?}",
+                        peer_pid
+                    );
+                    return;
+                }
+            }
+            // Only an authenticated `thurm-tailnet` helper process can vouch for `is_owner`.
+            // Unverified test harnesses, non-helper ingress, and share sessions fail closed to `false`.
+            let owner = came_from_helper && is_owner && preamble.share_id.is_none();
+            (Some(preamble.principal), preamble.share_id, None, owner)
         }
-    }
+        StartFrame::Frame(frame) => (None, None, Some(frame), false),
+    };
     let principal = principal.unwrap_or_else(|| {
-        let uid = thurm_config::peer_uid(&stream);
+        let uid = thurm_config::peer_uid(unix);
         thurm_proto::Principal {
             display: uid.map_or_else(|| "local".into(), |u| format!("uid {u}")),
             uid,
             ..Default::default()
         }
     });
+    handle_connected_client(
+        daemon,
+        stream,
+        reader,
+        principal,
+        peer_pid,
+        first_frame,
+        share_id,
+        tailnet_owner,
+        0,
+        handshake_deadline,
+        timeouts,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_connected_client(
+    daemon: Arc<Daemon>,
+    mut stream: DaemonStream,
+    mut reader: std::io::BufReader<DaemonStream>,
+    principal: thurm_proto::Principal,
+    peer_pid: Option<u32>,
+    first_frame: Option<Vec<u8>>,
+    expected_share_id: Option<String>,
+    tailnet_owner: bool,
+    iroh_generation: u64,
+    handshake_deadline: Instant,
+    timeouts: ClientTimeouts,
+) {
     let (client, rx) = daemon.add_client();
-    if principal.kind == thurm_proto::PrincipalKind::Tailscale {
-        log::info!(
+    if let Some(share_id) = expected_share_id {
+        client.share_pending.store(true, Ordering::Release);
+        *client.expected_share_id.lock() = Some(share_id);
+        client.tailnet_owner.store(false, Ordering::Release);
+    } else {
+        client.tailnet_owner.store(tailnet_owner, Ordering::Release);
+    }
+    match principal.kind {
+        thurm_proto::PrincipalKind::Tailscale => log::info!(
             "client {} is {} over the tailnet ({})",
             client.id,
             principal.display,
             principal.via.as_deref().unwrap_or("?")
-        );
+        ),
+        thurm_proto::PrincipalKind::WireGuard => log::info!(
+            "client {} is {} over WireGuard ({})",
+            client.id,
+            principal.display,
+            principal.remote_addr.as_deref().unwrap_or("?")
+        ),
+        thurm_proto::PrincipalKind::Iroh => log::info!(
+            "client {} is {} over Iroh ({})",
+            client.id,
+            principal.display,
+            principal.node.as_deref().unwrap_or("?")
+        ),
+        thurm_proto::PrincipalKind::Peer => {}
     }
     *client.peer_pid.lock() = peer_pid;
+    client.iroh_generation.store(iroh_generation, Ordering::Release);
     *client.principal.lock() = Some(principal);
-    *client.socket.lock() = stream.try_clone().ok();
+    match &stream {
+        DaemonStream::Unix(s) => {
+            *client.socket.lock() = s.try_clone().ok();
+        }
+        DaemonStream::Wg(s) => {
+            *client.remote_stream.lock() = s
+                .try_clone()
+                .ok()
+                .map(crate::daemon::RemoteStreamHandle::WireGuard);
+        }
+        DaemonStream::Iroh(s) => {
+            *client.remote_stream.lock() = s
+                .try_clone()
+                .ok()
+                .map(crate::daemon::RemoteStreamHandle::Iroh);
+        }
+    }
     let write_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -425,7 +738,7 @@ fn handle_client_with_timeouts_and_trust(
     let mut hello_first = false;
     let mut opened = None;
     loop {
-        if first_frame.is_none() && !handshake_done {
+        if first_frame.is_none() && (!handshake_done || client.share_pending.load(Ordering::Acquire)) {
             let Some(remaining) = handshake_deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -441,7 +754,7 @@ fn handle_client_with_timeouts_and_trust(
             if client.mobile.load(Ordering::Relaxed) {
                 silence_limited = true;
                 let _ = reader.get_ref().set_read_timeout(Some(mobile_silence()));
-            } else if handshake_done && ping_seen {
+            } else if handshake_done && !client.share_pending.load(Ordering::Acquire) && ping_seen {
                 silence_limited = true;
                 let _ = reader
                     .get_ref()
@@ -459,6 +772,7 @@ fn handle_client_with_timeouts_and_trust(
                 Ok(env) => {
                     requests += 1;
                     let is_hello = matches!(env.request, Request::Hello { .. });
+                    let is_auth_share = matches!(env.request, Request::AuthenticateShare { .. });
                     if matches!(env.request, Request::Ping) {
                         ping_seen = true;
                     }
@@ -468,6 +782,7 @@ fn handle_client_with_timeouts_and_trust(
                     if let Request::StreamOpen { ticket } = &env.request
                         && requests == 2
                         && hello_first
+                        && !client.is_share_or_pending()
                     {
                         let principal = client.principal.lock().clone().unwrap_or_default();
                         match daemon.streams.claim(ticket, &principal) {
@@ -485,12 +800,26 @@ fn handle_client_with_timeouts_and_trust(
                             }
                         }
                     }
+                    let was_auth = client.is_share_authenticated();
                     daemon.handle(&client, env.id, env.request);
+                    if is_auth_share
+                        && (!was_auth && !client.is_share_authenticated()
+                            || client.revoked.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
                     if !handshake_done && is_hello {
                         handshake_done = true;
-                        if !silence_limited {
+                        if !silence_limited && !client.share_pending.load(Ordering::Acquire) {
                             let _ = reader.get_ref().set_read_timeout(None);
                         }
+                    }
+                    if is_auth_share
+                        && handshake_done
+                        && !silence_limited
+                        && !client.share_pending.load(Ordering::Acquire)
+                    {
+                        let _ = reader.get_ref().set_read_timeout(None);
                     }
                 }
                 // A request this daemon doesn't know (a newer client): answer it with an
@@ -557,7 +886,7 @@ fn handle_client_with_timeouts_and_trust(
         id: request,
         result: Ok(Response::Ok),
     };
-    if codec::write_message(&mut &stream, &ok).is_err() {
+    if codec::write_message(&mut stream, &ok).is_err() {
         daemon
             .transfers
             .fail_claimed(&reservation.kind, "the connection was lost");
@@ -903,6 +1232,89 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("handler should exit after client drops");
         join.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailnet_ingress_propagates_owner_only_for_authenticated_helper() {
+        let dir = std::env::temp_dir().join(format!("thurm-server-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            sock.clone(),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let write_ingress_with_raw_owner =
+            |stream: &mut UnixStream, display: &str, is_owner: Option<bool>| {
+                use std::io::Write;
+                let mut payload = format!(
+                    "{{\"kind\":\"tailscale\",\"display\":\"{display}\",\"via\":\"node\""
+                );
+                if let Some(owner) = is_owner {
+                    payload.push_str(&format!(",\"is_owner\":{owner}"));
+                }
+                payload.push('}');
+                let bytes = payload.as_bytes();
+                stream
+                    .write_all(&thurm_proto::tailnet::INGRESS_MAGIC.to_le_bytes())
+                    .unwrap();
+                stream
+                    .write_all(&(bytes.len() as u32).to_le_bytes())
+                    .unwrap();
+                stream.write_all(bytes).unwrap();
+                stream.flush().unwrap();
+            };
+
+        let run_case = |allow_unverified: bool, helper_pid: Option<u32>, is_owner: Option<bool>| {
+            daemon
+                .tailnet
+                .set_test_helper_pid(helper_pid.map_or(-1, |p| p as i32));
+            let mut client_end = UnixStream::connect(&sock).unwrap();
+            let (server_end, _) = listener.accept().unwrap();
+            let d = daemon.clone();
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let join = std::thread::spawn(move || {
+                handle_client_with_timeout_and_trust(
+                    d,
+                    server_end,
+                    Duration::from_secs(2),
+                    allow_unverified,
+                );
+                let _ = done_tx.send(());
+            });
+            write_ingress_with_raw_owner(&mut client_end, "peer@example", is_owner);
+            let client =
+                thurm_client::Client::from_stream(client_end, "ios", true, &[], |_| {}, || {})
+                    .expect("hello handshake");
+            let res = client.request(Request::HostBookGet);
+            drop(client);
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            join.join().unwrap();
+            daemon.tailnet.set_test_helper_pid(-1);
+            res
+        };
+
+        // 1. Authenticated helper ingress with `is_owner: true` -> HostBookGet authorized.
+        assert!(matches!(
+            run_case(false, Some(std::process::id()), Some(true)),
+            Ok(Response::HostBook(_))
+        ));
+
+        // 2. Authenticated helper ingress with `is_owner: false` -> denied.
+        assert!(run_case(false, Some(std::process::id()), Some(false)).is_err());
+
+        // 3. Authenticated helper ingress with omitted `is_owner` -> denied (fail-closed).
+        assert!(run_case(false, Some(std::process::id()), None).is_err());
+
+        // 4. Unverified harness ingress (`allow_unverified = true`, no helper PID) asserting
+        // `is_owner: true` -> STILL denied (`came_from_helper` is false).
+        assert!(run_case(true, None, Some(true)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use thurm_wg::{WgTunnel, WgUdpSocket};
 
 use crate::crypto::{Crypto, NO_TIMESTAMP, Packet, TO_CLIENT};
 use crate::fragment::{self, Assembly};
@@ -60,7 +61,67 @@ pub enum MoshEvent {
 enum Cmd {
     Event(UserEvent),
     Wake(Option<IpAddr>),
+    WakeWg(Arc<WgTunnel>),
     Close,
+}
+
+enum SocketBackend {
+    Udp(UdpSocket),
+    Wg {
+        tunnel: Arc<WgTunnel>,
+        socket: WgUdpSocket,
+    },
+}
+
+impl SocketBackend {
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Udp(socket) => socket.recv(buf).await,
+            Self::Wg { socket, .. } => socket.recv(buf).await,
+        }
+    }
+
+    async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Udp(socket) => socket.send(buf).await,
+            Self::Wg { socket, .. } => socket.send(buf).await,
+        }
+    }
+
+    fn resocket(&mut self, addr: SocketAddr) -> io::Result<()> {
+        match self {
+            Self::Udp(socket) => {
+                *socket = socket_for(addr)?;
+                Ok(())
+            }
+            Self::Wg { tunnel, socket } => {
+                *socket = tunnel.connect_udp(addr).map_err(io::Error::from)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn switch_wg(&mut self, new_tunnel: Arc<WgTunnel>, addr: SocketAddr) -> io::Result<()> {
+        match self {
+            Self::Wg { tunnel, socket } => {
+                let next = new_tunnel.connect_udp(addr).map_err(io::Error::from)?;
+                *tunnel = new_tunnel;
+                *socket = next;
+                Ok(())
+            }
+            Self::Udp(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot switch an OS UDP mosh session to a WireGuard tunnel",
+            )),
+        }
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Udp(_) => None,
+            Self::Wg { socket, .. } => socket.peer_addr(),
+        }
+    }
 }
 
 /// A running session. Dropping it ends the session's task (the server lives on until its own
@@ -97,6 +158,46 @@ impl MoshSession {
             let _guard = rt.enter();
             socket_for(addr)?
         };
+        Ok(Self::spawn_driver(
+            rt,
+            addr,
+            SocketBackend::Udp(socket),
+            key,
+            size,
+            on_event,
+        ))
+    }
+
+    /// Starts talking to `mosh-server` at `addr` strictly over `tunnel`'s userspace WireGuard
+    /// UDP stack (`WgTunnel::connect_udp`), never opening an OS UDP socket or performing DNS.
+    pub fn start_wg(
+        rt: &tokio::runtime::Handle,
+        tunnel: Arc<WgTunnel>,
+        addr: SocketAddr,
+        key: [u8; 16],
+        size: (u16, u16),
+        on_event: impl FnMut(MoshEvent) + Send + 'static,
+    ) -> io::Result<MoshSession> {
+        let socket = tunnel.connect_udp(addr).map_err(io::Error::from)?;
+        let normalized_addr = socket.peer_addr().unwrap_or(addr);
+        Ok(Self::spawn_driver(
+            rt,
+            normalized_addr,
+            SocketBackend::Wg { tunnel, socket },
+            key,
+            size,
+            on_event,
+        ))
+    }
+
+    fn spawn_driver(
+        rt: &tokio::runtime::Handle,
+        addr: SocketAddr,
+        socket: SocketBackend,
+        key: [u8; 16],
+        size: (u16, u16),
+        on_event: impl FnMut(MoshEvent) + Send + 'static,
+    ) -> MoshSession {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut engine = Engine::new(Instant::now());
         engine.push(UserEvent::Resize {
@@ -121,7 +222,7 @@ impl MoshSession {
             on_event: Box::new(on_event),
         };
         rt.spawn(driver.run(rx));
-        Ok(MoshSession { tx, peer })
+        MoshSession { tx, peer }
     }
 
     /// The peer IP currently installed on the driver's UDP socket (updated only after `socket_for`
@@ -150,6 +251,12 @@ impl MoshSession {
     /// if a fresh socket can be opened to it.
     pub fn wake_at(&self, ip: IpAddr) {
         let _ = self.tx.send(Cmd::Wake(Some(ip)));
+    }
+
+    /// Moves a WireGuard-backed mosh session onto a replacement [`WgTunnel`] while keeping all
+    /// SSP, cryptographic, sequence, and anti-replay state intact.
+    pub fn wake_wg(&self, tunnel: Arc<WgTunnel>) {
+        let _ = self.tx.send(Cmd::WakeWg(tunnel));
     }
 
     pub fn close(&self) {
@@ -203,7 +310,7 @@ impl ReplayWindow {
 struct Driver {
     addr: SocketAddr,
     peer: Arc<Mutex<IpAddr>>,
-    socket: UdpSocket,
+    socket: SocketBackend,
     crypto: Crypto,
     engine: Engine,
     assembly: Assembly,
@@ -255,11 +362,12 @@ impl Driver {
                         if let Some(ip) = ip {
                             let next = SocketAddr::new(ip, self.addr.port());
                             if next != self.addr {
-                                match socket_for(next) {
-                                    Ok(s) => {
-                                        self.addr = next;
-                                        *self.peer.lock().unwrap_or_else(|e| e.into_inner()) = ip;
-                                        self.socket = s;
+                                match self.socket.resocket(next) {
+                                    Ok(()) => {
+                                        let actual = self.socket.peer_addr().unwrap_or(next);
+                                        self.addr = actual;
+                                        *self.peer.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            actual.ip();
                                         self.assembly.reset_partial();
                                         self.last_resocket = Instant::now();
                                     }
@@ -274,6 +382,10 @@ impl Driver {
                         } else {
                             self.resocket();
                         }
+                        self.engine.force_send();
+                    }
+                    Some(Cmd::WakeWg(tunnel)) => {
+                        self.resocket_wg(tunnel);
                         self.engine.force_send();
                     }
                 },
@@ -298,12 +410,21 @@ impl Driver {
     }
 
     fn resocket(&mut self) {
-        match socket_for(self.addr) {
-            Ok(s) => {
-                self.socket = s;
+        match self.socket.resocket(self.addr) {
+            Ok(()) => {
                 self.assembly.reset_partial();
             }
             Err(e) => log::debug!("mosh: new socket: {e}"),
+        }
+        self.last_resocket = Instant::now();
+    }
+
+    fn resocket_wg(&mut self, tunnel: Arc<WgTunnel>) {
+        match self.socket.switch_wg(tunnel, self.addr) {
+            Ok(()) => {
+                self.assembly.reset_partial();
+            }
+            Err(e) => log::debug!("mosh: new wg tunnel socket for {}: {e}", self.addr),
         }
         self.last_resocket = Instant::now();
     }

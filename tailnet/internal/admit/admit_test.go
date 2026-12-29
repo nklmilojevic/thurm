@@ -54,3 +54,50 @@ func TestOwnerByLogin(t *testing.T) {
 		t.Fatalf("unknown owner admitted an anonymous caller: %v", err)
 	}
 }
+
+func TestIsOwner(t *testing.T) {
+	owner := Caller{UserID: 7, LoginName: "me@example.com"}
+	other := Caller{UserID: 8, LoginName: "you@example.com"}
+	taggedOwner := Caller{UserID: 7, LoginName: "me@example.com", Tags: []string{"tag:ci"}}
+
+	// Owner by UserID matches regardless of AllowAll.
+	for _, allowAll := range []bool{false, true} {
+		p := Policy{OwnerID: 7, AllowAll: allowAll}
+		if !p.IsOwner(owner) {
+			t.Fatalf("owner rejected (allowAll=%v)", allowAll)
+		}
+		if p.IsOwner(other) {
+			t.Fatalf("non-owner marked owner (allowAll=%v)", allowAll)
+		}
+		if p.IsOwner(taggedOwner) {
+			t.Fatalf("tagged caller marked owner (allowAll=%v)", allowAll)
+		}
+		// Tagged node/host has no owner even when AllowAll is true.
+		taggedHost := Policy{OwnerID: 7, OwnerTags: []string{"tag:thurm"}, AllowAll: allowAll}
+		if taggedHost.IsOwner(owner) {
+			t.Fatalf("owner admitted on tagged host (allowAll=%v)", allowAll)
+		}
+	}
+
+	// Owner by OwnerLogin (used behind tailscale serve where OwnerID == 0).
+	servePolicy := Policy{OwnerLogin: "Me@Example.com", AllowAll: true}
+	if !servePolicy.IsOwner(Caller{LoginName: "me@example.com"}) {
+		t.Fatal("serve owner rejected")
+	}
+	if servePolicy.IsOwner(Caller{LoginName: "you@example.com"}) {
+		t.Fatal("serve non-owner marked owner")
+	}
+	if servePolicy.IsOwner(Caller{LoginName: "me@example.com", Tags: []string{"tag:ci"}}) {
+		t.Fatal("serve tagged caller marked owner")
+	}
+
+	// When OwnerID != 0, matching login alone without matching UserID is rejected.
+	if (Policy{OwnerID: 7, OwnerLogin: "me@example.com", AllowAll: true}).IsOwner(Caller{LoginName: "me@example.com"}) {
+		t.Fatal("zero UserID matched when OwnerID != 0")
+	}
+
+	// Empty policy never matches an anonymous caller.
+	if (Policy{AllowAll: true}).IsOwner(Caller{}) {
+		t.Fatal("empty policy marked empty caller as owner")
+	}
+}

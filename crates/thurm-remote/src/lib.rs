@@ -17,22 +17,29 @@
 //! - [`transfer`]: files up to a host and back, on streams through its daemon.
 
 pub mod add;
+pub mod direct;
+pub mod discover;
 pub mod doctor;
 pub mod forward;
+pub mod git_safety;
 pub mod handoff;
+pub mod handoff_bundle;
 pub mod install;
+pub mod iroh;
 pub mod pairing;
 pub mod policy;
 pub mod ssh;
 pub mod tailnet;
+pub mod task;
 pub mod transfer;
 pub mod tunnel;
+pub mod wireguard;
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use ssh::{RemoteExec, Ssh, SshError};
+pub use ssh::{RemoteExec, Ssh, SshAgentConfig, SshError};
 
 /// What `thurm remote-info` prints on a host (JSON), so the app can tell whether that host
 /// runs its build without a daemon connection.
@@ -81,6 +88,14 @@ pub fn ssh_for(remote: &thurm_config::RemoteConfig) -> Result<Ssh, String> {
         .ssh_target()
         .ok_or_else(|| no_ssh_target(&remote.name))?;
     Ssh::new(target)
+}
+
+/// ssh to `remote`'s ssh target with `cfg`'s `ssh_agent` settings applied.
+pub fn ssh_for_config(
+    cfg: &thurm_config::Config,
+    remote: &thurm_config::RemoteConfig,
+) -> Result<Ssh, String> {
+    ssh_for(remote).map(|ssh| ssh.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone()))
 }
 
 /// The Rust target this code was built for (`thurm_proto::BUILD` names the version).
@@ -258,6 +273,18 @@ pub fn probe_and_start(
 ) -> Result<(HostInfo, Option<i32>), SshError> {
     let arg = configured_socket.unwrap_or("");
     let out = ssh.run(PROBE_AND_START, &[arg], None, Duration::from_secs(30))?;
+    Ok(parse_probe_and_start(&out))
+}
+
+/// Like [`probe_and_start`], aborting promptly and killing the child `ssh` process when `cancel`
+/// becomes `true`.
+pub fn probe_and_start_cancellable(
+    ssh: &Ssh,
+    configured_socket: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(HostInfo, Option<i32>), SshError> {
+    let arg = configured_socket.unwrap_or("");
+    let out = ssh.run_cancellable(PROBE_AND_START, &[arg], None, Duration::from_secs(30), cancel)?;
     Ok(parse_probe_and_start(&out))
 }
 

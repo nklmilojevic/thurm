@@ -50,6 +50,49 @@ pub enum PrincipalKind {
     Peer,
     /// A tailnet caller Tailscale identified.
     Tailscale,
+    /// A WireGuard peer authenticated by its Curve25519 static public key.
+    WireGuard,
+    /// An Iroh peer authenticated by its Ed25519 EndpointId over QUIC.
+    Iroh,
+}
+
+/// One allowlisted peer reported by [`IrohStatus`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohPeerInfo {
+    pub name: Option<String>,
+    pub endpoint_id: String,
+    /// Where this peer entry came from (`"config"` or `"paired"`).
+    pub source: String,
+}
+
+/// The state of serving over Iroh peer-to-peer QUIC, as [`crate::Request::IrohStatus`] answers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub endpoint_id: Option<String>,
+    pub relay_url: Option<String>,
+    pub paired_peers: Vec<IrohPeerInfo>,
+    pub error: Option<String>,
+}
+
+/// Result of [`crate::Request::IrohRevokePeer`], distinguishing removed pairings from endpoints
+/// whose access was actually revoked (as opposed to endpoints still statically allowlisted in
+/// `[[iroh.listen.peers]]`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohRevokeOutcome {
+    /// Number of paired entries removed from `iroh-peers.json`.
+    pub removed_paired: usize,
+    /// Endpoint IDs removed from the live allowlist and disconnected.
+    pub revoked_endpoint_ids: Vec<String>,
+    /// Endpoint IDs whose pairing was removed, but that remain allowlisted via static
+    /// `[[iroh.listen.peers]]` entries (and therefore were not disconnected).
+    pub still_statically_allowed: Vec<String>,
+    /// Updated listener status snapshot.
+    pub status: IrohStatus,
 }
 
 /// The state of serving over Tailscale, as `TailscaleStatus` answers and
@@ -173,6 +216,19 @@ impl<'de> Deserialize<'de> for HttpsState {
     }
 }
 
+/// Ingress preamble written by `thurm-tailnet` before the first frame on `thurmd.sock`.
+///
+/// Wraps [`Principal`] via `#[serde(flatten)]` so [`Principal`]'s postcard wire layout stays
+/// unchanged while allowing tailnet share gateways to carry an optional `share_id`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IngressPreamble {
+    #[serde(flatten)]
+    pub principal: Principal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+}
+
 /// Starts a connection on the daemon's socket for a tailnet caller: [`INGRESS_MAGIC`], the
 /// JSON length, then `principal` as JSON. The daemon reads it before the first frame.
 pub fn write_ingress<W: Write>(w: &mut W, principal: &Principal) -> io::Result<()> {
@@ -189,8 +245,32 @@ pub fn write_ingress<W: Write>(w: &mut W, principal: &Principal) -> io::Result<(
     w.flush()
 }
 
-/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read.
-pub fn read_ingress<R: Read>(r: &mut R) -> io::Result<Principal> {
+/// Starts a connection on the daemon's socket for a tailnet caller with an optional share id:
+/// [`INGRESS_MAGIC`], the JSON length, then `preamble` as JSON.
+pub fn write_ingress_with_share<W: Write>(
+    w: &mut W,
+    preamble: &IngressPreamble,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(preamble)?;
+    if json.len() > MAX_INGRESS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ingress preamble too large",
+        ));
+    }
+    w.write_all(&INGRESS_MAGIC.to_le_bytes())?;
+    w.write_all(&(json.len() as u32).to_le_bytes())?;
+    w.write_all(&json)?;
+    w.flush()
+}
+
+/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read, returning
+/// both the sanitized [`IngressPreamble`] (`principal` + optional `share_id`) and whether the
+/// helper's admission policy verified the caller as the tailnet owner (`is_owner`).
+///
+/// Older helpers omitting `is_owner` fail closed to `false`. Connections carrying a `share_id`
+/// also fail closed on `is_owner` (`false`) so share sessions never claim owner privileges.
+pub fn read_ingress_with_share<R: Read>(r: &mut R) -> io::Result<(IngressPreamble, bool)> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -202,11 +282,42 @@ pub fn read_ingress<R: Read>(r: &mut R) -> io::Result<Principal> {
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
-    let mut principal: Principal = serde_json::from_slice(&buf)?;
+    #[derive(Deserialize)]
+    struct IngressEnvelope {
+        #[serde(flatten)]
+        principal: Principal,
+        #[serde(default)]
+        share_id: Option<String>,
+        #[serde(default)]
+        is_owner: Option<bool>,
+    }
+    let mut env: IngressEnvelope = serde_json::from_slice(&buf)?;
     // Only tailnet callers come in this way; a preamble can't claim a local peer's uid.
-    principal.kind = PrincipalKind::Tailscale;
-    principal.uid = None;
-    Ok(principal)
+    env.principal.kind = PrincipalKind::Tailscale;
+    env.principal.uid = None;
+    let share_id = env.share_id.filter(|s| !s.is_empty());
+    let is_owner = env.is_owner.unwrap_or(false) && share_id.is_none();
+    Ok((
+        IngressPreamble {
+            principal: env.principal,
+            share_id,
+        },
+        is_owner,
+    ))
+}
+
+/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read, returning
+/// both the sanitized [`Principal`] and whether the helper's admission policy verified the caller
+/// as the tailnet owner (`is_owner`).
+///
+/// Older helpers omitting `is_owner` fail closed to `false`.
+pub fn read_ingress_with_owner<R: Read>(r: &mut R) -> io::Result<(Principal, bool)> {
+    read_ingress_with_share(r).map(|(preamble, is_owner)| (preamble.principal, is_owner))
+}
+
+/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read.
+pub fn read_ingress<R: Read>(r: &mut R) -> io::Result<Principal> {
+    read_ingress_with_owner(r).map(|(principal, _)| principal)
 }
 
 /// Whether `name` can be the node's name on the tailnet: one DNS label of 1 to 63 ASCII
@@ -252,13 +363,158 @@ mod tests {
     }
 
     #[test]
-    fn ingress_cannot_claim_a_peer() {
-        let json = br#"{"kind":"peer","uid":0,"display":"root"}"#;
-        let mut buf = (json.len() as u32).to_le_bytes().to_vec();
-        buf.extend_from_slice(json);
-        let p = read_ingress(&mut &buf[..]).unwrap();
-        assert_eq!(p.kind, PrincipalKind::Tailscale);
-        assert_eq!(p.uid, None);
+    fn ingress_cannot_claim_a_peer_or_wireguard() {
+        for json in [
+            &br#"{"kind":"peer","uid":0,"display":"root"}"#[..],
+            &br#"{"kind":"wire_guard","uid":0,"node":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","display":"wg"}"#[..],
+            &br#"{"kind":"iroh","uid":0,"node":"ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6","display":"iroh"}"#[..],
+        ] {
+            let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(json);
+            let p = read_ingress(&mut &buf[..]).unwrap();
+            assert_eq!(p.kind, PrincipalKind::Tailscale);
+            assert_eq!(p.uid, None);
+        }
+    }
+
+    #[test]
+    fn principal_kind_wireguard_roundtrips_and_preserves_discriminants() {
+        assert_eq!(postcard::to_stdvec(&PrincipalKind::Peer).unwrap(), vec![0]);
+        assert_eq!(
+            postcard::to_stdvec(&PrincipalKind::Tailscale).unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&PrincipalKind::WireGuard).unwrap(),
+            vec![2]
+        );
+        assert_eq!(postcard::to_stdvec(&PrincipalKind::Iroh).unwrap(), vec![3]);
+        let p = Principal {
+            kind: PrincipalKind::WireGuard,
+            display: "alice".into(),
+            node: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            remote_addr: Some("10.77.0.2:54321".into()),
+            via: Some("wireguard".into()),
+            ..Default::default()
+        };
+        let bytes = postcard::to_stdvec(&p).unwrap();
+        assert_eq!(postcard::from_bytes::<Principal>(&bytes).unwrap(), p);
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Principal>(&json).unwrap(), p);
+
+        let iroh_p = Principal {
+            kind: PrincipalKind::Iroh,
+            display: "phone".into(),
+            node: Some("ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into()),
+            via: Some("iroh".into()),
+            ..Default::default()
+        };
+        let iroh_bytes = postcard::to_stdvec(&iroh_p).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Principal>(&iroh_bytes).unwrap(),
+            iroh_p
+        );
+        let iroh_json = serde_json::to_string(&iroh_p).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Principal>(&iroh_json).unwrap(),
+            iroh_p
+        );
+    }
+
+    #[test]
+    fn iroh_status_roundtrips_postcard_and_json() {
+        let status = IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some(
+                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+            ),
+            relay_url: Some("https://relay.example.com".into()),
+            paired_peers: vec![IrohPeerInfo {
+                name: Some("iphone".into()),
+                endpoint_id: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                source: "paired".into(),
+            }],
+            error: None,
+        };
+        let bytes = postcard::to_stdvec(&status).unwrap();
+        assert_eq!(postcard::from_bytes::<IrohStatus>(&bytes).unwrap(), status);
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<IrohStatus>(&json).unwrap(), status);
+        let default_from_empty: IrohStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_from_empty, IrohStatus::default());
+    }
+
+    #[test]
+    fn ingress_with_owner_parses_flag_and_fails_closed_when_absent() {
+        let make_frame = |json: &[u8]| {
+            let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(json);
+            buf
+        };
+
+        let yes = make_frame(br#"{"kind":"peer","uid":0,"display":"me@example.com","is_owner":true,"via":"node"}"#);
+        let (p_yes, is_owner_yes) = read_ingress_with_owner(&mut &yes[..]).unwrap();
+        assert!(is_owner_yes);
+        assert_eq!(p_yes.kind, PrincipalKind::Tailscale);
+        assert_eq!(p_yes.uid, None);
+        assert_eq!(p_yes.display, "me@example.com");
+
+        let no = make_frame(br#"{"kind":"tailscale","display":"other@example.com","is_owner":false}"#);
+        let (p_no, is_owner_no) = read_ingress_with_owner(&mut &no[..]).unwrap();
+        assert!(!is_owner_no);
+        assert_eq!(p_no.display, "other@example.com");
+
+        let omitted = make_frame(br#"{"kind":"tailscale","display":"legacy@example.com"}"#);
+        let (p_legacy, is_owner_legacy) = read_ingress_with_owner(&mut &omitted[..]).unwrap();
+        assert!(!is_owner_legacy);
+        assert_eq!(p_legacy.display, "legacy@example.com");
+    }
+
+    #[test]
+    fn ingress_with_share_roundtrips_and_suppresses_owner_on_share() {
+        let p = Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "guest@example.com".into(),
+            user_id: Some(99),
+            login_name: Some("guest@example.com".into()),
+            node: Some("laptop".into()),
+            via: Some("node".into()),
+            ..Default::default()
+        };
+        let preamble = IngressPreamble {
+            principal: p.clone(),
+            share_id: Some("AbCdEf0123456789_-abcd".into()),
+        };
+        let mut buf = Vec::new();
+        write_ingress_with_share(&mut buf, &preamble).unwrap();
+        let magic = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        assert_eq!(magic, INGRESS_MAGIC);
+        let (decoded, is_owner) = read_ingress_with_share(&mut &buf[4..]).unwrap();
+        assert_eq!(decoded, preamble);
+        assert!(!is_owner);
+
+        // Even if is_owner: true and kind: peer are sent alongside share_id, share fails closed.
+        let spoof = br#"{"kind":"peer","uid":0,"display":"owner@example.com","is_owner":true,"share_id":"AbCdEf0123456789_-abcd","via":"node"}"#;
+        let mut frame = (spoof.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(spoof);
+        let (decoded_spoof, is_owner_spoof) = read_ingress_with_share(&mut &frame[..]).unwrap();
+        assert!(!is_owner_spoof);
+        assert_eq!(decoded_spoof.principal.kind, PrincipalKind::Tailscale);
+        assert_eq!(decoded_spoof.principal.uid, None);
+        assert_eq!(
+            decoded_spoof.share_id.as_deref(),
+            Some("AbCdEf0123456789_-abcd")
+        );
+
+        // Without share_id, is_owner: true is preserved.
+        let owner_no_share = br#"{"kind":"tailscale","display":"owner@example.com","is_owner":true,"via":"node"}"#;
+        let mut owner_frame = (owner_no_share.len() as u32).to_le_bytes().to_vec();
+        owner_frame.extend_from_slice(owner_no_share);
+        let (decoded_owner, is_owner_ok) = read_ingress_with_share(&mut &owner_frame[..]).unwrap();
+        assert!(is_owner_ok);
+        assert_eq!(decoded_owner.share_id, None);
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod grid;
 mod helper;
 mod input;
 mod launch;
+mod layout;
 #[cfg(test)]
 mod live_tests;
 mod nvim;

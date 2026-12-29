@@ -136,6 +136,11 @@ fn mark(id: &str, name: &str, processes: &[&str], color: &str, ink: &str) -> Pro
 /// One entry per name: pane titles show it in place of the process name.
 pub fn builtin_programs() -> Vec<ProgramDef> {
     vec![
+        ProgramDef {
+            color: Some("#57a143".into()),
+            ink: Some("#ffffff".into()),
+            ..def("thurm-nvim", "Neovim", &["thurm-nvim"], "neovim")
+        },
         mark("neovim", "Neovim", &["nvim"], "#57a143", "#ffffff"),
         mark("vim", "Vim", &["vim", "vi", "gvim"], "#019733", "#ffffff"),
         mark("sofka", "Sofka", &["sofka"], "#1e1e2e", "#b4befe"),

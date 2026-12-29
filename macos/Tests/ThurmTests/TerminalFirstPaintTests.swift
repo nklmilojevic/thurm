@@ -351,7 +351,8 @@ final class TerminalFirstPaintTests: XCTestCase {
         XCTAssertTrue(view.hasDrawn)
         XCTAssertFalse(view.needsRender)
 
-        // Hiding and unhiding when unchanged skips redundant GPU work (layer keeps its image).
+        // Hiding and unhiding invalidates the clean-frame stamp so a surface reclaimed by
+        // WindowServer while hidden always presents a fresh Metal drawable on return.
         view.isHidden = true
         XCTAssertFalse(view.subscribed)
         XCTAssertTrue(view.isFrameLinkPaused)
@@ -359,7 +360,7 @@ final class TerminalFirstPaintTests: XCTestCase {
         view.isHidden = false
         XCTAssertTrue(view.subscribed)
         XCTAssertFalse(view.waitingForResizeFrame)
-        XCTAssertEqual(layer.presentCount, 1)
+        XCTAssertEqual(layer.presentCount, 2)
         XCTAssertFalse(view.needsRender)
 
         // When the warm snapshot updated while hidden, unhiding paints synchronously at once.
@@ -369,7 +370,7 @@ final class TerminalFirstPaintTests: XCTestCase {
         MetalContext.shared?.waitForGPU()
         XCTAssertTrue(view.subscribed)
         XCTAssertFalse(view.waitingForResizeFrame)
-        XCTAssertEqual(layer.presentCount, 2)
+        XCTAssertEqual(layer.presentCount, 3)
         XCTAssertFalse(view.needsRender)
     }
 
@@ -541,5 +542,295 @@ final class TerminalFirstPaintTests: XCTestCase {
         )
         XCTAssertTrue(readback2.allSatisfy { $0 == sentinel2 },
                       "an upload straddling the old atlas height must survive the growth copy")
+    }
+
+    func testHoldGridSizeReleaseDoesNotLeaveWaitingForResizeFrameStuck() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(106))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        // 1) Already-sized pane: releasing holdGridSize when size == reportedSize clears waitingForResizeFrame immediately.
+        view.accessibilitySnapshot.show(lines: Array(repeating: "matched", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertTrue(view.hasDrawn)
+        XCTAssertFalse(view.waitingForResizeFrame)
+
+        view.holdGridSize = true
+        XCTAssertTrue(view.waitingForResizeFrame)
+        view.holdGridSize = false
+        XCTAssertFalse(view.waitingForResizeFrame, "releasing holdGridSize on an already-sized pane must clear waitingForResizeFrame")
+
+        // 2) Mismatched remote pane (e.g. another client owns size): releasing holdGridSize when
+        // size == reportedSize must arm the 250 ms fallback timeout instead of suppressing forever.
+        view.accessibilitySnapshot.show(lines: ["remote-40-cols"], cols: 40)
+        view.holdGridSize = true
+        XCTAssertTrue(view.waitingForResizeFrame)
+        view.holdGridSize = false
+        XCTAssertTrue(view.waitingForResizeFrame)
+
+        let beforeTimeout = layer.presentCount
+        view.renderNow()
+        XCTAssertEqual(layer.presentCount, beforeTimeout, "mismatched frame is initially held while waiting for resize")
+
+        // Wait for the 250 ms timeout to expire and unblock rendering.
+        let exp = expectation(description: "resize timeout clears waitingForResizeFrame after holdGridSize release")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertFalse(view.waitingForResizeFrame, "250 ms timeout must clear waitingForResizeFrame after holdGridSize release")
+        XCTAssertTrue(view.resizeTimedOut)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, beforeTimeout + 1, "timed-out mismatched remote pane must paint without waiting for user input")
+    }
+
+    func testWindowOcclusionInvalidatesCleanFrameSkipOnReturn() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(107))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "idle-remote", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let drawsBeforeOcclusion = layer.presentCount
+        XCTAssertGreaterThan(drawsBeforeOcclusion, 0)
+
+        // Window becomes occluded (Space switch / minimize / lid close), then returns visible
+        // with no new PTY output. Returning must present a fresh drawable in case WindowServer
+        // reclaimed the Metal surface while occluded.
+        window.mockOcclusionState = []
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        XCTAssertFalse(view.subscribed)
+
+        window.mockOcclusionState = [.visible]
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        MetalContext.shared?.waitForGPU()
+        XCTAssertTrue(view.subscribed)
+        XCTAssertEqual(layer.presentCount, drawsBeforeOcclusion + 1,
+                       "returning from window occlusion must present a fresh Metal drawable even when grid content is unchanged")
+    }
+
+    func testInvalidSnapshotDrawDoesNotMarkHasDrawnSoMismatchedAttachPaintsImmediately() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(108))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        XCTAssertFalse(view.accessibilitySnapshot.valid)
+        XCTAssertTrue(view.waitingForResizeFrame)
+
+        // Simulate slow remote attach exceeding the 250 ms resize timeout while snapshot is still invalid.
+        let exp = expectation(description: "initial resize timeout fires before attach")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, 1, "background clear draws once on timeout")
+        XCTAssertFalse(view.hasDrawn, "blank draw with invalid snapshot must not set hasDrawn")
+
+        // A layout resize arrives before attach, arming waitingForResizeFrame again.
+        view.setFrameSize(NSSize(width: 900, height: 420))
+        XCTAssertTrue(view.waitingForResizeFrame)
+
+        // When the remote attach finally lands (even at a mismatched size), it must paint immediately
+        // rather than getting suppressed behind the earlier blank timeout draw.
+        view.accessibilitySnapshot.show(lines: ["remote-prompt$ "], cols: 40)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, 2, "first valid attach must paint immediately even if mismatched")
+        XCTAssertTrue(view.hasDrawn)
+    }
+
+    func testResubscribeInvalidatesSnapshotGenerationWhilePreservingDisplayedFrame() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(109))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        _ = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: ["before-reconnect"], cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertTrue(view.accessibilitySnapshot.valid)
+        XCTAssertFalse(view.accessibilitySnapshot.isGenerationInvalidatedForTesting)
+
+        view.resubscribe()
+        XCTAssertTrue(view.accessibilitySnapshot.valid, "resubscribe must preserve displayed cells until the fresh attach lands")
+        XCTAssertTrue(view.accessibilitySnapshot.isGenerationInvalidatedForTesting,
+                      "resubscribe must invalidate cached generation so a fresh FFI connection restarting at generation 1 is never skipped")
+    }
+
+    func testWindowOcclusionBecomingVisibleWithoutPriorHiddenEdgeStillPresentsFreshDrawable() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(110))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "idle-agent", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let before = layer.presentCount
+        XCTAssertGreaterThan(before, 0)
+
+        // Even if macOS coalesced the non-visible occlusion edge (Space switch / notification
+        // activation), receiving didChangeOcclusionState with .visible must clear lastDrawnStamp
+        // and mark the view dirty so the next render presents a fresh drawable.
+        window.mockOcclusionState = [.visible]
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        XCTAssertTrue(view.needsRender)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, before + 1)
+    }
+
+    func testInvalidatePresentedFrameForcesFreshDrawableForIdlePane() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(111))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "idle-pane", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let before = layer.presentCount
+
+        // Steady-state clean draw skips.
+        view.renderNow()
+        XCTAssertEqual(layer.presentCount, before)
+
+        // Notification activation / appDidBecomeActive invalidates the presented frame so an
+        // idle pane always presents a fresh Metal drawable without waiting for user input.
+        view.invalidatePresentedFrame()
+        XCTAssertTrue(view.needsRender)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, before + 1)
+    }
+
+    func testPreMountSafeAreaInsetsAvoidSpuriousTallFrameBeforeWindowAttach() throws {
+        let pane = PaneKey.local(112)
+        let content = TabContentView(root: .leaf(pane), focused: pane, zoomed: nil)
+        defer { content.detachAll() }
+        let view = try XCTUnwrap(content.views[pane])
+
+        content.preMountSafeAreaInsets = NSEdgeInsets(top: 38, left: 0, bottom: 0, right: 0)
+        content.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        XCTAssertEqual(view.frame.minY, 38, accuracy: 0.5)
+        XCTAssertEqual(view.frame.height, 562, accuracy: 0.5,
+                       "pre-sized detached TabContentView must honor destination safe-area top inset before addSubview")
+    }
+
+    func testPresentsWithTransactionStaysEnabledAcrossRemountAndSteadyStateUpdates() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(113))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let backingLayer = try XCTUnwrap(view.layer as? CAMetalLayer)
+        XCTAssertTrue(backingLayer.presentsWithTransaction)
+
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+        view.accessibilitySnapshot.show(lines: Array(repeating: "first", count: view.rows), cols: view.cols)
+        view.renderNow()
+        XCTAssertTrue(layer.presentsWithTransaction)
+
+        // Steady-state update (e.g. cursor/focus or PTY echo right after mount) must NOT flip
+        // `presentsWithTransaction` back to false.
+        view.accessibilitySnapshot.show(lines: Array(repeating: "second", count: view.rows), cols: view.cols)
+        view.renderNow()
+        XCTAssertTrue(layer.presentsWithTransaction)
+
+        // Remount (tab/workspace switch) followed by steady-state draw must keep it true too.
+        view.removeFromSuperview()
+        window.contentView?.addSubview(view)
+        view.renderNow()
+        XCTAssertTrue(layer.presentsWithTransaction)
+        view.accessibilitySnapshot.show(lines: Array(repeating: "third", count: view.rows), cols: view.cols)
+        view.renderNow()
+        XCTAssertTrue(layer.presentsWithTransaction)
+        MetalContext.shared?.waitForGPU()
+    }
+
+    func testCALayerDelegateDisplayPresentsFreshDrawableAfterDetachedMountDraw() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(114))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "mounted", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let before = layer.presentCount
+        XCTAssertGreaterThan(before, 0)
+
+        // Clean-frame skip suppresses redundant renderNow() when unchanged.
+        view.renderNow()
+        XCTAssertEqual(layer.presentCount, before)
+
+        // Core Animation's display(_:) commit pass (fired once AppKit links the CALayer into the
+        // window hierarchy after addSubview) must present a fresh drawable despite unchanged state.
+        view.display(layer)
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, before + 1)
+    }
+
+    func testHideUnhideAndDeminiaturizePresentFreshDrawable() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(115))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "visible", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let afterInitial = layer.presentCount
+
+        // Hide and unhide (e.g., split zoom toggle): returning visible must paint a fresh frame.
+        view.isHidden = true
+        XCTAssertFalse(view.subscribed)
+        view.isHidden = false
+        MetalContext.shared?.waitForGPU()
+        XCTAssertTrue(view.subscribed)
+        XCTAssertEqual(layer.presentCount, afterInitial + 1)
+
+        // Deminiaturize notification invalidates clean-frame stamp so the next draw presents fresh.
+        let beforeDeminiaturize = layer.presentCount
+        NotificationCenter.default.post(name: NSWindow.didDeminiaturizeNotification, object: window)
+        XCTAssertTrue(view.needsRender)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, beforeDeminiaturize + 1)
     }
 }

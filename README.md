@@ -96,12 +96,16 @@ See the [agent guide](https://docs.thurm.rs/agents/) for setup and limits.
 
 ### Remote workspaces and repository handoff
 
-Connect to a Linux host or another Mac over SSH. Each host appears as a remote
-workspace. Its processes keep running when your Mac sleeps, changes networks,
-or quits Thurm. The app reconnects when the host becomes available.
+Connect to a Linux host or another Mac over SSH, Tailscale, userspace WireGuard,
+or peer-to-peer Iroh QUIC. Each host appears as a remote workspace. Its
+processes keep running when your Mac sleeps, changes networks, or quits Thurm.
+The app reconnects when the host becomes available.
 
-Thurm uses the system SSH client and your SSH configuration. It does not require
-a separate Thurm account or relay service. Agent forwarding is disabled.
+For SSH connections, Thurm uses the system SSH client and your SSH
+configuration, with agent forwarding disabled and no account or relay required.
+For NAT-traversed peer-to-peer connections, optional Iroh mode uses Ed25519
+mutual authentication over QUIC with n0's public relays or your own self-hosted
+[`thurm-iroh-relay`](https://docs.thurm.rs/iroh-relay/).
 
 A remote pane works like a local one. ⌘-click a `localhost` link a dev server
 prints there and Thurm opens the host's port on your Mac. Drop or paste files and
@@ -384,10 +388,11 @@ areas are:
 | `shell-integration/`, `completions/` | Shell integration and completion definitions |
 | `docs/` | Documentation site |
 
-Run the Rust checks, then the release script tests:
+Run the Rust checks (inside `nix develop`, or after `cargo install --locked cargo-nextest`), then the release script tests:
 
 ```sh
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
 cargo clippy --workspace --all-targets --locked -- -D warnings
 uv run --no-project python -m unittest discover -s macos/release -v
 ```

@@ -2,7 +2,8 @@
 //!
 //! Agents run in plain PTYs; we look at the pane's foreground process to recognize them and
 //! at the screen / output activity to infer whether they are working, idle or waiting for the
-//! user. Programs' own notifications (OSC 9/99/777) also flag "needs input".
+//! user. Programs' own notifications (OSC 9/99/777) also flag "needs input",
+//! except for response previews from Codex with structured turn reporting.
 //!
 //! Agents with hooks installed (`thurm hooks install`) report their state directly through
 //! `thurm agent-hook`; while the hooked agent is in the foreground that state wins over the
@@ -31,6 +32,11 @@ pub struct AgentTracker {
     pub last_kind: Option<String>,
     /// Set by a program notification; cleared when the user types.
     attention_flag: bool,
+    /// A generic OSC is an attention signal only for unstructured Codex.
+    /// Keep it separate so a later turn report never clears a real request.
+    codex_preview_pending: bool,
+    /// The writer of the root record, independent of named task updates.
+    pub(crate) program_root_pgrp: Option<u32>,
     since: Option<Instant>,
     hook: Option<HookState>,
     /// The pane's foreground process group, as last seen (monitor tick or hook event).
@@ -53,6 +59,8 @@ pub struct AgentTracker {
     retired_report_instances: std::collections::HashSet<String>,
     /// What the pane's programs reported about themselves, when it decides the status.
     program: Option<program::ProgramLead>,
+    /// The unseen root report when a named task leads the pane.
+    hidden_root: Option<program::ProgramLead>,
     /// The current state stands for a program only known from its report.
     from_program: bool,
     /// The current state before the program's report overrides it: what to fall back to once
@@ -70,6 +78,12 @@ pub struct AgentTracker {
     status_instance: Option<u32>,
     /// A session-start hook came since the state was last set: a new session starts anew.
     session_started: bool,
+    /// Monotonic floor for `AgentState::updated_at_ms` across transitions and `None` gaps so
+    /// replaced waiting episodes always emit a strictly greater marker.
+    last_updated_at_ms: Option<u64>,
+    /// Monotonic floor for `AgentState::status_since_ms` across non-`same_run` transitions and
+    /// `None` gaps so replaced waiting episodes always emit a strictly greater marker.
+    last_status_since_ms: Option<u64>,
 }
 
 /// What the on-device model said about the current agent session (`[ai]`).
@@ -139,9 +153,59 @@ struct HookState {
     permission: Option<u64>,
     /// Exact, un-summarized permission request text from the hook, when it carried real detail.
     permission_request: Option<String>,
+    /// True when the active permission prompt originated from a synchronous `PermissionRequest`
+    /// hook (`Request::AgentHookWithDecision`), so a delayed generic `Notification(permission_prompt)`
+    /// follow-up does not clobber it or broadcast a duplicate notification.
+    permission_from_request: bool,
+    /// True once a synchronous `PermissionRequest` prompt has been confirmed as mounted (either by
+    /// a delayed `Notification(permission_prompt)` follow-up or fresh screen output after opening).
+    permission_dialog_confirmed: bool,
+    /// Screen-readiness state for synchronous `PermissionRequest` prompts while waiting for their
+    /// interactive TUI dialog to mount.
+    permission_screen_confirm: PermissionScreenConfirm,
+    /// True while `[agents.policy]` evaluation is running off-lock for the active permission prompt,
+    /// locking out `monitor.rs` / `AiJob` from firing premature notifications.
+    policy_pending: bool,
+    /// True if `[agents.policy]` escalated the active permission prompt.
+    permission_escalated: bool,
+    /// Matched policy rule name for the active permission prompt, if any.
+    policy_rule: Option<String>,
+    /// Consecutive auto-denies in the current turn (breaks retry loops when exceeding limit).
+    consecutive_auto_denies: u8,
+    /// True after a policy auto-deny until consumed by a post-deny completion (`tool-complete`
+    /// in OpenCode `permission.replied`) or cleared by human input / new turn, so post-deny
+    /// tool completions do not reset `consecutive_auto_denies`.
+    last_policy_auto_denied: bool,
     /// On-disk JSONL conversation transcript path (kept separately from `TitleReader`, since
     /// Antigravity reads titles from `.pbtxt` annotations while its conversation lives in `.jsonl`).
     conversation_path: Option<std::path::PathBuf>,
+}
+
+/// Screen-readiness state for a synchronous `PermissionRequest` prompt while waiting for its
+/// interactive TUI dialog to mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PermissionScreenConfirm {
+    /// Prompt was not opened via synchronous `PermissionRequest`, or no baseline has been recorded.
+    #[default]
+    None,
+    /// Baseline had no permission menu anywhere on the visible screen at `(since_output_gen,
+    /// resize_gen)`. Confirms on a later `output_gen > since_output_gen` with unchanged
+    /// `resize_gen` showing a trailing approval dialog.
+    AwaitDialog {
+        since_output_gen: u64,
+        resize_gen: u64,
+    },
+    /// Baseline already had a permission menu somewhere on the visible screen at
+    /// `(opened_output_gen, resize_gen)`. Must first observe a menu-free full visible screen on a
+    /// later `output_gen` with unchanged `resize_gen`, then transition to `AwaitDialog`.
+    AwaitStaleErase {
+        opened_output_gen: u64,
+        resize_gen: u64,
+    },
+    /// Terminal geometry changed while waiting for screen confirmation (which can push a stale
+    /// menu into scrollback and later restore it on grow). Screen confirmation stays disabled for
+    /// this prompt; only a matching `Notification` hook can confirm readiness.
+    Disabled,
 }
 
 impl AgentTracker {
@@ -156,20 +220,218 @@ impl AgentTracker {
         self.current.as_ref()
     }
 
-    /// The program asked for attention (OSC notification) — sticky until user input.
-    pub fn flag_attention(&mut self) {
-        if self.current.is_some() {
+    fn codex_foreground(&self, group: Option<u32>) -> bool {
+        group.is_some_and(|g| g > 0 && Some(g) == self.fg_pgrp)
+            && self.report_owner.is_none()
+            && !self.from_program
+            && self.current.as_ref().is_some_and(|a| a.kind == "codex")
+    }
+
+    /// OSC 9 has no event type. Codex sends arbitrary response text (or
+    /// "Agent turn complete") and uses distinct labels for interactive asks.
+    pub fn flag_attention(&mut self, group: Option<u32>, title: &str, body: &str) {
+        if self.current.is_none() {
+            return;
+        }
+        if self.codex_foreground(group)
+            && matches!(title, "" | "Codex")
+            && !body.is_empty()
+            && ![
+                "Approval requested:",
+                "Approval requested by ",
+                "Codex wants to edit ",
+                "Plan mode prompt:",
+                "Question:",
+            ]
+            .iter()
+            .any(|prefix| body.starts_with(prefix))
+        {
+            if !self
+                .hook
+                .as_ref()
+                .is_some_and(|h| h.kind == "codex" && h.pgrp == group)
+            {
+                self.codex_preview_pending = true;
+            }
+        } else {
             self.attention_flag = true;
+        }
+    }
+
+    /// Check both orderings, including a result already acknowledged (seen).
+    /// Named tasks and other process groups cannot speak for the root.
+    pub fn resolve_codex_preview(
+        &mut self,
+        group: Option<u32>,
+        records: &[thurm_proto::ProgramRecord],
+    ) {
+        use thurm_proto::ProgramState;
+        if self.codex_preview_pending
+            && self.codex_foreground(group)
+            && records.iter().any(|r| {
+                r.id.is_empty()
+                    && r.app.as_deref() == Some("codex")
+                    && matches!(
+                        r.state,
+                        ProgramState::Working | ProgramState::Done | ProgramState::Error
+                    )
+            })
+        {
+            self.codex_preview_pending = false;
+        }
+    }
+
+    fn codex_before_hooks(&self) -> bool {
+        let Some(s) = &self.current else { return false };
+        // OSC 7501 sets hooked even before SessionStart and can switch to
+        // Working after admission. Require independent process detection.
+        let source_matches = match &self.program {
+            Some(p) => {
+                s.hooked
+                    && p.kind == "codex"
+                    && !self.hidden_root.as_ref().is_some_and(|r| r.kind != "codex")
+                    && (!p.id.is_empty()
+                        || matches!(s.status, AgentStatus::Idle | AgentStatus::Working))
+            }
+            None => !s.hooked && matches!(s.status, AgentStatus::Idle | AgentStatus::Working),
+        };
+        // An exited agent's hook is kept for resume. Only a known different
+        // process group rules it out as the current agent's hook.
+        let no_active_hook = match &self.hook {
+            None => true,
+            Some(h) => {
+                matches!((h.pgrp, self.fg_pgrp), (Some(old), Some(fg)) if old > 0 && fg > 0 && old != fg)
+            }
+        };
+        source_matches
+            && !self.from_program
+            && no_active_hook
+            && self.report_owner.is_none()
+            && s.kind == "codex"
+            && s.session_id.is_none()
+            && s.turns == 0
+    }
+
+    fn codex_child_leads(&self, agent: &AgentState) -> bool {
+        agent.kind == "codex"
+            && !self.from_program
+            && self.report_owner.is_none()
+            && self.program.as_ref().is_some_and(|p| !p.id.is_empty())
+    }
+
+    // A named task can rank above its parent in the pane. For the first
+    // prompt, use the root or (without one) the underlying hook or screen.
+    pub fn prompt_status(&self, agent: &AgentState) -> AgentStatus {
+        let Some(plain) = &self.plain else {
+            return agent.status;
+        };
+        // A finished overlay can hide legacy attention from the displayed
+        // status. Keep it in the prompt gate without changing the cached screen.
+        if self.codex_preview_pending && agent.kind == "codex" && !plain.hooked {
+            return AgentStatus::NeedsInput;
+        }
+        let status = if self.codex_child_leads(agent) {
+            self.hidden_root
+                .as_ref()
+                .map_or(plain.status, |root| root.status)
+        } else {
+            agent.status
+        };
+        // A retained result cannot finish a newer lifecycle turn, even if
+        // the last child clears and exposes the old root again.
+        if agent.kind == "codex"
+            && plain.hooked
+            && !self.from_program
+            && matches!(plain.status, AgentStatus::Working | AgentStatus::NeedsInput)
+            && matches!(status, AgentStatus::Done | AgentStatus::Error)
+        {
+            return plain.status;
+        }
+        status
+    }
+
+    pub fn prompt_admission_status(&self, agent: &AgentState) -> AgentStatus {
+        // An unseen result can mask a real question. Root ownership only
+        // resolves generic previews, never the underlying input request.
+        if agent.kind == "codex"
+            && matches!(agent.status, AgentStatus::Done | AgentStatus::Error)
+            && self
+                .plain
+                .as_ref()
+                .is_some_and(|s| s.status == AgentStatus::NeedsInput)
+        {
+            return AgentStatus::NeedsInput;
+        }
+        if agent.kind != "codex"
+            || agent.turns != 0
+            || self.report_owner.is_some()
+            || self.from_program
+        {
+            return agent.status;
+        }
+        // Preserve the pane's refusal for a busy or blocked lead. A finished
+        // child must not hide a busy screen, root or lifecycle hook.
+        if self.codex_child_leads(agent)
+            && let Some(plain) = &self.plain
+            && matches!(plain.status, AgentStatus::Working | AgentStatus::NeedsInput)
+        {
+            return plain.status;
+        }
+        match self.prompt_status(agent) {
+            active @ (AgentStatus::Working | AgentStatus::NeedsInput) => active,
+            _ => agent.status,
+        }
+    }
+
+    pub fn check_prompt_program(&mut self, group: Option<u32>, fresh_root: bool) {
+        if let Some(program) = &self.program {
+            let foreground = group.filter(|&g| Some(g) == self.fg_pgrp);
+            let root = if program.id.is_empty() {
+                Some(program)
+            } else {
+                self.hidden_root.as_ref()
+            };
+            let consistent = !root.is_some_and(|r| r.kind != program.kind);
+            let fresh_result = fresh_root
+                && !self
+                    .plain
+                    .as_ref()
+                    .is_some_and(|s| s.status == AgentStatus::NeedsInput)
+                && root.is_some_and(|r| matches!(r.status, AgentStatus::Done | AgentStatus::Error));
+            self.prompt.check_program(
+                foreground.filter(|_| consistent),
+                &program.kind,
+                fresh_result,
+            );
+        }
+    }
+
+    pub fn prompt_admitted(&mut self, deadline: Instant) {
+        if self.prompt.is_pending()
+            && self.codex_before_hooks()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|s| self.prompt_status(s) == AgentStatus::Idle)
+        {
+            self.prompt.expect_codex_session(deadline);
         }
     }
 
     pub fn user_input(&mut self) {
         self.attention_flag = false;
+        self.codex_preview_pending = false;
         // Whatever the keys did (answered, moved off the default choice), the prompt the
         // notification names is not certain to be showing as it was.
         if let Some(h) = &mut self.hook {
             h.permission = None;
             h.permission_request = None;
+            h.permission_from_request = false;
+            h.permission_dialog_confirmed = false;
+            h.permission_screen_confirm = PermissionScreenConfirm::None;
+            h.policy_pending = false;
+            h.permission_escalated = false;
+            h.policy_rule = None;
         }
         self.ai.typed = true;
         self.acknowledge();
@@ -197,12 +459,15 @@ impl AgentTracker {
             h.status = AgentStatus::Working;
             h.message = None;
             h.answered = true;
+            h.consecutive_auto_denies = 0;
+            h.last_policy_auto_denied = false;
         }
     }
 
-    /// The hooked agent's permission prompt, while it shows untouched: what a notification
-    /// offers to answer.
-    pub fn permission_prompt(&self) -> Option<u64> {
+    /// The hooked agent's active permission prompt ID, including a synchronous
+    /// `PermissionRequest` prompt whose interactive TUI dialog has not mounted yet.
+    /// Use [`Self::permission_prompt`] when advertising or accepting PTY-backed approvals.
+    pub fn active_permission_prompt_id(&self) -> Option<u64> {
         let h = self.hook.as_ref()?;
         let shown = self
             .current
@@ -210,6 +475,129 @@ impl AgentTracker {
             .is_some_and(|s| s.hooked && s.kind == h.kind && s.status == AgentStatus::NeedsInput);
         h.permission
             .filter(|_| shown && h.status == AgentStatus::NeedsInput)
+    }
+
+    /// The hooked agent's permission prompt, while it shows untouched and is ready to accept
+    /// PTY-backed approval actions (what a notification / `PendingPrompt` advertises).
+    pub fn permission_prompt(&self) -> Option<u64> {
+        let h = self.hook.as_ref()?;
+        if h.permission_from_request && !h.permission_dialog_confirmed {
+            return None;
+        }
+        self.active_permission_prompt_id()
+    }
+
+    /// True while a synchronous `PermissionRequest` prompt is waiting for its interactive TUI
+    /// dialog to mount before advertising actionable approval prompts/notifications.
+    pub fn is_permission_dialog_pending(&self) -> bool {
+        self.hook.as_ref().is_some_and(|h| {
+            h.status == AgentStatus::NeedsInput
+                && h.permission.is_some()
+                && h.permission_from_request
+                && !h.permission_dialog_confirmed
+        })
+    }
+
+    /// Records the terminal output/resize generations and whether any permission menu already
+    /// existed anywhere on the visible screen when synchronous permission prompt `prompt` opened.
+    pub fn set_permission_open_baseline(
+        &mut self,
+        prompt: u64,
+        output_gen: u64,
+        resize_gen: u64,
+        screen: &str,
+    ) {
+        if let Some(h) = &mut self.hook
+            && h.permission == Some(prompt)
+            && h.permission_from_request
+        {
+            h.permission_screen_confirm = if screen_has_any_permission_menu(screen) {
+                PermissionScreenConfirm::AwaitStaleErase {
+                    opened_output_gen: output_gen,
+                    resize_gen,
+                }
+            } else {
+                PermissionScreenConfirm::AwaitDialog {
+                    since_output_gen: output_gen,
+                    resize_gen,
+                }
+            };
+        }
+    }
+
+    /// Confirms that a pending synchronous `PermissionRequest` prompt has mounted its interactive
+    /// dialog on the full visible `screen`:
+    /// - Any terminal geometry change (`resize_gen` differing from baseline) while unconfirmed
+    ///   disables screen confirmation for this prompt (shrinking can hide an old menu into
+    ///   scrollback and growing can pull it back), leaving the matching `Notification` hook as the
+    ///   readiness path.
+    /// - If a stale permission menu already existed anywhere on the visible screen at hook entry,
+    ///   it must be completely erased from the full visible screen after real PTY output
+    ///   (`output_gen > opened`) first, recording that cleared output generation and returning
+    ///   `false` on that frame.
+    /// - Only on a subsequent PTY output generation (`output_gen > since`) with unchanged geometry
+    ///   and a trailing approval dialog does screen readiness confirm.
+    pub fn confirm_permission_dialog_from_screen(
+        &mut self,
+        output_gen: u64,
+        resize_gen: u64,
+        screen: &str,
+    ) -> bool {
+        let Some(h) = &mut self.hook else {
+            return false;
+        };
+        if !h.permission_from_request
+            || h.permission_dialog_confirmed
+            || h.status != AgentStatus::NeedsInput
+            || h.permission.is_none()
+        {
+            return false;
+        }
+        match h.permission_screen_confirm {
+            PermissionScreenConfirm::None | PermissionScreenConfirm::Disabled => false,
+            PermissionScreenConfirm::AwaitStaleErase {
+                opened_output_gen,
+                resize_gen: base_resize_gen,
+            } => {
+                if resize_gen != base_resize_gen {
+                    h.permission_screen_confirm = PermissionScreenConfirm::Disabled;
+                    return false;
+                }
+                if output_gen <= opened_output_gen {
+                    return false;
+                }
+                if !screen_has_any_permission_menu(screen) {
+                    // Full visible screen is now menu-free after real PTY output on unchanged
+                    // geometry: wait for a subsequent output generation rendering the new dialog.
+                    h.permission_screen_confirm = PermissionScreenConfirm::AwaitDialog {
+                        since_output_gen: output_gen,
+                        resize_gen: base_resize_gen,
+                    };
+                }
+                false
+            }
+            PermissionScreenConfirm::AwaitDialog {
+                since_output_gen,
+                resize_gen: base_resize_gen,
+            } => {
+                if resize_gen != base_resize_gen {
+                    h.permission_screen_confirm = PermissionScreenConfirm::Disabled;
+                    return false;
+                }
+                if output_gen <= since_output_gen || !screen_shows_permission_dialog(screen) {
+                    return false;
+                }
+                h.permission_dialog_confirmed = true;
+                true
+            }
+        }
+    }
+
+    /// Exact un-summarized permission request text for the active untouched permission prompt,
+    /// including unconfirmed synchronous prompts (for internal policy evaluation).
+    pub fn active_permission_request(&self) -> Option<String> {
+        self.active_permission_prompt_id()?;
+        self.hook.as_ref()?.permission_request.clone()
     }
 
     /// Exact un-summarized permission request text for the active untouched permission prompt,
@@ -237,6 +625,100 @@ impl AgentTracker {
         })
     }
 
+    /// Snapshot of the pane's active untouched permission prompt with policy escalation metadata,
+    /// for [`thurm_proto::Request::GetPendingPromptV2`].
+    pub fn pending_prompt_v2(
+        &self,
+        pane: thurm_proto::PaneId,
+    ) -> Option<thurm_proto::PendingPromptV2> {
+        let base = self.pending_prompt(pane)?;
+        Some(thurm_proto::PendingPromptV2 {
+            pane: base.pane,
+            prompt: base.prompt,
+            title: base.title,
+            body: base.body,
+            request: base.request,
+            escalated: self.is_permission_escalated(),
+            policy_rule: self.permission_policy_rule(),
+        })
+    }
+
+    pub fn is_policy_pending(&self) -> bool {
+        self.hook.as_ref().is_some_and(|h| h.policy_pending)
+    }
+
+    pub fn set_policy_pending(&mut self, prompt: u64, pending: bool) {
+        if let Some(h) = &mut self.hook
+            && h.permission == Some(prompt)
+        {
+            h.policy_pending = pending;
+        }
+    }
+
+    pub fn hook_permission_id(&self) -> Option<u64> {
+        self.hook.as_ref()?.permission
+    }
+
+    pub fn clear_policy_pending(&mut self) {
+        if let Some(h) = &mut self.hook {
+            h.policy_pending = false;
+        }
+    }
+
+    pub fn set_permission_policy_meta(
+        &mut self,
+        prompt: u64,
+        escalated: bool,
+        rule_name: Option<String>,
+    ) {
+        if self.active_permission_prompt_id() == Some(prompt)
+            && let Some(h) = &mut self.hook
+        {
+            h.permission_escalated = escalated;
+            h.policy_rule = rule_name;
+        }
+    }
+
+    pub fn is_permission_escalated(&self) -> bool {
+        self.permission_prompt().is_some()
+            && self.hook.as_ref().is_some_and(|h| h.permission_escalated)
+    }
+
+    pub fn permission_policy_rule(&self) -> Option<String> {
+        self.permission_prompt()?;
+        self.hook.as_ref()?.policy_rule.clone()
+    }
+
+    pub fn consecutive_auto_denies(&self) -> u8 {
+        self.hook
+            .as_ref()
+            .map_or(0, |h| h.consecutive_auto_denies)
+    }
+
+    pub fn reset_consecutive_auto_denies(&mut self) {
+        if let Some(h) = &mut self.hook {
+            h.consecutive_auto_denies = 0;
+            h.last_policy_auto_denied = false;
+        }
+    }
+
+    pub fn increment_consecutive_auto_denies(&mut self, prev: u8) {
+        if let Some(h) = &mut self.hook {
+            h.consecutive_auto_denies = prev.saturating_add(1);
+            h.last_policy_auto_denied = true;
+        }
+    }
+
+    fn ensure_pty_answer_ready(&self, prompt: u64) -> Result<(), &'static str> {
+        if self.permission_prompt() == Some(prompt) {
+            return Ok(());
+        }
+        if self.active_permission_prompt_id() == Some(prompt) && self.is_permission_dialog_pending() {
+            return Err("permission dialog is not ready yet; try again in a moment");
+        }
+        Err("that permission prompt is no longer showing")
+    }
+
     /// Answer permission prompt `prompt` if it still shows: the bytes to type, Enter for the
     /// dialog's default choice (allow once) or Esc (decline).
     pub fn answer_permission(&mut self, prompt: u64, allow: bool) -> Option<&'static [u8]> {
@@ -247,6 +729,35 @@ impl AgentTracker {
         self.prompt.interrupted();
         self.user_answer(keys);
         Some(keys)
+    }
+
+    /// Answer permission prompt `prompt` over the PTY, confirming that synchronous
+    /// `PermissionRequest`-origin prompts have actually mounted their dialog on fresh post-hook
+    /// screen output before clearing the prompt or emitting keystrokes.
+    pub fn answer_permission_on_screen(
+        &mut self,
+        prompt: u64,
+        allow: bool,
+        output_gen: u64,
+        resize_gen: u64,
+        screen: &str,
+    ) -> Result<&'static [u8], &'static str> {
+        let _ = self.confirm_permission_dialog_from_screen(output_gen, resize_gen, screen);
+        self.ensure_pty_answer_ready(prompt)?;
+        let keys: &'static [u8] = if allow { b"\r" } else { b"\x1b" };
+        self.prompt.interrupted();
+        self.user_answer(keys);
+        Ok(keys)
+    }
+
+    /// Complete permission prompt `prompt` via a synchronous native hook decision (no PTY bytes
+    /// written), transitioning `NeedsInput -> Working` and clearing the active prompt.
+    pub fn complete_hook_decision(&mut self, prompt: u64) -> bool {
+        if self.active_permission_prompt_id() != Some(prompt) {
+            return false;
+        }
+        self.mark_permission_answered();
+        true
     }
 
     /// Explicitly mark the active permission prompt answered (transitioning `NeedsInput -> Working`)
@@ -265,9 +776,7 @@ impl AgentTracker {
         screen: &str,
         encode_paste: impl FnOnce(&str) -> Vec<u8>,
     ) -> Result<Vec<u8>, &'static str> {
-        if self.permission_prompt() != Some(prompt) {
-            return Err("that permission prompt is no longer showing");
-        }
+        self.ensure_pty_answer_ready(prompt)?;
         match action {
             thurm_proto::PermissionAction::AllowOnce => {
                 self.mark_permission_answered();
@@ -289,7 +798,7 @@ impl AgentTracker {
                 Ok(keys)
             }
             thurm_proto::PermissionAction::DenyWithReason { reason } => {
-                let clean = sanitize_denial_reason(reason)?;
+                let clean = thurm_proto::sanitize_denial_reason(reason)?;
                 let digit = match_deny_with_reason(screen)
                     .ok_or("this permission prompt does not accept a denial reason")?;
                 let mut bytes = vec![digit];
@@ -410,6 +919,9 @@ impl AgentTracker {
     /// The pane's foreground process group now, for hooks that come between monitor ticks:
     /// an agent can start and finish before the next one.
     pub fn saw_foreground(&mut self, pgrp: Option<u32>) {
+        if self.fg_pgrp != pgrp {
+            self.codex_preview_pending = false;
+        }
         self.fg_pgrp = pgrp;
     }
 
@@ -438,25 +950,101 @@ impl AgentTracker {
         session_id: Option<String>,
         message: Option<String>,
     ) {
+        self.apply_hook_with_options(pgrp, kind, name, event, session_id, message, false);
+    }
+
+    /// Apply an agent hook event, marking whether a `permission-prompt` came from a synchronous
+    /// `PermissionRequest` hook (`from_permission_request = true`).
+    ///
+    /// Returns `false` when a delayed generic `Notification(permission_prompt)` follow-up
+    /// (`from_permission_request = false`) arrives while an untouched prompt opened by a
+    /// synchronous `PermissionRequest` hook is already active, preserving the active prompt ID,
+    /// verbatim request, and policy state unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_hook_with_options(
+        &mut self,
+        pgrp: Option<u32>,
+        kind: &str,
+        name: &str,
+        event: &str,
+        session_id: Option<String>,
+        message: Option<String>,
+        from_permission_request: bool,
+    ) -> bool {
         if event == "session-title" {
             self.session_title = message.as_deref().and_then(crate::transcript::clean);
-            return;
+            return true;
         }
+        // Require the event's own group, before the hook can inherit a cached one.
+        let foreground = pgrp.filter(|&g| g > 0 && Some(g) == self.fg_pgrp);
         if matches!(event, "session-start" | "session-end") {
-            self.prompt.reset();
+            let first_session = event == "session-start"
+                && kind == "codex"
+                && self.codex_before_hooks()
+                && foreground
+                    .zip(session_id.as_deref())
+                    .is_some_and(|(group, id)| self.prompt.bind_codex_session(group, id));
+            if first_session {
+                // Never reuse the retained group's turn clock, transcript or permissions.
+                self.hook = None;
+            } else {
+                self.prompt.reset();
+            }
             self.session_started = true;
             self.session_title = None;
+        } else if event != "prompt-submit" && self.prompt.awaiting_codex_session() {
+            // A hook arriving after admission is not a retained resume record.
+            self.prompt.interrupted();
+        }
+        if self.codex_preview_pending
+            && kind == "codex"
+            && self.codex_foreground(foreground)
+            && !self.hook.as_ref().is_some_and(|h| {
+                h.kind == kind
+                    && h.pgrp == foreground
+                    && matches!((&h.session_id, &session_id), (Some(a), Some(b)) if a != b)
+            })
+        {
+            self.codex_preview_pending = false;
         }
         if event == "session-end" {
             self.hook = None;
-            return;
+            return true;
+        }
+        if event == "permission-prompt"
+            && !from_permission_request
+            && verbatim_permission_request(message.as_deref()).is_none()
+            && let Some(h) = &mut self.hook
+            && h.kind == kind
+            && h.status == AgentStatus::NeedsInput
+            && !h.answered
+            && h.permission.is_some()
+            && h.permission_from_request
+            && (pgrp.is_none() || h.pgrp.is_none() || h.pgrp == pgrp)
+            && (session_id.is_none() || h.session_id.is_none() || h.session_id == session_id)
+        {
+            if h.pgrp.is_none() && pgrp.is_some() {
+                h.pgrp = pgrp;
+            }
+            if h.session_id.is_none() && session_id.is_some() {
+                h.session_id = session_id;
+            }
+            if h.message.is_none() {
+                h.message = message;
+            }
+            h.permission_dialog_confirmed = true;
+            return false;
         }
         let h = match &mut self.hook {
             Some(h) if h.kind == kind => {
                 h.transcript_gen = next_transcript_gen();
                 h
             }
-            _ => self.hook.insert(HookState {
+            _ => {
+                if self.plain.as_ref().is_some_and(|p| p.hooked && p.kind != kind) {
+                    self.plain = None;
+                }
+                self.hook.insert(HookState {
                 kind: kind.to_owned(),
                 name: name.to_owned(),
                 status: AgentStatus::Idle,
@@ -471,14 +1059,53 @@ impl AgentTracker {
                 pgrp: None,
                 permission: None,
                 permission_request: None,
+                permission_from_request: false,
+                permission_dialog_confirmed: false,
+                permission_screen_confirm: PermissionScreenConfirm::None,
+                policy_pending: false,
+                permission_escalated: false,
+                policy_rule: None,
+                consecutive_auto_denies: 0,
+                last_policy_auto_denied: false,
                 conversation_path: None,
-            }),
+            })
+            }
         };
         h.answered = false;
         h.permission = None;
         h.permission_request = None;
+        h.permission_from_request = false;
+        h.permission_dialog_confirmed = false;
+        h.permission_screen_confirm = PermissionScreenConfirm::None;
+        h.policy_pending = false;
+        h.permission_escalated = false;
+        h.policy_rule = None;
+        match event {
+            "session-start" | "prompt-submit" | "stop" | "idle" => {
+                h.consecutive_auto_denies = 0;
+                h.last_policy_auto_denied = false;
+            }
+            "tool-complete" => {
+                if h.last_policy_auto_denied {
+                    h.last_policy_auto_denied = false;
+                } else {
+                    h.consecutive_auto_denies = 0;
+                }
+            }
+            _ => {}
+        }
         if event != "stop" {
             self.stop_signal = None;
+        }
+        // Antigravity's PreInvocation fires before every model call in a turn.
+        let submit = event == "prompt-submit"
+            && (kind != "agy" || h.turn_started.is_none() || self.prompt.is_pending());
+        if submit || event == "stop" {
+            self.prompt
+                .hook_turn(event, foreground, kind, session_id.as_deref());
+        }
+        if submit {
+            h.turn_started = Some(Instant::now());
         }
         if pgrp.is_some() {
             h.pgrp = pgrp;
@@ -498,15 +1125,8 @@ impl AgentTracker {
                 self.ai = AiNotes::default();
             }
             "prompt-submit" => {
-                self.prompt.started();
                 h.status = AgentStatus::Working;
                 h.message = None;
-                // Antigravity's PreInvocation fires before every model call in a turn.
-                if kind == "agy" {
-                    h.turn_started.get_or_insert_with(Instant::now);
-                } else {
-                    h.turn_started = Some(Instant::now());
-                }
                 self.ai.turn_seen = true;
                 // The message is the prompt here: the first one names the session.
                 if self.ai.prompt.is_none() {
@@ -535,6 +1155,8 @@ impl AgentTracker {
             "permission-prompt" => {
                 h.status = AgentStatus::NeedsInput;
                 h.permission_request = verbatim_permission_request(message.as_deref());
+                h.permission_from_request = from_permission_request;
+                h.permission_dialog_confirmed = !from_permission_request;
                 h.message = message;
                 h.permission = Some(next_prompt_id());
             }
@@ -551,6 +1173,7 @@ impl AgentTracker {
             }
             _ => {}
         }
+        true
     }
 
     /// Pure in-memory transcript setup for a hooked agent (`None` clears it). Returns a cloned
@@ -771,7 +1394,10 @@ impl AgentTracker {
             state.turn_ms = h.turn_ms;
             state.turns = h.turns;
             state.hooked = true;
-            state.permission = h.permission.filter(|_| h.status == AgentStatus::NeedsInput);
+            state.permission = h.permission.filter(|_| {
+                h.status == AgentStatus::NeedsInput
+                    && (!h.permission_from_request || h.permission_dialog_confirmed)
+            });
             state.topic = h
                 .transcript
                 .as_ref()
@@ -805,7 +1431,17 @@ impl AgentTracker {
 
     /// Make `plain`, with the program's report over it, the current state.
     fn set(&mut self, plain: Option<AgentState>) -> Option<Option<AgentState>> {
-        let mut next = plain.clone().map(|s| self.with_program(s));
+        // Keep legacy previews out of the cached screen state so acknowledging
+        // a subsequent root result restores the underlying status immediately.
+        let mut next = plain.clone().map(|mut s| {
+            if self.codex_preview_pending && s.kind != "codex" {
+                self.codex_preview_pending = false;
+            }
+            if self.codex_preview_pending && !s.hooked {
+                s.status = AgentStatus::NeedsInput;
+            }
+            self.with_program(s)
+        });
         if let Some(state) = &mut next {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -834,17 +1470,69 @@ impl AgentTracker {
             };
             state.status_since_ms = match &self.current {
                 Some(current) if same_run(current) => current.status_since_ms,
-                _ => now_ms,
+                _ => {
+                    let prev = self
+                        .last_status_since_ms
+                        .into_iter()
+                        .chain(self.current.as_ref().and_then(|s| s.status_since_ms))
+                        .max();
+                    match (now_ms, prev) {
+                        (Some(ms), Some(prev)) => Some(ms.max(prev.saturating_add(1))),
+                        (Some(ms), None) => Some(ms),
+                        (None, Some(prev)) => Some(prev.saturating_add(1)),
+                        (None, None) => None,
+                    }
+                }
             };
+            if let Some(ms) = state.status_since_ms {
+                self.last_status_since_ms =
+                    Some(self.last_status_since_ms.map_or(ms, |prev| prev.max(ms)));
+            }
             self.status_instance = instance;
             state.updated_at_ms = self.current.as_ref().and_then(|s| s.updated_at_ms);
             if self.current.as_ref() != Some(state) {
-                state.updated_at_ms = now_ms;
+                let prev = self
+                    .last_updated_at_ms
+                    .into_iter()
+                    .chain(state.updated_at_ms)
+                    .max();
+                let next_ms = match (now_ms, prev) {
+                    (Some(ms), Some(prev)) => Some(ms.max(prev.saturating_add(1))),
+                    (Some(ms), None) => Some(ms),
+                    (None, Some(prev)) => Some(prev.saturating_add(1)),
+                    (None, None) => None,
+                };
+                if next_ms.is_some() {
+                    self.last_updated_at_ms = next_ms;
+                }
+                state.updated_at_ms = next_ms;
             }
         }
         self.session_started = false;
         self.plain = plain;
-        self.prompt.observe(self.fg_pgrp, next.as_ref());
+        let mut observed = next.as_ref();
+        let mut turn;
+        if self.prompt.has_root_result() {
+            // A named overlay keeps the real identity but marks the status as
+            // reported, so child output cannot start a heuristic screen turn.
+            if !observed.is_some_and(|s| self.codex_child_leads(s)) {
+                observed = self.plain.as_ref();
+            }
+        } else if self.prompt.tracking_first_codex()
+            && let Some(shown) = observed
+        {
+            if self.codex_child_leads(shown) && self.hidden_root.is_none() {
+                observed = self.plain.as_ref();
+            } else {
+                let status = self.prompt_status(shown);
+                if status != shown.status {
+                    turn = shown.clone();
+                    turn.status = status;
+                    observed = Some(&turn);
+                }
+            }
+        }
+        self.prompt.observe(self.fg_pgrp, observed);
         if let Some(n) = &next {
             self.last_kind = Some(n.kind.clone());
         }
@@ -898,7 +1586,7 @@ impl AgentTracker {
         idle: Duration,
         idle_after: Duration,
     ) -> Option<Option<AgentState>> {
-        self.fg_pgrp = fg.map(|p| p.pid);
+        self.saw_foreground(fg.map(|p| p.pid));
         let def = fg.and_then(|p| defs.iter().find(|d| d.matches(&p.name, &p.argv)));
         // Hooked agent running under a process name we don't know (a wrapper, `node …`):
         // trust the hook while the process group that sent it is in the foreground.
@@ -982,6 +1670,7 @@ impl AgentTracker {
         self.screen_seen = seen;
         if next.is_none() {
             self.attention_flag = false;
+            self.codex_preview_pending = false;
             self.title_spun = None;
             // The next agent here is a new session.
             if self.current.is_some() {
@@ -1135,40 +1824,7 @@ pub fn tail(screen: &str, n: usize) -> String {
 /// Never pass AI-paraphrased text here.
 pub fn verbatim_permission_request(message: Option<&str>) -> Option<String> {
     let trimmed = message?.trim();
-    const PREFIX: &str = "claude needs your permission to use ";
-    let body = if trimmed.len() >= PREFIX.len()
-        && trimmed.is_char_boundary(PREFIX.len())
-        && trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-    {
-        &trimmed[PREFIX.len()..]
-    } else {
-        trimmed
-    };
-    let (tool, detail) = body.split_once(':')?;
-    let tool_ok = !tool.is_empty()
-        && tool.len() <= 64
-        && tool.starts_with(|c: char| c.is_ascii_alphabetic())
-        && tool
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-    (tool_ok && !detail.trim().is_empty()).then(|| trimmed.to_owned())
-}
-
-const MAX_DENIAL_REASON_BYTES: usize = 4096;
-
-pub(crate) fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
-    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    if normalized.chars().any(|c| c.is_control()) {
-        return Err("invalid denial reason");
-    }
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return Err("invalid denial reason");
-    }
-    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
-        return Err("denial reason is too long");
-    }
-    Ok(trimmed.to_owned())
+    crate::policy::parse_permission_target(trimmed).map(|_| trimmed.to_owned())
 }
 
 fn parse_numbered_option(line: &str) -> Option<(u8, bool, &str)> {
@@ -1257,6 +1913,53 @@ fn has_word(haystack: &str, word: &str) -> bool {
             return true;
         }
         start = idx + 1;
+    }
+    false
+}
+
+fn menu_has_affirmative_option(menu: &[(u8, &str)]) -> bool {
+    !menu.is_empty()
+        && menu.iter().any(|(_, text)| {
+            let lower = text.to_ascii_lowercase();
+            has_word(&lower, "yes") || has_word(&lower, "allow") || has_word(&lower, "approve")
+        })
+}
+
+fn screen_shows_permission_dialog(screen: &str) -> bool {
+    menu_has_affirmative_option(&trailing_numbered_menu(screen))
+}
+
+/// Conservative baseline check: true if any contiguous `1..=n` (`n >= 2`) numbered menu with an
+/// affirmative yes/allow/approve option appears anywhere in `screen`, regardless of how many
+/// footer lines currently sit below it. Prevents a temporarily buried stale menu from being
+/// mistaken for a newly mounted dialog once those footer lines disappear.
+fn screen_has_any_permission_menu(screen: &str) -> bool {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some((b'1', _, text1)) = parse_numbered_option(lines[i]) {
+            let mut block = vec![(b'1', text1)];
+            let mut expected = b'2';
+            let mut j = i + 1;
+            while j < lines.len()
+                && let Some((digit, _, text)) = parse_numbered_option(lines[j])
+                && digit == expected
+            {
+                block.push((digit, text));
+                expected = expected.saturating_add(1);
+                j += 1;
+            }
+            if block.len() >= 2 && menu_has_affirmative_option(&block) {
+                return true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
     }
     false
 }
@@ -1381,6 +2084,67 @@ mod tests {
     }
 
     #[test]
+    fn updated_at_ms_is_strictly_monotonic_across_transitions_and_gaps() {
+        let mut tracker = AgentTracker::default();
+        tracker.saw_foreground(Some(1));
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Deploy?".into()),
+        );
+        tracker.refresh();
+        let first = tracker.state().unwrap().updated_at_ms.unwrap();
+
+        // Repeated refreshes while unchanged preserve the exact marker.
+        assert!(tracker.refresh().is_none());
+        assert_eq!(tracker.state().unwrap().updated_at_ms, Some(first));
+
+        // Transitioning NeedsInput -> Working -> NeedsInput with identical wording always emits a
+        // strictly greater marker, even within the same millisecond.
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "prompt-submit",
+            None,
+            None,
+        );
+        tracker.refresh();
+        let working = tracker.state().unwrap().updated_at_ms.unwrap();
+        assert!(working > first);
+
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Deploy?".into()),
+        );
+        tracker.refresh();
+        let second = tracker.state().unwrap().updated_at_ms.unwrap();
+        assert!(second > working);
+
+        // Crossing a None gap also preserves monotonicity.
+        tracker.set(None);
+        assert!(tracker.state().is_none());
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Deploy?".into()),
+        );
+        tracker.refresh();
+        let third = tracker.state().unwrap().updated_at_ms.unwrap();
+        assert!(third > second);
+    }
+
+    #[test]
     fn status_start_survives_messages_and_topics() {
         let mut tracker = AgentTracker::default();
         tracker.apply_hook(
@@ -1448,6 +2212,93 @@ mod tests {
         let next = tracker.state().unwrap();
         assert_ne!(next.permission, first);
         assert!(next.status_since_ms.unwrap() > 1);
+    }
+
+    #[test]
+    fn status_since_ms_survives_metadata_and_advances_across_transitions_and_gaps() {
+        let mut tracker = AgentTracker::default();
+        tracker.saw_foreground(Some(1));
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            None,
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let initial = tracker.state().unwrap();
+        assert_eq!(initial.status, AgentStatus::NeedsInput);
+        let initial_since = initial.status_since_ms.unwrap();
+        let initial_updated = initial.updated_at_ms.unwrap();
+
+        // Topic change bumps updated_at_ms but leaves status_since_ms identical.
+        tracker.set_ai_topic(Some("Investigate bug".into()));
+        assert!(tracker.refresh().is_some());
+        let after_topic = tracker.state().unwrap();
+        assert_eq!(after_topic.status_since_ms, Some(initial_since));
+        let topic_updated = after_topic.updated_at_ms.unwrap();
+        assert!(topic_updated > initial_updated);
+
+        // First-arriving session_id mid-wait also leaves status_since_ms identical.
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            Some("sess-1".into()),
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let after_session = tracker.state().unwrap();
+        assert_eq!(after_session.status_since_ms, Some(initial_since));
+        assert!(after_session.updated_at_ms.unwrap() > topic_updated);
+
+        // NeedsInput -> Working -> NeedsInput strictly advances even within the same millisecond.
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "prompt-submit",
+            Some("sess-1".into()),
+            None,
+        );
+        tracker.refresh();
+        let working = tracker.state().unwrap();
+        assert_eq!(working.status, AgentStatus::Working);
+        let working_since = working.status_since_ms.unwrap();
+        assert!(working_since > initial_since);
+
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            Some("sess-1".into()),
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let second_wait = tracker.state().unwrap();
+        assert_eq!(second_wait.status, AgentStatus::NeedsInput);
+        let second_since = second_wait.status_since_ms.unwrap();
+        assert!(second_since > working_since);
+
+        // NeedsInput -> None -> NeedsInput strictly advances across the None gap.
+        tracker.set(None);
+        assert!(tracker.state().is_none());
+        tracker.saw_foreground(Some(1));
+        tracker.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "notification",
+            Some("sess-1".into()),
+            Some("Which option?".into()),
+        );
+        tracker.refresh();
+        let third_wait = tracker.state().unwrap();
+        assert_eq!(third_wait.status, AgentStatus::NeedsInput);
+        assert!(third_wait.status_since_ms.unwrap() > second_since);
     }
 
     #[test]
@@ -1613,7 +2464,7 @@ mod tests {
         );
         assert_eq!(s.unwrap().unwrap().status, AgentStatus::Idle);
         // Notification makes it sticky until input.
-        t.flag_attention();
+        t.flag_attention(Some(1), "", "notice");
         let s = t.update(
             &defs,
             Some(&proc("claude")),
@@ -2447,6 +3298,483 @@ mod tests {
         );
     }
 
+    fn idle_codex_prompt() -> (AgentTracker, crate::agent_prompt::PromptToken) {
+        let mut t = AgentTracker::default();
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "›",
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        (t, token)
+    }
+
+    fn codex_hook(t: &mut AgentTracker, event: &str) {
+        t.apply_hook(Some(1), "codex", "Codex", event, Some("first".into()), None);
+        t.refresh();
+    }
+
+    #[test]
+    fn codex_completion_notification_crosses_queued_submit_without_counting_a_turn() {
+        let (mut t, _) = idle_codex_prompt();
+        codex_hook(&mut t, "session-start");
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        t.acknowledge();
+        t.refresh();
+        assert_eq!(t.state().unwrap().status, AgentStatus::Idle);
+        t.user_answer(b"\r");
+        codex_hook(&mut t, "prompt-submit");
+        t.flag_attention(Some(1), "", "First result");
+        t.flag_attention(Some(1), "", "First result");
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        assert_eq!(t.state().unwrap().turns, 1);
+        t.flag_attention(Some(1), "Codex", "Second result");
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.state().unwrap().status, AgentStatus::Done);
+        assert_eq!(t.state().unwrap().turns, 2);
+        assert!(!t.attention_flag && !t.codex_preview_pending);
+        t.acknowledge();
+        t.refresh();
+        t.flag_attention(Some(1), "", "Second result");
+        assert!(!t.attention_flag && !t.codex_preview_pending);
+        assert_eq!(t.state().unwrap().turns, 2);
+    }
+
+    #[test]
+    fn codex_completion_notification_keeps_real_requests_and_distinct_notices() {
+        for (title, body) in [
+            ("", "Approval requested: run tests"),
+            ("Codex", "Question: choose a target"),
+            ("", "Approval requested by server"),
+            ("Codex", "Codex wants to edit file"),
+            ("", "Plan mode prompt: proceed?"),
+            ("Build", "Review required"),
+        ] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), title, body);
+            t.flag_attention(Some(1), "", "Agent turn complete");
+            t.resolve_codex_preview(Some(1), &[codex_result()]);
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                "› Ask Codex",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(t.state().unwrap().status, AgentStatus::NeedsInput);
+        }
+        let (mut t, _) = idle_codex_prompt();
+        codex_hook(&mut t, "permission-prompt");
+        let id = t.permission_prompt().unwrap();
+        t.flag_attention(Some(1), "", "Result");
+        t.refresh();
+        assert_eq!(t.state().unwrap().permission, Some(id));
+        assert_eq!(t.state().unwrap().status, AgentStatus::NeedsInput);
+    }
+
+    #[test]
+    fn codex_unmatched_notification_becomes_sticky_and_never_masks_a_screen_prompt() {
+        let (mut t, _) = idle_codex_prompt();
+        let defs = thurm_config::builtin_agents();
+        let tick = |t: &mut AgentTracker, screen| {
+            t.update(
+                &defs,
+                Some(&proc("codex")),
+                screen,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            t.state().unwrap().status
+        };
+        t.flag_attention(Some(1), "", "Review pending");
+        assert_eq!(
+            tick(&mut t, "Would you like to run the following command?"),
+            AgentStatus::NeedsInput
+        );
+        assert_eq!(tick(&mut t, "› Ask Codex"), AgentStatus::NeedsInput);
+        t.user_input();
+        assert_eq!(tick(&mut t, "› Ask Codex"), AgentStatus::Idle);
+    }
+
+    fn codex_result() -> thurm_proto::ProgramRecord {
+        thurm_proto::ProgramRecord {
+            id: String::new(),
+            app: Some("codex".into()),
+            state: thurm_proto::ProgramState::Done,
+            seen: true,
+            kind: None,
+            title: None,
+            message: None,
+            progress: None,
+        }
+    }
+
+    fn codex_idle_tick(t: &mut AgentTracker) -> AgentStatus {
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "› Ask Codex",
+            Duration::from_secs(3600),
+            Duration::from_secs(1),
+        );
+        t.state().unwrap().status
+    }
+
+    #[test]
+    fn codex_completion_notification_does_not_match_stale_results() {
+        let mut child = codex_result();
+        child.id = "task".into();
+        let mut foreign = codex_result();
+        foreign.app = Some("pi".into());
+        let mut idle = codex_result();
+        idle.state = thurm_proto::ProgramState::Idle;
+        let (mut tracker, _) = idle_codex_prompt();
+        tracker.flag_attention(Some(1), "", "Unrelated");
+        tracker.resolve_codex_preview(Some(1), &[child, foreign]);
+        tracker.resolve_codex_preview(Some(1), &[idle]);
+        assert_eq!(codex_idle_tick(&mut tracker), AgentStatus::NeedsInput);
+        tracker.saw_foreground(Some(2));
+        assert_eq!(codex_idle_tick(&mut tracker), AgentStatus::Idle);
+        for group in [None, Some(0), Some(2)] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), "", "Unrelated");
+            t.resolve_codex_preview(group, &[codex_result()]);
+            assert_eq!(codex_idle_tick(&mut t), AgentStatus::NeedsInput);
+        }
+    }
+
+    #[test]
+    fn codex_completion_notification_respects_work_and_screen_questions() {
+        let (mut t, _) = idle_codex_prompt();
+        let mut root = codex_result();
+        root.seen = false;
+        root.state = thurm_proto::ProgramState::Working;
+        t.flag_attention(Some(1), "", "Previous result");
+        t.resolve_codex_preview(Some(1), &[root]);
+        for (screen, expected) in [
+            ("Running (esc to interrupt)", AgentStatus::Working),
+            (
+                "Would you like to run the following command?",
+                AgentStatus::NeedsInput,
+            ),
+            ("› Ask Codex", AgentStatus::Idle),
+        ] {
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                screen,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            assert_eq!(t.state().unwrap().status, expected);
+        }
+    }
+
+    #[test]
+    fn codex_completion_notification_late_stop_clears_only_generic_attention() {
+        for custom in [false, true] {
+            let (mut t, _) = idle_codex_prompt();
+            t.flag_attention(Some(1), "", "First result");
+            if custom {
+                t.flag_attention(Some(1), "Build", "Review needed");
+            }
+            assert_eq!(codex_idle_tick(&mut t), AgentStatus::NeedsInput);
+            codex_hook(&mut t, "stop");
+            assert_eq!(t.state().unwrap().turns, 1);
+            assert_eq!(t.attention_flag, custom);
+            assert!(!t.codex_preview_pending);
+        }
+    }
+
+    #[test]
+    fn first_codex_prompt_requires_a_submit_and_observed_working_state() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert!(t.prompt.reserve(AgentStatus::Done).is_err());
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "prompt-submit",
+            Some("first".into()),
+            None,
+        );
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        t.refresh();
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        assert_eq!(t.prompt.outcome(token, AgentStatus::Working), Ok(None));
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert!(t.prompt.outcome(token, AgentStatus::Done).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_stop_during_submit_poll_finishes_once() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "prompt-submit",
+            Some("first".into()),
+            None,
+        );
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        assert_eq!(t.prompt.outcome(token, AgentStatus::Idle), Ok(None));
+        codex_hook(&mut t, "stop");
+        t.refresh();
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+        assert!(t.prompt.reserve(AgentStatus::Done).is_ok());
+    }
+
+    #[test]
+    fn first_codex_prompt_rejects_unrelated_start_or_submit() {
+        for event in ["session-start", "prompt-submit"] {
+            for (fg, group, provider, id) in [
+                (None, Some(1), "codex", Some("first")),
+                (Some(1), None, "codex", Some("first")),
+                (Some(0), Some(0), "codex", Some("first")),
+                (Some(2), Some(2), "codex", Some("first")),
+                (Some(1), Some(2), "codex", Some("first")),
+                (Some(1), Some(1), "pi", Some("first")),
+                (Some(1), Some(1), "codex", None),
+                (Some(1), Some(1), "codex", Some(" ")),
+            ] {
+                let (mut t, token) = idle_codex_prompt();
+                t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+                if event == "prompt-submit" {
+                    codex_hook(&mut t, "session-start");
+                }
+                t.saw_foreground(fg);
+                t.apply_hook(
+                    group,
+                    provider,
+                    provider,
+                    event,
+                    id.map(str::to_owned),
+                    None,
+                );
+                assert!(
+                    t.prompt.outcome(token, AgentStatus::Idle).is_err(),
+                    "{event} {fg:?} {group:?} {provider} {id:?}"
+                );
+            }
+        }
+        for (event, session) in [
+            ("session-start", "first"),
+            ("session-start", "second"),
+            ("session-end", "first"),
+            ("prompt-submit", "second"),
+        ] {
+            let (mut t, token) = idle_codex_prompt();
+            t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+            codex_hook(&mut t, "session-start");
+            t.apply_hook(Some(1), "codex", "Codex", event, Some(session.into()), None);
+            assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+        }
+    }
+
+    #[test]
+    fn first_codex_prompt_cannot_replace_a_real_idless_hook() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        t.apply_hook(Some(1), "codex", "Codex", "session-start", None, None);
+        t.refresh();
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_screen_working_before_hooks_counts_once() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+    }
+
+    #[test]
+    fn first_codex_prompt_screen_only_finishes_without_hooks() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        let defs = thurm_config::builtin_agents();
+        let fg = proc("codex");
+        for idle in [Duration::ZERO, Duration::ZERO, Duration::from_secs(2)] {
+            t.update(&defs, Some(&fg), "", idle, Duration::from_secs(1));
+        }
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_ok());
+    }
+
+    #[test]
+    fn first_codex_prompt_interruption_revokes_provisional_binding() {
+        let (mut t, token) = idle_codex_prompt();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        t.update(
+            &thurm_config::builtin_agents(),
+            Some(&proc("codex")),
+            "",
+            Duration::ZERO,
+            Duration::from_secs(1),
+        );
+        t.prompt.interrupted();
+        assert!(t.prompt.reserve(AgentStatus::Idle).is_err());
+        codex_hook(&mut t, "session-start");
+        assert!(!t.prompt.is_pending());
+        assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+    }
+
+    #[test]
+    fn first_codex_prompt_cannot_bind_over_an_unscoped_hook() {
+        for group in [None, Some(0)] {
+            let mut t = AgentTracker::default();
+            t.apply_hook(
+                group,
+                "codex",
+                "Codex",
+                "session-start",
+                Some("old".into()),
+                None,
+            );
+            t.update(
+                &thurm_config::builtin_agents(),
+                Some(&proc("codex")),
+                "",
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+            );
+            let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+            t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+            codex_hook(&mut t, "session-start");
+            assert!(t.prompt.outcome(token, AgentStatus::Idle).is_err());
+        }
+    }
+
+    #[test]
+    fn first_codex_prompt_replaces_only_a_retained_foreign_hook() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(2));
+        for event in ["session-start", "prompt-submit", "stop"] {
+            t.apply_hook(Some(2), "codex", "Codex", event, Some("old".into()), None);
+            t.refresh();
+        }
+        let defs = thurm_config::builtin_agents();
+        let quiet = Duration::from_secs(5);
+        let idle_after = Duration::from_secs(1);
+        t.update(&defs, None, "", quiet, idle_after);
+        t.update(&defs, Some(&proc("codex")), "", quiet, idle_after);
+        assert_eq!(t.session_id(), Some("old"));
+        let token = t.prompt.reserve(t.state().unwrap().status).unwrap();
+        t.prompt_admitted(Instant::now() + Duration::from_secs(5));
+        codex_hook(&mut t, "session-start");
+        assert_eq!(t.prompt.outcome(token, t.state().unwrap().status), Ok(None));
+        assert_eq!(t.state().unwrap().turns, 0);
+        assert_eq!(t.state().unwrap().turn_ms, None);
+        codex_hook(&mut t, "prompt-submit");
+        codex_hook(&mut t, "stop");
+        assert_eq!(t.state().unwrap().turns, 1);
+        assert_eq!(
+            t.prompt.outcome(token, t.state().unwrap().status),
+            Ok(Some(thurm_proto::AgentPromptOutcome::Completed))
+        );
+    }
+
+    #[test]
+    fn first_codex_prompt_requires_a_live_admission() {
+        for case in [
+            "unwritten",
+            "expired",
+            "cancelled",
+            "interrupted",
+            "restored",
+            "stale-hook",
+        ] {
+            let (mut t, token) = idle_codex_prompt();
+            let now = Instant::now();
+            if case != "unwritten" {
+                t.prompt_admitted(if case == "expired" {
+                    now
+                } else {
+                    now + Duration::from_secs(5)
+                });
+            }
+            match case {
+                "cancelled" => t.prompt.cancel_session_binding(token),
+                "interrupted" => t.prompt.interrupted(),
+                "restored" => t.prompt.restore_pending(),
+                "stale-hook" => t.apply_hook(Some(2), "codex", "Codex", "idle", None, None),
+                _ => {}
+            }
+            assert!(t.prompt.is_pending());
+            codex_hook(&mut t, "session-start");
+            assert!(
+                t.prompt.outcome(token, AgentStatus::Idle).is_err(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn hooked_prompt_completes_once_before_accepting_a_follow_up() {
+        for kind in ["claude", "codex", "pi", "agy"] {
+            let mut tracker = AgentTracker::default();
+            tracker.saw_foreground(Some(10));
+            let hook = |tracker: &mut AgentTracker, event| {
+                tracker.apply_hook(Some(10), kind, kind, event, Some("session".into()), None);
+                tracker.refresh();
+                tracker.state().unwrap().status
+            };
+            let mut status = hook(&mut tracker, "session-start");
+            for _ in 0..2 {
+                let ticket = tracker.prompt.reserve(status).unwrap();
+                assert!(tracker.prompt.reserve(status).is_err());
+                status = hook(&mut tracker, "prompt-submit");
+                assert_eq!(status, AgentStatus::Working);
+                assert!(tracker.prompt.reserve(status).is_err());
+                if kind == "agy" {
+                    hook(&mut tracker, "prompt-submit");
+                }
+                status = hook(&mut tracker, "stop");
+                assert_eq!(
+                    tracker.prompt.outcome(ticket, status),
+                    Ok(Some(thurm_proto::AgentPromptOutcome::Completed)),
+                    "{kind}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn prompt_submit_resets_turn_clock_except_for_repeated_antigravity_invocations() {
         let past = Instant::now() - Duration::from_secs(5);
@@ -2735,6 +4063,424 @@ mod tests {
                 "unexpectedly accepted generic text: {generic:?}"
             );
         }
+    }
+
+    #[test]
+    fn delayed_generic_notification_preserves_verbatim_permission_request() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        assert!(t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Bash: cargo test".into()),
+            true,
+        ));
+        t.refresh();
+        // Before the interactive dialog mounts, the prompt is tracked internally (for policy /
+        // native hook completion) but NOT advertised as an actionable pending_prompt yet.
+        assert!(t.pending_prompt(7).is_none());
+        assert_eq!(t.state().unwrap().permission, None);
+        assert!(t.is_permission_dialog_pending());
+        let first_id = t.active_permission_prompt_id().expect("internal prompt id");
+        assert_eq!(
+            t.active_permission_request().as_deref(),
+            Some("Bash: cargo test")
+        );
+        t.set_permission_policy_meta(first_id, true, Some("review-bash".into()));
+
+        // ~6s later Claude fires generic Notification(permission_prompt): must be deduplicated
+        // without changing prompt_id, verbatim request, or policy metadata, while confirming
+        // dialog readiness so pending_prompt_v2 is now advertised.
+        assert!(!t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        assert!(!t.is_permission_dialog_pending());
+        let after = t.pending_prompt_v2(7).expect("confirmed prompt");
+        assert_eq!(after.prompt, first_id);
+        assert_eq!(after.request.as_deref(), Some("Bash: cargo test"));
+        assert_eq!(after.body, "Bash: cargo test");
+        assert!(after.escalated);
+        assert_eq!(after.policy_rule.as_deref(), Some("review-bash"));
+
+        // A new synchronous PermissionRequest replaces the prompt with a fresh prompt_id and
+        // can complete natively via complete_hook_decision before the dialog ever mounts.
+        assert!(t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Edit: /repo/src/lib.rs".into()),
+            true,
+        ));
+        t.refresh();
+        let second_id = t.active_permission_prompt_id().expect("replaced prompt id");
+        assert_ne!(second_id, first_id);
+        assert_eq!(
+            t.active_permission_request().as_deref(),
+            Some("Edit: /repo/src/lib.rs")
+        );
+        assert!(t.pending_prompt(7).is_none());
+
+        // Completing via native hook decision transitions NeedsInput -> Working with no PTY bytes.
+        assert!(t.complete_hook_decision(second_id));
+        assert!(!t.complete_hook_decision(second_id));
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+        assert_eq!(t.state().unwrap().status, AgentStatus::Working);
+
+        // Once answered, a subsequent generic Notification(permission_prompt) opens a fresh prompt.
+        assert!(t.apply_hook_with_options(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-1".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let third = t.pending_prompt(7).expect("fresh generic prompt");
+        assert_ne!(third.prompt, second_id);
+        assert_eq!(third.request, None);
+    }
+
+    #[test]
+    fn dedup_rejects_mismatched_pgrp_or_session_and_gates_early_pty_answers() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(10));
+        let stale_dialog =
+            "Bash: old command\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
+        assert!(t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-a".into()),
+            Some("Bash: cargo test".into()),
+            true,
+        ));
+        let p1 = t.hook_permission_id().expect("initial PermissionRequest id");
+        t.set_permission_open_baseline(p1, 10, 1, stale_dialog);
+        t.refresh();
+
+        // Stale dialog already on screen at open time — even if footer lines temporarily push it
+        // past the 4-line trailing window and then disappear — must NOT be treated as erased or
+        // falsely confirm readiness.
+        let stale_occluded_by_footers = format!(
+            "{stale_dialog}footer 1\nfooter 2\nfooter 3\nfooter 4\nfooter 5\n"
+        );
+        assert!(!t.confirm_permission_dialog_from_screen(10, 1, stale_dialog));
+        assert!(!t.confirm_permission_dialog_from_screen(11, 1, &stale_occluded_by_footers));
+        assert!(!t.confirm_permission_dialog_from_screen(12, 1, stale_dialog));
+        assert!(t.pending_prompt(7).is_none());
+        assert!(
+            t.answer_permission_on_screen(p1, true, 12, 1, stale_dialog)
+                .is_err()
+        );
+        assert!(
+            t.answer_permission_with(
+                p1,
+                &thurm_proto::PermissionAction::AllowOnce,
+                stale_dialog,
+                |s| s.as_bytes().to_vec(),
+            )
+            .is_err()
+        );
+        assert!(
+            t.answer_permission_with(
+                p1,
+                &thurm_proto::PermissionAction::Deny,
+                stale_dialog,
+                |s| s.as_bytes().to_vec(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            t.active_permission_prompt_id(),
+            Some(p1),
+            "early PTY answer must leave prompt active"
+        );
+
+        // Once the old menu is genuinely erased from the full visible screen on unchanged
+        // geometry, screen confirmation resumes: the cleared frame itself returns false, and a
+        // subsequent output generation rendering the new trailing dialog confirms readiness
+        // without requiring Notification.
+        let mounted_screen =
+            "Bash: cargo test\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, don't ask again\n  3. No\n";
+        assert!(!t.confirm_permission_dialog_from_screen(
+            13,
+            1,
+            "Working...\nPreparing next prompt"
+        ));
+        assert!(t.pending_prompt(7).is_none());
+        assert!(!t.confirm_permission_dialog_from_screen(13, 1, mounted_screen));
+        assert!(t.confirm_permission_dialog_from_screen(14, 1, mounted_screen));
+        t.refresh();
+        assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p1));
+        assert_eq!(
+            t.answer_permission_on_screen(p1, true, 14, 1, mounted_screen)
+                .unwrap(),
+            b"\r"
+        );
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+
+        // Even when a stale menu was ALREADY buried under 5 footer lines at open time, full-screen
+        // baseline detection catches it and refuses to confirm when the footers vanish.
+        assert!(t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-a".into()),
+            Some("Bash: cargo check".into()),
+            true,
+        ));
+        let p_buried = t.hook_permission_id().expect("buried baseline id");
+        t.set_permission_open_baseline(p_buried, 20, 1, &stale_occluded_by_footers);
+        t.refresh();
+        assert!(!t.confirm_permission_dialog_from_screen(21, 1, stale_dialog));
+        assert!(t.pending_prompt(7).is_none());
+
+        // Clean baseline (no menu anywhere on screen) confirms immediately on fresh post-hook dialog.
+        assert!(t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-a".into()),
+            Some("Bash: cargo test".into()),
+            true,
+        ));
+        let p_clean = t.hook_permission_id().expect("clean baseline id");
+        t.set_permission_open_baseline(p_clean, 30, 1, "Working...\nRunning tools");
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+        assert!(t.confirm_permission_dialog_from_screen(31, 1, mounted_screen));
+        t.refresh();
+        assert_eq!(t.pending_prompt(7).map(|p| p.prompt), Some(p_clean));
+        assert_eq!(
+            t.answer_permission_on_screen(p_clean, true, 31, 1, mounted_screen)
+                .unwrap(),
+            b"\r"
+        );
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+
+        // Conflicting pgrp must NOT be deduplicated onto the previous prompt.
+        t.saw_foreground(Some(10));
+        assert!(t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-a".into()),
+            Some("Bash: cargo test".into()),
+            true,
+        ));
+        t.refresh();
+        let p2 = t.active_permission_prompt_id().expect("p2");
+        t.saw_foreground(Some(20));
+        assert!(t.apply_hook_with_options(
+            Some(20),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-a".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let p_new_pgrp = t.pending_prompt(7).expect("new prompt on pgrp mismatch");
+        assert_ne!(p_new_pgrp.prompt, p2);
+        assert_eq!(p_new_pgrp.request, None);
+
+        // Conflicting session_id must NOT be deduplicated onto the previous prompt.
+        assert!(t.apply_hook_with_options(
+            Some(20),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-b".into()),
+            Some("Bash: git status".into()),
+            true,
+        ));
+        t.refresh();
+        let p3 = t.active_permission_prompt_id().expect("p3");
+        assert!(t.apply_hook_with_options(
+            Some(20),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-c".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let p_new_sess = t.pending_prompt(7).expect("new prompt on session mismatch");
+        assert_ne!(p_new_sess.prompt, p3);
+        assert_eq!(p_new_sess.request, None);
+    }
+
+    #[test]
+    fn resize_hidden_stale_menu_does_not_confirm_after_grow() {
+        let tall = thurm_proto::PaneSize {
+            cols: 80,
+            rows: 12,
+            ..thurm_proto::PaneSize::default()
+        };
+        let short = thurm_proto::PaneSize {
+            cols: 80,
+            rows: 3,
+            ..thurm_proto::PaneSize::default()
+        };
+        let mut term = thurm_term::Terminal::new(tall, thurm_term::EngineConfig::default());
+        // Render an old permission menu and leave the cursor on the bottom row so shrinking pushes
+        // the old menu into scrollback and growing pulls the exact same rows back.
+        term.advance(
+            b"line 1\r\nline 2\r\nline 3\r\nline 4\r\n\
+              Bash: old command\r\n\
+              Do you want to proceed?\r\n\
+              \xe2\x9d\xaf 1. Yes\r\n\
+                2. Yes, don't ask again\r\n\
+                3. No\r\n\
+              status footer\r\n\
+              hint line\r\n\
+              prompt>",
+        );
+        let baseline = term.screen_text();
+        assert!(
+            screen_has_any_permission_menu(&baseline),
+            "baseline must contain old menu: {baseline:?}"
+        );
+
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(10));
+        assert!(t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-resize".into()),
+            Some("Bash: new command".into()),
+            true,
+        ));
+        let pid = t.hook_permission_id().expect("new prompt id");
+        t.set_permission_open_baseline(
+            pid,
+            term.output_generation(),
+            term.resize_generation(),
+            &baseline,
+        );
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+
+        // Shrink the pane so the old menu moves out of the visible rows into scrollback, then
+        // sample the menu-free smaller screen.
+        term.resize(short);
+        let shrunk = term.screen_text();
+        assert!(
+            !screen_has_any_permission_menu(&shrunk),
+            "shrunk screen should have moved old menu into scrollback: {shrunk:?}"
+        );
+        assert!(!t.confirm_permission_dialog_from_screen(
+            term.output_generation(),
+            term.resize_generation(),
+            &shrunk,
+        ));
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+
+        // Grow the pane back: scrollback restores the old menu onto the visible screen, and
+        // `Terminal::resize` advances `generation`. Neither the resize nor subsequent PTY output
+        // may publish the new prompt or permit a PTY answer.
+        term.resize(tall);
+        let restored = term.screen_text();
+        assert!(
+            screen_shows_permission_dialog(&restored),
+            "growing pane should restore old menu from scrollback: {restored:?}"
+        );
+        assert!(!t.confirm_permission_dialog_from_screen(
+            term.output_generation(),
+            term.resize_generation(),
+            &restored,
+        ));
+        term.advance(b" ");
+        let after_tick = term.screen_text();
+        assert!(!t.confirm_permission_dialog_from_screen(
+            term.output_generation(),
+            term.resize_generation(),
+            &after_tick,
+        ));
+        t.refresh();
+        assert!(t.pending_prompt(7).is_none());
+        assert!(
+            t.answer_permission_on_screen(
+                pid,
+                true,
+                term.output_generation(),
+                term.resize_generation(),
+                &after_tick,
+            )
+            .is_err()
+        );
+        assert!(
+            t.answer_permission_with(
+                pid,
+                &thurm_proto::PermissionAction::AllowOnce,
+                &after_tick,
+                |s| s.as_bytes().to_vec(),
+            )
+            .is_err()
+        );
+
+        // Matching delayed Notification still confirms readiness and makes the prompt actionable.
+        assert!(!t.apply_hook_with_options(
+            Some(10),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("sess-resize".into()),
+            Some("Claude needs your permission to use Bash".into()),
+            false,
+        ));
+        t.refresh();
+        let ready = t.pending_prompt(7).expect("matching notification confirms");
+        assert_eq!(ready.prompt, pid);
+        assert_eq!(ready.request.as_deref(), Some("Bash: new command"));
+        assert_eq!(
+            t.answer_permission_on_screen(
+                pid,
+                true,
+                term.output_generation(),
+                term.resize_generation(),
+                &after_tick,
+            )
+            .unwrap(),
+            b"\r"
+        );
+
+        // Non-PTY generation bumps (focus change, title-only OSC) do not advance
+        // `output_generation` and therefore cannot confirm a clean-baseline prompt.
+        let mut clean_term = thurm_term::Terminal::new(tall, thurm_term::EngineConfig::default());
+        clean_term.advance(b"Working...\r\n");
+        let base_out = clean_term.output_generation();
+        let base_gen = clean_term.generation();
+        let _ = clean_term.focus(false);
+        clean_term.advance(b"\x1b]0;Claude Code\x07");
+        assert!(clean_term.generation() > base_gen);
+        assert_eq!(clean_term.output_generation(), base_out);
     }
 
     #[test]
@@ -3027,5 +4773,92 @@ mod tests {
         claude.apply_hook(Some(1), "claude", "Claude Code", "stop", None, None);
         claude.refresh();
         assert_eq!(claude.interrupt_working(&defs), None);
+    }
+
+    #[test]
+    fn opencode_tool_complete_after_auto_deny_preserves_deny_loop_counter() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(7));
+
+        // Cycle 1..3: permission-prompt -> auto-deny -> OpenCode `permission.replied` (`tool-complete`).
+        for expected in 1..=3u8 {
+            t.apply_hook(
+                Some(7),
+                "opencode",
+                "OpenCode",
+                "permission-prompt",
+                Some("s-oc".into()),
+                Some("Bash: rm -rf /tmp/x".into()),
+            );
+            t.refresh();
+            let pid = t.permission_prompt().expect("prompt active");
+            let prev = t.consecutive_auto_denies();
+            assert_eq!(prev, expected - 1);
+            let keys = t.answer_permission(pid, false).expect("Esc keys");
+            assert_eq!(keys, b"\x1b");
+            t.increment_consecutive_auto_denies(prev);
+            assert_eq!(t.consecutive_auto_denies(), expected);
+
+            // OpenCode emits `tool-complete` immediately upon `permission.replied`.
+            t.apply_hook(
+                Some(7),
+                "opencode",
+                "OpenCode",
+                "tool-complete",
+                Some("s-oc".into()),
+                None,
+            );
+            assert_eq!(
+                t.consecutive_auto_denies(),
+                expected,
+                "post-deny tool-complete must not wipe deny-loop streak"
+            );
+        }
+
+        // Notification hook also preserves the counter.
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "notification",
+            Some("s-oc".into()),
+            Some("hi".into()),
+        );
+        assert_eq!(t.consecutive_auto_denies(), 3);
+
+        // A genuine subsequent (non-denied) tool completion resets the streak.
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "tool-complete",
+            Some("s-oc".into()),
+            None,
+        );
+        assert_eq!(t.consecutive_auto_denies(), 0);
+
+        // New user turn (`prompt-submit`) also clears the post-deny flag & counter.
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "permission-prompt",
+            Some("s-oc".into()),
+            Some("Bash: rm -rf /tmp/y".into()),
+        );
+        t.refresh();
+        let pid = t.permission_prompt().unwrap();
+        let _ = t.answer_permission(pid, false);
+        t.increment_consecutive_auto_denies(0);
+        assert_eq!(t.consecutive_auto_denies(), 1);
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "prompt-submit",
+            Some("s-oc".into()),
+            Some("try again".into()),
+        );
+        assert_eq!(t.consecutive_auto_denies(), 0);
     }
 }

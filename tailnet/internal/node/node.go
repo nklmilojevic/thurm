@@ -45,6 +45,9 @@ type Config struct {
 	// PlainListen is ":port" or "addr:port" for a plain (unencrypted) listener, used while
 	// HTTPS is off. Empty is off.
 	PlainListen string
+	// IrohConnectOrigins lists optional explicit relay/discovery origins permitted in the
+	// browser CSP `connect-src` for `#iroh=` connections. Empty preserves WebSocket-only CSP.
+	IrohConnectOrigins []string
 }
 
 // Node holds the tsnet server while serving is on.
@@ -72,6 +75,7 @@ type Node struct {
 	https   status.HTTPS
 	// loginAsked is set once a sign-in link was asked for in this NeedsLogin spell.
 	loginAsked bool
+	shares     []string
 	diag       tsnetDiagLimiter
 }
 
@@ -170,10 +174,24 @@ func (n *Node) Enable(cfg Config) error {
 		Dial:     n.Dial,
 		Logf:     n.Logf,
 	}
+	if len(n.shares) > 0 {
+		n.gw.SetShares(n.shares)
+	}
 	n.mu.Unlock()
 	go n.watch(ctx, gen, lc)
 	n.changed()
 	return nil
+}
+
+// SetShares updates the active share IDs served by the node's gateway and retains them across
+// Enable/Disable restarts (lock order: n.mu, then the gateway's).
+func (n *Node) SetShares(ids []string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.shares = slices.Clone(ids)
+	if n.gw != nil {
+		n.gw.SetShares(n.shares)
+	}
 }
 
 // serveBrowser points the gateway at the browser client. Its origin is the node's own once the
@@ -196,7 +214,9 @@ func (n *Node) serveBrowser() {
 	}
 	var client http.Handler
 	if serve {
-		client = web.Handler(web.Embedded(), origin)
+		client = web.HandlerWithOptions(web.Embedded(), origin, web.Options{
+			IrohConnectOrigins: n.cfg.IrohConnectOrigins,
+		})
 	}
 	gw.SetBrowser(origin, client)
 }

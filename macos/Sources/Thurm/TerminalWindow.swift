@@ -1,5 +1,91 @@
 import AppKit
 
+/// Tracks active `NSMenu` sessions across the app using a balanced depth counter so
+/// `focus_follows_mouse` and hover-reveal chrome never fire while any menu is open.
+@MainActor
+final class MenuTrackingMonitor {
+    static let shared = MenuTrackingMonitor()
+    static let didChangeNotification = Notification.Name("ThurmMenuTrackingChanged")
+
+    private var depth = 0 {
+        didSet {
+            if (oldValue > 0) != (depth > 0) {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+            }
+        }
+    }
+    var isTracking: Bool { depth > 0 }
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.depth += 1 }
+            } else {
+                Task { @MainActor [weak self] in self?.depth += 1 }
+            }
+        })
+        observers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.depth = max(0, self.depth - 1)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.depth = max(0, self.depth - 1)
+                }
+            }
+        })
+    }
+
+    deinit {
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+    }
+}
+
+/// Pure visibility state machine for `window.toolbar_visibility`.
+struct ToolbarHoverState: Equatable {
+    var visibility: ToolbarVisibility
+    var pointerInRevealStrip: Bool
+    var isDraggingTab: Bool
+    var hasOpenMenu: Bool
+    var wasShown: Bool = false
+
+    var shouldShowToolbar: Bool {
+        switch visibility {
+        case .always:
+            return true
+        case .hidden:
+            return false
+        case .hover:
+            // Keep an already-open toolbar visible during menu tracking, without opening a hidden
+            // toolbar on right-click context menus inside a terminal pane.
+            return pointerInRevealStrip || isDraggingTab || (hasOpenMenu && wasShown)
+        }
+    }
+}
+
+enum ToolbarHoverPolicy {
+    static let revealStripHeight: CGFloat = 38
+
+    static func isPointInRevealStrip(
+        windowPoint: CGPoint,
+        windowHeight: CGFloat,
+        titlebarHeight: CGFloat?,
+        inAuxiliaryTitlebarWindow: Bool = false
+    ) -> Bool {
+        if inAuxiliaryTitlebarWindow {
+            return titlebarHeight.map { windowPoint.y >= 0 && windowPoint.y <= $0 + 8 } ?? true
+        }
+        guard windowHeight > 0 else { return false }
+        let band = max(revealStripHeight, titlebarHeight ?? 0)
+        return windowPoint.y >= windowHeight - band && windowPoint.y <= windowHeight
+    }
+}
+
 /// Terminal window with macOS 26+ "tabs in the titlebar": the native tab bar is moved into the
 /// unified-compact toolbar row next to the traffic lights (glass tab pills, round "+" button),
 /// and the titlebar is tinted with the terminal background. Without tabs, a centered title
@@ -17,6 +103,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     private static let sidebarItem = NSToolbarItem.Identifier("thurmSidebar")
     private static let newTabItem = NSToolbarItem.Identifier("thurmNewTab")
     private static let activeOnlyItem = NSToolbarItem.Identifier("thurmActiveOnly")
+    static let sidebarSeparatorItem = NSToolbarItem.Identifier("thurmSidebarSeparator")
+
+    /// Split view whose divider index 0 the toolbar's `NSTrackingSeparatorToolbarItem` tracks.
+    weak var sidebarSplitView: NSSplitView?
 
     /// A collapsed sidebar leaves just its toggle and New Tab beside the traffic lights.
     var sidebarCollapsed = false {
@@ -53,13 +143,37 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     var tabStrip: TabStrip? {
         didSet {
             guard tabStrip !== oldValue else { return }
+            oldValue?.onDragStateChanged = nil
             oldValue?.removeFromSuperview()
+            tabStrip?.onDragStateChanged = { [weak self] _ in
+                self?.syncToolbarVisibility()
+            }
             for vc in titlebarAccessoryViewControllers where isTabBar(vc) {
                 vc.isHidden = hidesTabBar
             }
             installTabStrip()
             applyTabBarVisibility()
+            syncToolbarVisibility()
         }
+    }
+
+    /// Toolbar visibility policy (`window.toolbar_visibility`): `"always"`, `"hover"`, or `"hidden"`.
+    var toolbarVisibility: ToolbarVisibility = .always {
+        didSet {
+            guard toolbarVisibility != oldValue else { return }
+            if toolbarVisibility != .hover { pointerInToolbarRevealStrip = false }
+            installTitlebarHoverTracking()
+            syncToolbarVisibility()
+        }
+    }
+    private(set) var pointerInToolbarRevealStrip = false
+    private(set) var isToolbarChromeShown = true
+    private nonisolated(unsafe) var titlebarHoverArea: NSTrackingArea?
+    private nonisolated(unsafe) weak var titlebarHoverView: NSView?
+    private nonisolated(unsafe) var menuTrackingObserver: NSObjectProtocol?
+
+    var hasTitlebarHoverTrackingAreaForTesting: Bool {
+        titlebarHoverArea != nil && titlebarHoverView != nil
     }
 
     /// AppKit's tab bar stays installed but hidden under vertical tabs or the strip.
@@ -102,51 +216,161 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         for item in toolbar.items where item.itemIdentifier == Self.activeOnlyItem {
             styleActiveOnlyItem(item)
         }
-        let separator = toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
+        let separator = toolbar.items.firstIndex { $0.itemIdentifier == Self.sidebarSeparatorItem }
         let leading = [Self.sidebarItem, Self.activeOnlyItem]
-        let expanded: [NSToolbarItem.Identifier] = [.flexibleSpace, Self.newTabItem]
+        let hasLeading = toolbar.items.contains { $0.itemIdentifier == Self.sidebarItem }
+        let expanded: [NSToolbarItem.Identifier] = [.flexibleSpace, Self.newTabItem, Self.sidebarSeparatorItem]
+        var removedSeparator = false
         if !suppressTabBar {
             // Switching to native tabs removes the entire sidebar section. No forced layout:
             // AppKit updates the titlebar's section backgrounds lazily, and laying them out now
             // can index a window section that is already gone (NSRangeException).
             if let separator {
                 for i in (0...separator).reversed() { toolbar.removeItem(at: i) }
-            }
-            return
-        } else if let separator {
-            // The separator anchors this section throughout a toggle. Change only the
-            // flexible space and far-edge New Tab between the leading pair and that anchor.
-            if sidebarCollapsed {
-                for i in (leading.count..<separator).reversed() { toolbar.removeItem(at: i) }
-            } else if separator == leading.count {
-                for (offset, id) in expanded.enumerated() {
-                    toolbar.insertItem(withItemIdentifier: id, at: separator + offset)
+            } else if hasLeading {
+                for i in toolbar.items.indices.reversed() where leading.contains(toolbar.items[i].itemIdentifier) {
+                    toolbar.removeItem(at: i)
                 }
             }
-        } else {
-            let items = leading + (sidebarCollapsed ? [] : expanded) + [.sidebarTrackingSeparator]
+            return
+        } else if !hasLeading {
+            let items = leading + (sidebarCollapsed ? [] : expanded)
             for (i, id) in items.enumerated() {
                 toolbar.insertItem(withItemIdentifier: id, at: i)
             }
+        } else if sidebarCollapsed {
+            // Remove the tracking separator too while collapsed: a generic
+            // `NSTrackingSeparatorToolbarItem` on a regular split item stays visible next to
+            // the collapsed pill on macOS 26/27 and collides with the top-left pane header.
+            if let separator, separator >= leading.count {
+                for i in (leading.count...separator).reversed() { toolbar.removeItem(at: i) }
+                removedSeparator = true
+            }
+        } else if separator == nil {
+            for (offset, id) in expanded.enumerated() {
+                toolbar.insertItem(withItemIdentifier: id, at: leading.count + offset)
+            }
         }
-        titlebarView?.layoutSubtreeIfNeeded()
+        if !removedSeparator {
+            titlebarView?.layoutSubtreeIfNeeded()
+        }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                (self?.windowController as? TerminalWindowController)?.content.layoutPanes()
+            }
+        }
     }
 
     /// The tab bar lives in the toolbar row (see `setupTabBar`), outside the accessory's
     /// visibility: hide its container directly, and show the title instead.
     private func applyTabBarVisibility() {
-        let updated = titlebarView.map { AppKitSPI.setTabBarHidden(hidesTabBar, in: $0) } ?? false
+        let chromeShown = isToolbarChromeShown
+        let updated = titlebarView.map { AppKitSPI.setTabBarHidden(hidesTabBar || !chromeShown, in: $0) } ?? false
         guard updated else {
-            titleLabel.isHidden = hidesTitle || tabStrip != nil
+            titleLabel.isHidden = !chromeShown || hidesTitle || tabStrip != nil
             return
         }
-        titleLabel.isHidden = !suppressTabBar || hidesTitle || tabStrip != nil
-        if !hidesTabBar { scheduleTabBarBackgroundSync() }
+        titleLabel.isHidden = !chromeShown || !suppressTabBar || hidesTitle || tabStrip != nil
+        if !hidesTabBar && chromeShown { scheduleTabBarBackgroundSync() }
     }
 
     /// Vertical tabs with pane headers: each header names its pane, so the title stays empty.
     var hidesTitle = false {
         didSet { if hidesTitle != oldValue { applyTabBarVisibility() } }
+    }
+
+    /// Evaluates `ToolbarHoverState` and fades/hides the toolbar, tab strip, and title label
+    /// without altering window titlebar height or triggering terminal grid resizes.
+    func syncToolbarVisibility() {
+        let previousShown = isToolbarChromeShown
+        let state = ToolbarHoverState(
+            visibility: toolbarVisibility,
+            pointerInRevealStrip: pointerInToolbarRevealStrip,
+            isDraggingTab: tabStrip?.isDraggingTab ?? false,
+            hasOpenMenu: MenuTrackingMonitor.shared.isTracking,
+            wasShown: previousShown
+        )
+        let shown = state.shouldShowToolbar
+        isToolbarChromeShown = shown
+        let targetAlpha: CGFloat = shown ? 1 : 0
+        tabStrip?.isHidden = !shown
+        tabStrip?.alphaValue = targetAlpha
+        if let bar = titlebarView, let toolbarView = AppKitSPI.toolbarView(in: bar) {
+            toolbarView.isHidden = !shown
+            toolbarView.alphaValue = targetAlpha
+        }
+        applyTabBarVisibility()
+        if shown != previousShown {
+            (windowController as? TerminalWindowController)?.content.layoutPanes()
+        }
+    }
+
+    func updateToolbarHover(for event: NSEvent?) {
+        guard toolbarVisibility == .hover else { return }
+        guard let event, isKeyWindow else {
+            updateToolbarHover(forWindowPoint: nil, windowHeight: frame.height, inAuxiliaryTitlebarWindow: false)
+            return
+        }
+        let inAux = event.window != nil && event.window !== self && event.window === titlebarHoverView?.window
+        let targetHeight = event.window?.frame.height ?? frame.height
+        updateToolbarHover(forWindowPoint: event.locationInWindow, windowHeight: targetHeight, inAuxiliaryTitlebarWindow: inAux)
+    }
+
+    func updateToolbarHover(forWindowPoint point: NSPoint?, windowHeight: CGFloat? = nil, inAuxiliaryTitlebarWindow: Bool = false) {
+        guard toolbarVisibility == .hover else { return }
+        let inside = point.map {
+            ToolbarHoverPolicy.isPointInRevealStrip(
+                windowPoint: $0,
+                windowHeight: windowHeight ?? frame.height,
+                titlebarHeight: titlebarView?.frame.height,
+                inAuxiliaryTitlebarWindow: inAuxiliaryTitlebarWindow
+            )
+        } ?? false
+        guard inside != pointerInToolbarRevealStrip else { return }
+        pointerInToolbarRevealStrip = inside
+        syncToolbarVisibility()
+    }
+
+    private func removeTitlebarHoverTracking() {
+        if let old = titlebarHoverArea {
+            titlebarHoverView?.removeTrackingArea(old)
+            titlebarHoverArea = nil
+        }
+        titlebarHoverView = nil
+    }
+
+    private func installTitlebarHoverTracking() {
+        removeTitlebarHoverTracking()
+        guard toolbarVisibility == .hover, let bar = titlebarView else { return }
+        let area = NSTrackingArea(rect: bar.bounds,
+                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        bar.addTrackingArea(area)
+        titlebarHoverArea = area
+        titlebarHoverView = bar
+    }
+
+    override func close() {
+        removeTitlebarHoverTracking()
+        tabGroupObservation?.invalidate()
+        tabGroupObservation = nil
+        tabSelectionObservation?.invalidate()
+        tabSelectionObservation = nil
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        super.close()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateToolbarHover(for: event)
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if toolbarVisibility == .hover {
+            updateToolbarHover(for: nil)
+        }
+        super.mouseExited(with: event)
     }
 
     /// Right edge, in window coordinates, of the titlebar's leading controls: the traffic lights
@@ -159,7 +383,17 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             for sub in view.subviews where !sub.isHidden && sub.alphaValue > 0 {
                 if sub is NSControl, sub !== titleLabel {
                     let frame = sub.convert(sub.bounds, to: nil)
-                    if frame.minX < self.frame.width / 2 { maxX = max(maxX, frame.maxX) }
+                    if frame.minX < self.frame.width / 2 {
+                        maxX = max(maxX, frame.maxX)
+                        // On macOS 26/27 Liquid Glass, the enclosing NSToolbarItemViewer
+                        // bounds the capsule slightly past the inner image/button control.
+                        if let viewer = AppKitSPI.toolbarItemViewer(for: sub) {
+                            let viewerFrame = viewer.convert(viewer.bounds, to: nil)
+                            if viewerFrame.minX < self.frame.width / 2, viewerFrame.maxX < self.frame.width / 2 {
+                                maxX = max(maxX, viewerFrame.maxX)
+                            }
+                        }
+                    }
                 } else {
                     walk(sub)
                 }
@@ -216,6 +450,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
     private var tabGroupObservation: NSKeyValueObservation?
     private var tabSelectionObservation: NSKeyValueObservation?
+    private var appearanceObservation: NSKeyValueObservation?
     private weak var observedTabGroup: NSWindowTabGroup?
 
     override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask,
@@ -233,10 +468,39 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                        object: self)
         nc.addObserver(self, selector: #selector(fullScreenChanged(_:)), name: NSWindow.didExitFullScreenNotification,
                        object: self)
+        nc.addObserver(self, selector: #selector(windowKeyLostForHover(_:)), name: NSWindow.didResignKeyNotification,
+                       object: self)
+        menuTrackingObserver = nc.addObserver(
+            forName: MenuTrackingMonitor.didChangeNotification,
+            object: MenuTrackingMonitor.shared,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncToolbarVisibility() }
+        }
+        appearanceObservation = observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.requestTabBarSync()
+                    self.scheduleTabBarBackgroundSync()
+                }
+            }
+        }
+    }
+
+    @objc private func windowKeyLostForHover(_ note: Notification) {
+        if toolbarVisibility == .hover {
+            updateToolbarHover(for: nil)
+        }
+        (windowController as? TerminalWindowController)?.content.updateHeaderHover(at: nil)
     }
 
     deinit {
+        if let area = titlebarHoverArea, let view = titlebarHoverView, Thread.isMainThread {
+            MainActor.assumeIsolated { view.removeTrackingArea(area) }
+        }
         if let tabBarObserver { NotificationCenter.default.removeObserver(tabBarObserver) }
+        if let menuTrackingObserver { NotificationCenter.default.removeObserver(menuTrackingObserver) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -245,10 +509,13 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         tabBarObserver = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
             MainActor.assumeIsolated {
+                self?.requestTabBarSync()
                 self?.syncTitlebar()
                 self?.installTitleLabel()
                 self?.installTabStrip()
                 self?.setupTabBar()
+                self?.installTitlebarHoverTracking()
+                self?.syncToolbarVisibility()
                 self?.scheduleTabBarBackgroundSync()
             }
         }
@@ -258,11 +525,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         didSet { titleLabel.stringValue = title.isEmpty ? " " : title }
     }
 
-    /// Thurm has one window: a tab moved out goes to a new workspace, and there is nothing
-    /// to merge.
+    /// Tears the active tab off into its own standalone window and workspace.
     override func moveTabToNewWindow(_ sender: Any?) {
         guard let c = windowController as? TerminalWindowController else { return }
-        SessionManager.shared.moveTabToNewWorkspace(c.selectedTab)
+        SessionManager.shared.tearOffTabToNewWindow(c.selectedTab)
     }
 
     override func selectNextTab(_ sender: Any?) {
@@ -284,20 +550,28 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        if let c = windowController as? TerminalWindowController, c.usesSingleWindowTabs,
-           SessionManager.shared.group(of: c).count == 1 {
-            switch item.action {
-            case #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)),
-                 #selector(moveTabToNewWindow(_:)):
-                return c.tabs.count > 1
-            default:
-                break
+        if let c = windowController as? TerminalWindowController {
+            if item.action == #selector(moveTabToNewWindow(_:)) {
+                return SessionManager.shared.canTearOffTab(c.selectedTab)
+            }
+            if item.action == #selector(mergeAllWindows(_:)) {
+                return SessionManager.shared.canMergeWindows(into: c)
+            }
+            if c.usesSingleWindowTabs, SessionManager.shared.group(of: c).count == 1 {
+                switch item.action {
+                case #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)):
+                    return c.tabs.count > 1
+                default:
+                    break
+                }
             }
         }
         return super.validateUserInterfaceItem(item)
     }
 
-    override func mergeAllWindows(_ sender: Any?) {}
+    override func mergeAllWindows(_ sender: Any?) {
+        SessionManager.shared.mergeAllWindows(into: windowController as? TerminalWindowController)
+    }
 
     /// The title's color follows the theme, and whether the window is the main one.
     func applyTitleColor() {
@@ -310,6 +584,9 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         if CommandPalette.shared.dismissOnClick(event) {
             makeKeyAndOrderFront(nil)
             return
+        }
+        if toolbarVisibility == .hover, event.type == .mouseMoved {
+            updateToolbarHover(for: event)
         }
         if [.otherMouseDown, .otherMouseUp, .otherMouseDragged].contains(event.type),
            event.buttonNumber == 3 || event.buttonNumber == 4,
@@ -327,6 +604,27 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             TitlebarDoubleClick.current.perform(on: self)
             return
         }
+        if event.type == .leftMouseDown,
+           let root = contentView?.superview,
+           let hit = root.hitTest(event.locationInWindow),
+           let chatHost = AgentChatHostView.enclosingHost(for: hit),
+           !chatHost.isHiddenOrHasHiddenAncestor {
+            chatHost.claimFocusIfNeeded(in: self)
+        }
+        if event.type == .keyDown {
+            if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
+                return
+            }
+            if event.keyCode == 53,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               (firstResponder as? TerminalView)?.isInCopyMode != true,
+               BringToMiddleCoordinator.shared.handleEscapeKey(in: self) {
+                return
+            }
+            if BringToMiddleCoordinator.shared.shouldRecordTyping(for: event, in: self) {
+                BringToMiddleCoordinator.shared.recordUserTyping()
+            }
+        }
         super.sendEvent(event)
     }
 
@@ -341,7 +639,19 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+        if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .performKeyEquivalent) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           !(firstResponder is NSText || firstResponder is NSTextField || firstResponder is NSTextView),
+           MainMenu.commandKeyFallback(event) {
+            return
+        }
+        super.keyDown(with: event)
     }
 
     override func becomeMain() {
@@ -351,6 +661,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         observeTabGroup()
         syncTitlebar()
         setupTabBar()
+        if toolbarVisibility == .hover, titlebarHoverArea == nil {
+            installTitlebarHoverTracking()
+        }
+        syncToolbarVisibility()
         scheduleTabBarBackgroundSync()
     }
 
@@ -373,9 +687,8 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     override func update() {
         super.update()
         // Adding a tab rebuilds the bar lazily, after the KVO callbacks ran. This runs once per
-        // event loop pass before display: the earliest point to fix a new bar up. It runs for
-        // every key and mouse event, so walk the bar only for a few passes after the tabs,
-        // selection, size or tint changed, and otherwise at most twice a second.
+        // event loop pass before display, strictly event-driven: walk the bar only for a few
+        // passes after the tabs, selection, size, appearance, or tint actually changed.
         let key = TabBarSyncKey(tabs: tabGroup?.windows.count ?? 1,
                                 selected: tabGroup?.selectedWindow.map(ObjectIdentifier.init),
                                 fullScreen: styleMask.contains(.fullScreen),
@@ -387,12 +700,15 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             tabBarSyncKey = key
             tabBarSyncPasses = 3
         }
-        let now = CACurrentMediaTime()
-        guard tabBarSyncPasses > 0 || now - lastTabBarSync > 0.5 else { return }
-        tabBarSyncPasses = max(0, tabBarSyncPasses - 1)
-        lastTabBarSync = now
+        guard tabBarSyncPasses > 0 else { return }
+        tabBarSyncPasses -= 1
+        tabBarSyncUpdatePassCountForTesting += 1
         syncTabBarBackground()
         if hidesTabBar { applyTabBarVisibility() }
+    }
+
+    private func requestTabBarSync(passes: Int = 3) {
+        tabBarSyncPasses = max(tabBarSyncPasses, passes)
     }
 
     /// What decides whether `update()` walks the tab bar.
@@ -408,7 +724,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     private var tabBarSyncKey: TabBarSyncKey?
     private var tabBarSyncPasses = 0
-    private var lastTabBarSync: CFTimeInterval = 0
+    private(set) var tabBarSyncUpdatePassCountForTesting = 0
 
     // MARK: Tab bar
 
@@ -477,6 +793,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
+                    self.requestTabBarSync()
                     self.syncTitlebar()
                     self.setupTabBar()
                     // Tabs were added, closed or reordered: save the layout now (was a 3 s poll)
@@ -494,11 +811,29 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         // Selecting a tab restyles the buttons over a short animation, recreating the glass
         // layers we neutralised; re-apply across it.
         tabSelectionObservation = group.observe(\.selectedWindow) { [weak self] _, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, !SessionManager.shared.isSwitchingWorkspace,
+                          self.tabGroup?.selectedWindow === self,
+                          let c = self.windowController as? TerminalWindowController else { return }
+                    SessionManager.shared.nativeTabSelected(c)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, !SessionManager.shared.isSwitchingWorkspace,
+                              self.tabGroup?.selectedWindow === self,
+                              let c = self.windowController as? TerminalWindowController else { return }
+                        SessionManager.shared.nativeTabSelected(c)
+                    }
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
                     SessionManager.shared.refreshSidebars()
                     guard !self.hidesTabBar else { return }
+                    self.requestTabBarSync()
                     self.syncTabBarBackground()
                     for ms in [50, 150, 300, 600] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
@@ -575,7 +910,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     // MARK: NSToolbarDelegate
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.titleItem, Self.sidebarItem, Self.activeOnlyItem, Self.newTabItem, .sidebarTrackingSeparator,
+        [Self.titleItem, Self.sidebarItem, Self.activeOnlyItem, Self.newTabItem, Self.sidebarSeparatorItem,
          .flexibleSpace]
     }
 
@@ -585,6 +920,9 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == Self.sidebarSeparatorItem, let splitView = sidebarSplitView {
+            return NSTrackingSeparatorToolbarItem(identifier: id, splitView: splitView, dividerIndex: 0)
+        }
         let item = NSToolbarItem(itemIdentifier: id)
         if id == Self.sidebarItem {
             item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "Toggle Sidebar")

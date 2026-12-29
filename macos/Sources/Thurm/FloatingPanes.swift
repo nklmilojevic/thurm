@@ -1,9 +1,39 @@
 import AppKit
 
-/// A pane lifted out of a tab's splits: a card above them that the user moves and resizes.
-/// Its frame is kept as fractions of the tab's area, so cards scale with the window.
+/// A pane or browser preview lifted out of a tab's splits: a card above them that the user
+/// moves and resizes. Its frame is kept as fractions of the tab's area, so cards scale with
+/// the window.
 struct FloatingCard: Equatable, Sendable {
-    var pane: PaneKey
+    enum Target: Equatable, Sendable {
+        case pane(PaneKey)
+        case browser(BrowserSurfaceSpec)
+        case pluginBlock(PluginBlockSpec)
+
+        var surfaceKey: SurfaceKey {
+            switch self {
+            case .pane(let key): return .pane(key)
+            case .browser(let spec): return .browser(spec.id)
+            case .pluginBlock(let spec): return .pluginBlock(spec.key)
+            }
+        }
+
+        var paneKey: PaneKey? {
+            if case .pane(let key) = self { return key }
+            return nil
+        }
+
+        var browserSpec: BrowserSurfaceSpec? {
+            if case .browser(let spec) = self { return spec }
+            return nil
+        }
+
+        var pluginBlockSpec: PluginBlockSpec? {
+            if case .pluginBlock(let spec) = self { return spec }
+            return nil
+        }
+    }
+
+    var target: Target
     var frame: CGRect
     /// Shown over the whole tab.
     var zoomed = false
@@ -14,12 +44,45 @@ struct FloatingCard: Equatable, Sendable {
     /// corner as fractions of the tab's area. `nil` in the row.
     var chip: CGPoint?
 
+    var surfaceKey: SurfaceKey { target.surfaceKey }
+    var floatingSurfaceRef: FloatingSurfaceRef {
+        switch target {
+        case .pane(let pk): return .pane(pk)
+        case .browser(let spec): return .browser(spec.id)
+        case .pluginBlock(let spec): return .pluginBlock(spec.key)
+        }
+    }
+    var browserSpec: BrowserSurfaceSpec? { target.browserSpec }
+    var pluginBlockSpec: PluginBlockSpec? { target.pluginBlockSpec }
+
+    var pane: PaneKey? { target.paneKey }
+
     init(pane: PaneKey, frame: CGRect, zoomed: Bool = false, cells: CardCells? = nil, minimized: Bool = false,
          chip: CGPoint? = nil) {
-        self.pane = pane
+        self.target = .pane(pane)
         self.frame = frame
         self.zoomed = zoomed
         self.cells = cells
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(browser: BrowserSurfaceSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
+         chip: CGPoint? = nil) {
+        self.target = .browser(browser)
+        self.frame = frame
+        self.zoomed = zoomed
+        self.cells = nil
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(pluginBlock: PluginBlockSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
+         chip: CGPoint? = nil) {
+        self.target = .pluginBlock(pluginBlock)
+        self.frame = frame
+        self.zoomed = zoomed
+        self.cells = nil
         self.minimized = minimized
         self.chip = chip
     }
@@ -36,10 +99,65 @@ struct FloatingCard: Equatable, Sendable {
                   chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
     }
 
-    var saved: FloatingPane {
-        FloatingPane(pane: pane, frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
-                     zoomed: zoomed, cells: cells, minimized: minimized,
-                     chip: chip.map { [Double($0.x), Double($0.y)] })
+    init(_ saved: FloatingBrowser) {
+        let f = saved.frame.count == 4 ? saved.frame.map { CGFloat($0) } : {
+            let d = FloatingGeometry.defaultFraction(index: 0)
+            return [d.minX, d.minY, d.width, d.height]
+        }()
+        self.init(browser: saved.spec, frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), zoomed: saved.zoomed,
+                  minimized: saved.minimized,
+                  chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
+    }
+
+    init(_ saved: FloatingPluginBlock) {
+        let f = saved.frame.count == 4 ? saved.frame.map { CGFloat($0) } : {
+            let d = FloatingGeometry.defaultFraction(index: 0)
+            return [d.minX, d.minY, d.width, d.height]
+        }()
+        self.init(pluginBlock: saved.spec, frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), zoomed: saved.zoomed,
+                  minimized: saved.minimized,
+                  chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
+    }
+
+    var saved: FloatingPane? { savedPane }
+
+    var savedPane: FloatingPane? {
+        guard case .pane(let key) = target else { return nil }
+        return FloatingPane(pane: key, frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+                            zoomed: zoomed, cells: cells, minimized: minimized,
+                            chip: chip.map { [Double($0.x), Double($0.y)] })
+    }
+
+    var savedBrowser: FloatingBrowser? {
+        guard case .browser(let spec) = target else { return nil }
+        return FloatingBrowser(
+            id: spec.id,
+            url: spec.url,
+            title: spec.title,
+            host: spec.host,
+            pane: spec.pane,
+            frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+            zoomed: zoomed,
+            minimized: minimized,
+            chip: chip.map { [Double($0.x), Double($0.y)] }
+        )
+    }
+
+    var savedPluginBlock: FloatingPluginBlock? {
+        guard case .pluginBlock(let spec) = target else { return nil }
+        return FloatingPluginBlock(
+            id: spec.id,
+            plugin: spec.plugin,
+            kind: spec.kind,
+            title: spec.title,
+            icon: spec.icon,
+            host: spec.host,
+            pane: spec.pane,
+            frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+            zoomed: zoomed,
+            minimized: minimized,
+            chip: chip.map { [Double($0.x), Double($0.y)] }
+        )
     }
 }
 
@@ -74,6 +192,11 @@ enum FloatingGeometry {
         let x = min(max(area.minX + fraction.minX * area.width, area.minX), area.maxX - w)
         let y = min(max(area.minY + fraction.minY * area.height, area.minY), area.maxY - h)
         return CGRect(x: x, y: y, width: w, height: h).integral
+    }
+
+    /// Clamps a pinned output card's `fraction` rect strictly inside `area` (`paneArea`).
+    static func pinnedOutputRect(_ fraction: CGRect, in area: CGRect, minSize: CGSize) -> CGRect {
+        rect(fraction, in: area, minSize: minSize)
     }
 
     /// How far a chip dragged out of the row keeps from the tab's edges.
@@ -226,11 +349,11 @@ enum FloatingGeometry {
                 case .horizontal:
                     return [CGRect(x: part.minX, y: part.minY, width: part.width, height: hole.minY - part.minY),
                             CGRect(x: part.minX, y: hole.maxY, width: part.width, height: part.maxY - hole.maxY)]
-                        .filter { $0.height > 0 }
+                        .filter { $0.size.height > 0 }
                 case .vertical:
                     return [CGRect(x: part.minX, y: part.minY, width: hole.minX - part.minX, height: part.height),
                             CGRect(x: hole.maxX, y: part.minY, width: part.maxX - hole.maxX, height: part.height)]
-                        .filter { $0.width > 0 }
+                        .filter { $0.size.width > 0 }
                 }
             }
         }
@@ -254,6 +377,169 @@ enum FloatingGeometry {
             return .frameResize(position: position, directions: .all)
         }
         return edges.isDisjoint(with: [.left, .right]) ? .resizeUpDown : .resizeLeftRight
+    }
+}
+
+/// Operational urgency tier for minimized floating pane chips.
+enum ParkedPaneUrgency: Int, Comparable, Sendable {
+    case idle = 0
+    case working = 1
+    case done = 2
+    case failed = 3
+    case question = 4
+    case permission = 5
+
+    static func < (lhs: ParkedPaneUrgency, rhs: ParkedPaneUrgency) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var accessibilityValue: String? {
+        switch self {
+        case .permission: return "permission"
+        case .question: return "question"
+        case .failed: return "failed"
+        case .done: return "done"
+        case .working: return "working"
+        case .idle: return nil
+        }
+    }
+
+    static func classify(info: PaneInfo?, cachedPrompt: PermissionPrompt? = nil) -> ParkedPaneUrgency {
+        guard let info, info.alive, let agent = info.agent else { return .idle }
+        if agent.permission != nil
+            || cachedPrompt != nil
+            || (agent.status == .needsInput && info.blockedKind == .permission)
+        {
+            return .permission
+        }
+        if agent.status == .needsInput || info.blockedKind == .question {
+            return .question
+        }
+        if agent.status == .error {
+            return .failed
+        }
+        if agent.status == .done {
+            return .done
+        }
+        if agent.status == .working {
+            return .working
+        }
+        return .idle
+    }
+}
+
+/// Tracks the start time of each parked pane's current waiting/status episode so metadata
+/// updates (like topic or message changes advancing `updatedAtMs`) do not push an older waiter
+/// behind a newer one.
+struct ParkedPaneWaitTracker: Sendable {
+    struct Episode: Equatable, Sendable {
+        let urgency: ParkedPaneUrgency
+        let permissionId: UInt64?
+        let startedAt: Date
+    }
+
+    private(set) var episodes: [PaneKey: Episode] = [:]
+
+    static func matchingCachedPrompt(
+        info: PaneInfo?,
+        cachedPrompt: PermissionPrompt?
+    ) -> PermissionPrompt? {
+        guard let cachedPrompt else { return nil }
+        if let permId = info?.agent?.permission {
+            return cachedPrompt.id == permId ? cachedPrompt : nil
+        }
+        return cachedPrompt
+    }
+
+    mutating func resolve(
+        for surfaces: [SurfaceKey],
+        panes: [PaneKey: PaneInfo],
+        prompts: [PaneKey: PermissionPrompt] = [:],
+        now: Date = Date()
+    ) -> [PaneKey: Date] {
+        var result: [PaneKey: Date] = [:]
+        var activeKeys = Set<PaneKey>()
+        for surface in surfaces {
+            guard let key = surface.paneKey else { continue }
+            activeKeys.insert(key)
+            let info = panes[key]
+            let cached = Self.matchingCachedPrompt(info: info, cachedPrompt: prompts[key])
+            let urgency = ParkedPaneUrgency.classify(info: info, cachedPrompt: cached)
+            let permId = info?.agent?.permission ?? cached?.id
+            if let existing = episodes[key],
+               existing.urgency == urgency,
+               existing.permissionId == permId {
+                result[key] = existing.startedAt
+                continue
+            }
+            if let cached {
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: cached.receivedAt)
+                result[key] = cached.receivedAt
+                continue
+            }
+            if let ms = info?.agent?.updatedAtMs, ms > 0 {
+                let start = Date(timeIntervalSince1970: Double(ms) / 1000.0)
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: start)
+                result[key] = start
+            } else if urgency != .idle {
+                episodes[key] = Episode(urgency: urgency, permissionId: permId, startedAt: now)
+                result[key] = now
+            } else {
+                episodes.removeValue(forKey: key)
+            }
+        }
+        episodes = episodes.filter { activeKeys.contains($0.key) }
+        return result
+    }
+}
+
+/// Pure, deterministic sorter for minimized floating pane chips.
+enum ParkedPaneSorter {
+    static func sort(
+        _ surfaces: [SurfaceKey],
+        enabled: Bool,
+        panes: [PaneKey: PaneInfo],
+        prompts: [PaneKey: PermissionPrompt] = [:],
+        waitStarts: [PaneKey: Date] = [:]
+    ) -> [SurfaceKey] {
+        guard enabled, surfaces.count > 1 else { return surfaces }
+        return surfaces.enumerated()
+            .sorted { a, b in
+                let keyA = a.element.paneKey
+                let keyB = b.element.paneKey
+                let infoA = keyA.flatMap { panes[$0] }
+                let infoB = keyB.flatMap { panes[$0] }
+                let cachedA = ParkedPaneWaitTracker.matchingCachedPrompt(
+                    info: infoA,
+                    cachedPrompt: keyA.flatMap { prompts[$0] }
+                )
+                let cachedB = ParkedPaneWaitTracker.matchingCachedPrompt(
+                    info: infoB,
+                    cachedPrompt: keyB.flatMap { prompts[$0] }
+                )
+                let urgencyA = ParkedPaneUrgency.classify(info: infoA, cachedPrompt: cachedA)
+                let urgencyB = ParkedPaneUrgency.classify(info: infoB, cachedPrompt: cachedB)
+                if urgencyA != urgencyB {
+                    return urgencyA > urgencyB
+                }
+                let tsA: Date? = keyA.flatMap { waitStarts[$0] }
+                    ?? cachedA?.receivedAt
+                    ?? infoA?.agent?.updatedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
+                let tsB: Date? = keyB.flatMap { waitStarts[$0] }
+                    ?? cachedB?.receivedAt
+                    ?? infoB?.agent?.updatedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
+                switch (tsA, tsB) {
+                case let (ta?, tb?) where ta != tb:
+                    return ta < tb
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    return a.offset < b.offset
+                }
+            }
+            .map(\.element)
     }
 }
 
@@ -308,9 +594,23 @@ final class FloatingCardRim: NSView {
     }
 }
 
-/// Where a card dragged with ⌘ would dock: a tinted rectangle over that part of the pane.
+enum DockIndicatorStyle: Equatable {
+    case split
+    case swap
+}
+
 @MainActor
 final class DockIndicator: NSView {
+    private static let minSwapBadgeSize = CGSize(width: 88, height: 44)
+
+    private var currentStyle: DockIndicatorStyle?
+    private let swapBadge = NSView()
+    private let swapIcon = NSImageView()
+    private let swapLabel = NSTextField(labelWithString: "Swap")
+
+    var styleForTesting: DockIndicatorStyle? { currentStyle }
+    var isSwapBadgeVisibleForTesting: Bool { !isHidden && !swapBadge.isHidden }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -318,6 +618,38 @@ final class DockIndicator: NSView {
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 2
         isHidden = true
+
+        swapBadge.wantsLayer = true
+        swapBadge.layer?.cornerRadius = 11
+        swapBadge.layer?.cornerCurve = .continuous
+        swapBadge.layer?.borderWidth = 1
+        swapBadge.isHidden = true
+        swapBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        swapIcon.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "Swap")
+        swapIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        swapIcon.imageScaling = .scaleProportionallyDown
+        swapIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        swapLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        swapLabel.lineBreakMode = .byClipping
+        swapLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        swapBadge.addSubview(swapIcon)
+        swapBadge.addSubview(swapLabel)
+        addSubview(swapBadge)
+        NSLayoutConstraint.activate([
+            swapBadge.centerXAnchor.constraint(equalTo: centerXAnchor),
+            swapBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            swapBadge.heightAnchor.constraint(equalToConstant: 22),
+            swapIcon.leadingAnchor.constraint(equalTo: swapBadge.leadingAnchor, constant: 8),
+            swapIcon.centerYAnchor.constraint(equalTo: swapBadge.centerYAnchor),
+            swapIcon.widthAnchor.constraint(equalToConstant: 13),
+            swapIcon.heightAnchor.constraint(equalToConstant: 13),
+            swapLabel.leadingAnchor.constraint(equalTo: swapIcon.trailingAnchor, constant: 5),
+            swapLabel.trailingAnchor.constraint(equalTo: swapBadge.trailingAnchor, constant: -8),
+            swapLabel.centerYAnchor.constraint(equalTo: swapBadge.centerYAnchor),
+        ])
     }
 
     required init?(coder: NSCoder) {
@@ -327,13 +659,36 @@ final class DockIndicator: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func show(_ rect: CGRect?) {
+        show(rect, style: .split)
+    }
+
+    func show(_ rect: CGRect?, style: DockIndicatorStyle) {
         guard let rect else {
             isHidden = true
+            currentStyle = nil
+            swapBadge.isHidden = true
             return
         }
-        let accent = SessionManager.shared.config.chrome.accent
-        layer?.backgroundColor = accent.withAlphaComponent(0.18).cgColor
-        layer?.borderColor = accent.withAlphaComponent(0.7).cgColor
+        currentStyle = style
+        let chrome = SessionManager.shared.config.chrome
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch style {
+        case .split:
+            layer?.backgroundColor = chrome.accent.withAlphaComponent(0.18).cgColor
+            layer?.borderColor = chrome.accent.withAlphaComponent(0.7).cgColor
+            swapBadge.isHidden = true
+        case .swap:
+            layer?.backgroundColor = chrome.accent.withAlphaComponent(0.14).cgColor
+            layer?.borderColor = chrome.accent.withAlphaComponent(0.85).cgColor
+            swapBadge.layer?.backgroundColor = chrome.surfaceRaised.cgColor
+            swapBadge.layer?.borderColor = chrome.accent.cgColor
+            swapIcon.contentTintColor = chrome.accent
+            swapLabel.textColor = chrome.contentPrimary
+            swapBadge.isHidden = rect.width < Self.minSwapBadgeSize.width
+                || rect.height < Self.minSwapBadgeSize.height
+        }
+        CATransaction.commit()
         frame = rect
         isHidden = false
     }
@@ -344,14 +699,22 @@ final class MinimizedCardsBar: NSView {
     static let spacing: CGFloat = 6
 
     var onRestore: ((PaneKey) -> Void)?
+    var onRestoreSurface: ((SurfaceKey) -> Void)?
     /// A press on a chip (see `MinimizedCardChip.onPress`).
     var onPress: ((PaneKey, NSEvent) -> Bool)?
-    var panes: [PaneKey] = [] {
-        didSet { if panes != oldValue { rebuild() } }
+    var onPressSurface: ((SurfaceKey, NSEvent) -> Bool)?
+    var surfaces: [SurfaceKey] = [] {
+        didSet { if surfaces != oldValue { rebuild() } }
+    }
+    var panes: [PaneKey] {
+        get { surfaces.compactMap(\.paneKey) }
+        set { surfaces = newValue.map { .pane($0) } }
     }
     private(set) var chips: [MinimizedCardChip] = []
+    private var chipsBySurface: [SurfaceKey: MinimizedCardChip] = [:]
     let overflow = NSButton(title: "", target: nil, action: nil)
-    private(set) var overflowPanes: [PaneKey] = []
+    private(set) var overflowSurfaces: [SurfaceKey] = []
+    var overflowPanes: [PaneKey] { overflowSurfaces.compactMap(\.paneKey) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -371,14 +734,51 @@ final class MinimizedCardsBar: NSView {
     override var isFlipped: Bool { true }
 
     private func rebuild() {
-        chips.forEach { $0.removeFromSuperview() }
-        chips = panes.map { pane in
-            let chip = MinimizedCardChip(pane: pane)
-            chip.onClick = { [weak self] in self?.onRestore?(pane) }
-            chip.onPress = { [weak self] event in self?.onPress?(pane, event) ?? false }
+        let keepSet = Set(surfaces)
+        for (surface, chip) in chipsBySurface where !keepSet.contains(surface) {
+            chip.removeFromSuperview()
+            chipsBySurface.removeValue(forKey: surface)
+        }
+        chips = surfaces.map { surface in
+            if let existing = chipsBySurface[surface] {
+                return existing
+            }
+            let chip = MinimizedCardChip(surface: surface)
+            chip.onClick = { [weak self] in
+                if let onRestoreSurface = self?.onRestoreSurface {
+                    onRestoreSurface(surface)
+                } else if case .pane(let pane) = surface {
+                    self?.onRestore?(pane)
+                }
+            }
+            chip.onPress = { [weak self] event in
+                if let onPressSurface = self?.onPressSurface {
+                    return onPressSurface(surface, event)
+                }
+                if case .pane(let pane) = surface {
+                    return self?.onPress?(pane, event) ?? false
+                }
+                return false
+            }
+            chipsBySurface[surface] = chip
             addSubview(chip)
             return chip
         }
+        var order: [ObjectIdentifier: Int] = [:]
+        order.reserveCapacity(chips.count + 1)
+        for (idx, chip) in chips.enumerated() {
+            order[ObjectIdentifier(chip)] = idx
+        }
+        order[ObjectIdentifier(overflow)] = chips.count
+        sortSubviews({ lhs, rhs, context in
+            guard let context else { return .orderedSame }
+            let map = context.assumingMemoryBound(to: [ObjectIdentifier: Int].self).pointee
+            let li = map[ObjectIdentifier(lhs)] ?? Int.max
+            let ri = map[ObjectIdentifier(rhs)] ?? Int.max
+            if li < ri { return .orderedAscending }
+            if li > ri { return .orderedDescending }
+            return .orderedSame
+        }, context: &order)
     }
 
     func refresh() {
@@ -399,27 +799,37 @@ final class MinimizedCardsBar: NSView {
             let more = min(overflow.fittingSize.width + 8, maxWidth)
             visibleWidths = Array(widths.prefix(shown)) + [more]
         }
-        overflowPanes = chips[shown...].map(\.pane)
-        overflow.isHidden = overflowPanes.isEmpty
-        overflow.setAccessibilityLabel("\(overflowPanes.count) more minimized panes")
-        let views: [NSView] = Array(chips.prefix(shown)) + (overflowPanes.isEmpty ? [] : [overflow])
-        for chip in chips[shown...] { chip.isHidden = true }
+        overflowSurfaces = chips[shown...].map(\.surface)
+        overflow.isHidden = overflowSurfaces.isEmpty
+        overflow.setAccessibilityLabel("\(overflowSurfaces.count) more minimized panes")
+        let hiddenChips = chips[shown...]
+        let focusedMovedToOverflow: Bool = {
+            guard !overflowSurfaces.isEmpty,
+                  let focused = window?.firstResponder as? MinimizedCardChip
+            else { return false }
+            return hiddenChips.contains { $0 === focused }
+        }()
+        let views: [NSView] = Array(chips.prefix(shown)) + (overflowSurfaces.isEmpty ? [] : [overflow])
+        for chip in hiddenChips { chip.isHidden = true }
         for chip in chips.prefix(shown) { chip.isHidden = false }
         var x: CGFloat = 0
         for (view, width) in zip(views, visibleWidths) {
             view.frame = NSRect(x: x, y: 0, width: width, height: height)
             x += width + Self.spacing
         }
+        if focusedMovedToOverflow {
+            window?.makeFirstResponder(overflow)
+        }
         return CGSize(width: rowWidth(visibleWidths), height: views.isEmpty ? 0 : height)
     }
 
     func overflowMenu() -> NSMenu {
         let menu = NSMenu()
-        for pane in overflowPanes {
-            let item = NSMenuItem(title: PaneHeader.title(of: pane, info: SessionManager.shared.panes[pane]),
+        for surface in overflowSurfaces {
+            let item = NSMenuItem(title: MinimizedCardChip.title(for: surface),
                                   action: #selector(restoreFromMenu(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = pane
+            item.representedObject = surface
             menu.addItem(item)
         }
         return menu
@@ -430,7 +840,12 @@ final class MinimizedCardsBar: NSView {
     }
 
     @objc func restoreFromMenu(_ sender: NSMenuItem) {
-        if let pane = sender.representedObject as? PaneKey { onRestore?(pane) }
+        guard let surface = sender.representedObject as? SurfaceKey else { return }
+        if let onRestoreSurface {
+            onRestoreSurface(surface)
+        } else if case .pane(let pane) = surface {
+            onRestore?(pane)
+        }
     }
 }
 
@@ -439,7 +854,8 @@ final class MinimizedCardChip: NSView {
     static let height: CGFloat = 26
     static let maxTitleWidth: CGFloat = 180
 
-    let pane: PaneKey
+    let surface: SurfaceKey
+    var pane: PaneKey? { surface.paneKey }
     var onClick: (() -> Void)?
     /// Tracks a press until the button is released; true when it moved the chip (or was
     /// cancelled), false for a click.
@@ -449,12 +865,17 @@ final class MinimizedCardChip: NSView {
     private let title = NSTextField(labelWithString: "")
     private var iconKind: PaneIcon?
     private var status: AgentStatus?
+    private var urgency: ParkedPaneUrgency = .idle
     private var hovering = false {
         didSet { if hovering != oldValue { refresh() } }
     }
 
-    init(pane: PaneKey) {
-        self.pane = pane
+    convenience init(pane: PaneKey) {
+        self.init(surface: .pane(pane))
+    }
+
+    init(surface: SurfaceKey) {
+        self.surface = surface
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = Self.height / 2
@@ -494,30 +915,131 @@ final class MinimizedCardChip: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    static func title(for surface: SurfaceKey) -> String {
+        switch surface {
+        case .pane(let pane):
+            return PaneHeader.title(of: pane, info: SessionManager.shared.panes[pane])
+        case .browser(let id):
+            let ctrl = BrowserManager.shared.controllers[id]
+            let spec = BrowserManager.shared.specs[id]
+            let rawTitle = (ctrl?.currentTitle).flatMap { $0.isEmpty ? nil : $0 }
+                ?? spec?.title.flatMap { $0.isEmpty ? nil : $0 }
+            let rawURL = ctrl?.logicalURLString ?? spec?.url ?? "Browser"
+            let host = ctrl?.host ?? spec?.effectiveHost ?? localHost
+            let base = rawTitle ?? URL(string: rawURL)?.host ?? rawURL
+            return host == localHost ? base : "\(host) · \(base)"
+        case .pluginBlock(let key):
+            if let block = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost) {
+                return block.title
+            }
+            if let spec = savedPluginBlockSpec(for: key), !spec.title.isEmpty {
+                return spec.title
+            }
+            return "Plugin Block"
+        }
+    }
+
+    private static func savedPluginBlockSpec(for key: PluginBlockKey) -> PluginBlockSpec? {
+        for tab in SessionManager.shared.liveTabs {
+            if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
+                .first(where: { $0.key == key }) {
+                return spec
+            }
+        }
+        for ws in SessionManager.shared.workspaces {
+            if let cached = ws.cachedTabs {
+                for tab in cached {
+                    if let spec = (tab.content.root.pluginBlocks + tab.content.floating.compactMap(\.pluginBlockSpec))
+                        .first(where: { $0.key == key }) {
+                        return spec
+                    }
+                }
+            }
+            for tab in ws.hiddenTabs {
+                if let spec = tab.allPluginBlocks.first(where: { $0.key == key }) {
+                    return spec
+                }
+            }
+        }
+        return nil
+    }
+
     func refresh() {
         let chrome = SessionManager.shared.config.chrome
-        let info = SessionManager.shared.panes[pane]
-        let kind = PaneIcon(info)
-        if kind != iconKind {
-            iconKind = kind
-            icon.image = kind.glyph(size: 13)
-        }
-        let text = PaneHeader.title(of: pane, info: info)
+        let text = Self.title(for: surface)
         if title.stringValue != text { title.stringValue = text }
         toolTip = "\(text)\nClick to restore, drag to move"
         title.textColor = hovering ? chrome.contentPrimary : chrome.contentSecondary
         icon.contentTintColor = hovering ? chrome.contentPrimary : chrome.contentSecondary
         layer?.backgroundColor = chrome.surfaceRaised.cgColor
-        layer?.borderColor = (hovering ? chrome.strokeStrong : chrome.stroke).cgColor
-        status = info?.agent?.status
-        dot.isHidden = status == nil || status == .idle
-        dot.layer?.backgroundColor = status?.color.cgColor
+
+        switch surface {
+        case .pane(let pane):
+            let info = SessionManager.shared.panes[pane]
+            let kind = PaneIcon(info)
+            if kind != iconKind {
+                iconKind = kind
+                icon.image = kind.glyph(size: 13)
+            }
+            status = info?.agent?.status
+            urgency = ParkedPaneUrgency.classify(
+                info: info,
+                cachedPrompt: PendingPermissionStore.shared.prompts[pane]
+            )
+            let borderColor: NSColor
+            switch urgency {
+            case .permission, .question:
+                dot.isHidden = false
+                dot.layer?.backgroundColor = chrome.warning.cgColor
+                borderColor = chrome.warning.withAlphaComponent(hovering ? 0.85 : 0.55)
+            case .failed:
+                dot.isHidden = false
+                dot.layer?.backgroundColor = chrome.danger.cgColor
+                borderColor = chrome.danger.withAlphaComponent(hovering ? 0.85 : 0.5)
+            case .done:
+                dot.isHidden = false
+                dot.layer?.backgroundColor = chrome.success.cgColor
+                borderColor = chrome.success.withAlphaComponent(hovering ? 0.7 : 0.4)
+            case .working:
+                dot.isHidden = false
+                dot.layer?.backgroundColor = (status?.color ?? chrome.accent).cgColor
+                borderColor = hovering ? chrome.strokeStrong : chrome.stroke
+            case .idle:
+                dot.isHidden = status == nil || status == .idle
+                dot.layer?.backgroundColor = status?.color.cgColor
+                borderColor = hovering ? chrome.strokeStrong : chrome.stroke
+            }
+            layer?.borderColor = borderColor.cgColor
+        case .browser:
+            iconKind = nil
+            if icon.image == nil {
+                icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+            }
+            status = nil
+            urgency = .idle
+            dot.isHidden = true
+            layer?.borderColor = (hovering ? chrome.strokeStrong : chrome.stroke).cgColor
+        case .pluginBlock(let key):
+            iconKind = nil
+            let rawIcon = Extensions.shared.pluginBlock(id: key.id, host: key.effectiveHost)?.icon
+                ?? Self.savedPluginBlockSpec(for: key)?.icon
+            let symbol = PluginWidgetIcons.resolveSFSymbol(rawIcon, defaultFallback: PluginWidgetIcons.fallbackSymbol)
+            if icon.image == nil || icon.identifier?.rawValue != symbol {
+                let img = PluginWidgetIcons.nsImage(for: rawIcon, pointSize: 13)
+                icon.image = img
+                icon.identifier = NSUserInterfaceItemIdentifier(symbol)
+            }
+            status = nil
+            urgency = .idle
+            dot.isHidden = true
+            layer?.borderColor = (hovering ? chrome.strokeStrong : chrome.stroke).cgColor
+        }
     }
 
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
     override func accessibilityLabel() -> String? { "Restore \(title.stringValue)" }
-    override func accessibilityValue() -> Any? { status?.rawValue }
+    override func accessibilityValue() -> Any? { urgency.accessibilityValue ?? status?.rawValue }
 
     override func accessibilityPerformPress() -> Bool {
         onClick?()

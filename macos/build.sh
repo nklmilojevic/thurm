@@ -5,14 +5,14 @@
 #   ./macos/build.sh --install  build, then install into /Applications (or ~/Applications),
 #                               link the `thurm` CLI (and `thurm-nvim`) into ~/.local/bin, and open it
 #   SKIP_RUST=1 ./macos/build.sh  reuse the Rust artifacts already in target/aarch64-apple-darwin/release
-#   THURM_SWIFT_BUILD_SYSTEM=native ./macos/build.sh
-#                               use Swift's native build system
 #   THURM_SIGN_IDENTITY="Apple Development: …" ./macos/build.sh
-#                               sign with that identity (see `security find-identity -v -p
-#                               codesigning`) instead of ad hoc. macOS then recognizes Thurm
-#                               across rebuilds, so privacy grants (e.g. access to other
-#                               apps' data, which 1Password's CLI needs) persist. Also read
-#                               from macos/.sign-identity (not committed).
+#                               override the signing identity (see `security find-identity
+#                               -v -p codesigning`). By default, local builds auto-detect
+#                               an unambiguous valid Developer ID Application or Apple
+#                               Development certificate from the keychain so macOS privacy
+#                               grants survive rebuilds; pass THURM_SIGN_IDENTITY=- to force
+#                               ad-hoc signing. Also read from macos/.sign-identity (not
+#                               committed).
 #   ./macos/build.sh --distribution
 #                               Developer ID signature with hardened runtime and secure
 #                               timestamps, ready for notarization (macos/release/).
@@ -60,18 +60,18 @@ unset MACOSX_DEPLOYMENT_TARGET
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-IDENTITY="${THURM_SIGN_IDENTITY:-}"
-if [[ -z "$IDENTITY" && -f "$HERE/.sign-identity" ]]; then
-    IDENTITY="$(head -n1 "$HERE/.sign-identity")"
-fi
-if [[ "$DISTRIBUTION" == 1 ]]; then
-    [[ -n "$IDENTITY" && "$IDENTITY" != - ]] || die "Set THURM_SIGN_IDENTITY to a Developer ID Application certificate"
-    security find-identity -v -p codesigning | grep -F "$IDENTITY" | grep -q '"Developer ID Application:' \
-        || die "Distribution requires a valid Developer ID Application identity"
-fi
+# shellcheck source=release/sign-identity.sh
+source "$HERE/release/sign-identity.sh"
+resolve_sign_identity "$HERE/.sign-identity" "$DISTRIBUTION"
 
 [[ "$(uname -s)" == "Darwin" ]] || die "Thurm.app can only be built on macOS"
 [[ "$(uname -m)" == "arm64" ]] || die "Thurm supports Apple silicon only; build on an arm64 Mac"
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export SDKROOT
+export CC=/usr/bin/clang CXX=/usr/bin/clang++
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$CC"
+
 command -v cargo >/dev/null || die "cargo not found (use the dev shell: nix develop)"
 command -v swift >/dev/null || die "swift not found (install Xcode 26 or later)"
 
@@ -95,12 +95,17 @@ log "Thurm $VERSION ($BUILD_NUMBER), build $THURM_BUILD, channel $CHANNEL"
 # ---------------------------------------------------------------------------------------
 # 1. Rust (arm64).
 # ---------------------------------------------------------------------------------------
+HEADER_SRC="$ROOT/crates/thurm-ffi/include/thurm.h"
+HEADER_STAMP="$RUST_OUT/$STATICLIB.header-sha256"
+HEADER_SHA="$(shasum -a 256 "$HEADER_SRC" | awk '{print $1}')"
+
 if [[ -z "${SKIP_RUST:-}" ]]; then
     if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx "$RUST_TARGET"; then
         die "Rust target $RUST_TARGET not installed (rustup target add $RUST_TARGET)"
     fi
     log "cargo build --release ($RUST_TARGET)"
-    (cd "$ROOT" && cargo build --release -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
+    (cd "$ROOT" && cargo build --release --target-dir "$ROOT/target" -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
+    printf '%s\n' "$HEADER_SHA" > "$HEADER_STAMP"
 else
     log "SKIP_RUST set; using existing artifacts in $RUST_OUT"
 fi
@@ -108,6 +113,14 @@ fi
 for f in "$STATICLIB" "${BINARIES[@]}"; do
     [[ -f "$RUST_OUT/$f" ]] || die "missing $RUST_OUT/$f"
 done
+
+if [[ -n "${SKIP_RUST:-}" ]]; then
+    [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB (thurm.h checksum); rebuild without SKIP_RUST"
+    RECORDED_SHA="$(cat "$HEADER_STAMP")"
+    if [[ "$RECORDED_SHA" != "$HEADER_SHA" ]]; then
+        die "stale $RUST_OUT/$STATICLIB: crates/thurm-ffi/include/thurm.h changed since the last Rust build; rebuild without SKIP_RUST"
+    fi
+fi
 
 # thurm-tailnet, the Go helper thurmd runs to serve over Tailscale ([tailscale]).
 TAILNET_BIN="$HERE/build/thurm-tailnet"
@@ -134,9 +147,18 @@ export THURM_LIB_DIR="$RUST_OUT"
 THURM_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 export THURM_SDK_VERSION
 cd "$HERE"
-SWIFT_BUILD_FLAGS=()
-if [[ -n "${THURM_SWIFT_BUILD_SYSTEM:-}" ]]; then
-    SWIFT_BUILD_FLAGS+=(--build-system "$THURM_SWIFT_BUILD_SYSTEM")
+SWIFT_BUILD_SYSTEM="${THURM_SWIFT_BUILD_SYSTEM:-swiftbuild}"
+if [[ "$SWIFT_BUILD_SYSTEM" == "native" ]]; then
+    die "THURM_SWIFT_BUILD_SYSTEM=native is unsupported; swiftbuild is required for App Intents metadata extraction"
+fi
+SWIFT_BUILD_FLAGS=(--build-system "$SWIFT_BUILD_SYSTEM")
+SWIFT_SCRATCH="$HERE/.build"
+if [[ "$INSTALL" == 1 && "$DISTRIBUTION" == 0 ]]; then
+    # A concurrent SwiftPM clean can remove the build database during installation.
+    unset SWIFTPM_BUILD_DIR
+    SWIFT_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/thurm-install.XXXXXXXX")"
+    trap 'rm -rf "$SWIFT_SCRATCH"' EXIT
+    SWIFT_BUILD_FLAGS+=(--scratch-path "$SWIFT_SCRATCH")
 fi
 
 swift_release() {
@@ -147,7 +169,11 @@ log "swift build (arm64)"
 BIN_DIR="$(swift_release --show-bin-path)"
 # SwiftPM does not track changes to the external Rust archive. Force a new link.
 rm -f "$BIN_DIR/Thurm"
-swift_release
+# Build each executable product explicitly: under Swift 6.3 swiftbuild, a bare
+# `swift build` compiles both the testable `Thurm` target and `Thurm-product` in
+# Release WMO, doubling compile time.
+swift_release --product Thurm
+swift_release --product thurm-intelligence
 SWIFT_BIN="$BIN_DIR/Thurm"
 [[ -x "$SWIFT_BIN" ]] || die "Swift build produced no binary at $SWIFT_BIN"
 INTELLIGENCE_BIN="$(dirname "$SWIFT_BIN")/thurm-intelligence"
@@ -174,8 +200,8 @@ for b in thurm thurm-nvim; do
     cp "$RUST_OUT/$b" "$APP/Contents/Helpers/$b"
     chmod +x "$APP/Contents/Helpers/$b"
 done
-SPARKLE="$(find "$HERE/.build/artifacts" -path '*Sparkle.xcframework/macos-*/Sparkle.framework' -maxdepth 6 -type d | head -n1)"
-[[ -d "$SPARKLE" ]] || die "Sparkle.framework not found under macos/.build/artifacts"
+SPARKLE="$(find "$SWIFT_SCRATCH/artifacts" -path '*Sparkle.xcframework/macos-*/Sparkle.framework' -maxdepth 6 -type d | head -n1)"
+[[ -d "$SPARKLE" ]] || die "Sparkle.framework not found under $SWIFT_SCRATCH/artifacts"
 ditto "$SPARKLE" "$APP/Contents/Frameworks/Sparkle.framework"
 # thurmd runs it for the `[ai]` features (Apple Intelligence's on-device model).
 cp "$INTELLIGENCE_BIN" "$APP/Contents/Helpers/thurm-intelligence"
@@ -191,6 +217,10 @@ for f in "$APP/Contents/MacOS/Thurm" "$DAEMON_BIN" \
     fi
 done
 cp "$HERE/Resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$HERE/Resources/Thurm.sdef" "$APP/Contents/Resources/Thurm.sdef"
+
+# App Intents metadata for Shortcuts / Siri / Spotlight discovery.
+SWIFT_SCRATCH="$SWIFT_SCRATCH" "$HERE/release/extract-appintents.sh" "$HERE" "$BIN_DIR" "$APP/Contents/Resources"
 plist() { /usr/libexec/PlistBuddy -c "$1" "$APP/Contents/Info.plist"; }
 plist "Set :CFBundleShortVersionString $VERSION"
 plist "Set :CFBundleVersion $BUILD_NUMBER"
@@ -247,13 +277,24 @@ cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_LICENSES" "$APP/Contents/Resources/"
 # ---------------------------------------------------------------------------------------
 # Resource access the hardened runtime otherwise denies to programs in the shells.
 ENTITLEMENTS="$HERE/Resources/Thurm.entitlements"
-if [[ -n "$IDENTITY" ]]; then
-    log "codesign ($IDENTITY)"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    case "$SIGN_IDENTITY_SOURCE" in
+        auto) log "codesign (auto: $SIGN_IDENTITY_LABEL)" ;;
+        file) log "codesign (macos/.sign-identity: $SIGN_IDENTITY_LABEL)" ;;
+        *)    log "codesign ($SIGN_IDENTITY_LABEL)" ;;
+    esac
     SIGN_FLAGS=(--timestamp=none --options runtime)
     if [[ "$DISTRIBUTION" == 1 ]]; then
         SIGN_FLAGS=(--timestamp --options runtime)
     fi
-    sign() { codesign --force "${SIGN_FLAGS[@]}" -s "$IDENTITY" "$@"; }
+    sign() {
+        if ! codesign --force "${SIGN_FLAGS[@]}" -s "$SIGN_IDENTITY" "$@"; then
+            if [[ "$SIGN_IDENTITY_SOURCE" == auto ]]; then
+                printf '\033[1;33mnote:\033[0m auto-detected signing failed; unlock your login keychain (`security unlock-keychain`) or pass THURM_SIGN_IDENTITY=- for an ad-hoc build\n' >&2
+            fi
+            return 1
+        fi
+    }
     # Inside out, without --deep (Sparkle's Downloader keeps its own entitlements).
     FW="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
     sign "$FW/XPCServices/Installer.xpc"
@@ -269,7 +310,11 @@ if [[ -n "$IDENTITY" ]]; then
     sign --entitlements "$ENTITLEMENTS" "$DAEMON_APP"
     sign --entitlements "$ENTITLEMENTS" "$APP"
 else
-    log "codesign (ad-hoc; set THURM_SIGN_IDENTITY for grants that survive rebuilds)"
+    if [[ -n "$SIGN_IDENTITY_NOTE" ]]; then
+        log "codesign (ad-hoc; $SIGN_IDENTITY_NOTE)"
+    else
+        log "codesign (ad-hoc; set THURM_SIGN_IDENTITY for grants that survive rebuilds)"
+    fi
     codesign --force --deep -s - "$APP"
     codesign --force -s - --entitlements "$ENTITLEMENTS" "$DAEMON_APP"
     codesign --force -s - --entitlements "$ENTITLEMENTS" "$APP"

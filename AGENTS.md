@@ -129,8 +129,9 @@ leave its siblings unprotected.
 Run the checks relevant to every area you touch before pushing:
 
 ```bash
-# Rust tests & lints (run inside nix develop or with toolchain from rust-toolchain.toml)
-cargo test --workspace --locked
+# Rust tests & lints (nix develop includes cargo-nextest; outside Nix, install once with `cargo install --locked cargo-nextest`)
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p thurm-ffi --target aarch64-apple-ios --no-default-features --features mobile --locked -- -D warnings
 cargo clippy -p thurm-config -p thurm-proto --target wasm32-unknown-unknown --locked -- -D warnings

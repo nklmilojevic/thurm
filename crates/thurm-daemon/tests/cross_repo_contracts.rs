@@ -8,14 +8,25 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thurm_proto::{
-    AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
-    CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF,
-    CAP_GIT_DIFF_SCOPES, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES,
-    CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES,
-    Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo,
-    PaneActivity, PaneInfo, PaneSize, PaneTitles, PermissionAction, ProcessInfo, ProgramMatch,
-    ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request, Response,
-    ServerMessage, codec, ext,
+    AgentItem, AgentItemKind, AgentItemV2, AgentMediaChunk, AgentMediaRef, AgentState, AgentStatus,
+    AgentStreamDelta, AgentStreamSnapshot, AgentStreamV2Delta, AgentStreamV2Snapshot,
+    CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_MEDIA, CAP_AGENT_STREAM, CAP_DELTA_ATTACH,
+    CAP_GIT_DIFF,
+    CAP_GIT_DIFF_SCOPES, CAP_HOST_BOOK_SYNC, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS,
+    CAP_MOBILE_EXT_UI, CAP_PANE_TITLES, CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS,
+    CAP_PRESENCE, CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI, CAP_SHARE,
+    CAP_TAILNET_DISCOVER, CAPABILITIES, DEFAULT_SHARE_TTL_SECS, DiscoveredPeer, Envelope, Event,
+    GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo, HostBookPatch,
+    HostBookWriterInfo, IngressPreamble, MAX_ACTIVE_SHARES, MAX_CONTROL_REASON_BYTES,
+    MAX_PEERS_PER_SHARE, MAX_PRESENCE_PER_PANE, MAX_SHARE_LABEL_BYTES, MAX_SHARE_TTL_SECS,
+    MIN_COMPATIBLE_PROTOCOL, MIN_SHARE_TTL_SECS, PROTOCOL_VERSION, PaneActivity, PaneInfo,
+    PaneSize, PaneTitles, PeerPresence, PeerProbeStatus, PermissionAction, Principal,
+    PrincipalKind, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState, Progress,
+    ProgressState, PushRules, Request, Response, SHARE_ID_LEN, SHARE_SECRET_LEN, ServerMessage,
+    ShareControlRequest, ShareInfo, ShareMode, ShareScope, ShareSessionState, SignedHostBook,
+    SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter, canonical_host_book_bytes,
+    canonical_host_book_patch_bytes, codec, ct_eq_32, ext, tailnet, validate_control_reason,
+    validate_share_id, validate_share_label, validate_share_secret, validate_share_ttl,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -1224,8 +1235,10 @@ fn layout_sync_and_ui_window_wire_and_json_contract() {
 fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
     assert_eq!(CAP_MOBILE_EXT_UI, "mobile-ext-ui");
     assert_eq!(CAP_MOBILE_EXT_FORWARDS, "mobile-ext-forwards");
+    assert_eq!(CAP_REMOTE_EXT_UI, "remote-ext-ui");
     assert!(!CAPABILITIES.contains(&CAP_MOBILE_EXT_UI));
     assert!(!CAPABILITIES.contains(&CAP_MOBILE_EXT_FORWARDS));
+    assert!(!CAPABILITIES.contains(&CAP_REMOTE_EXT_UI));
 
     let toast = ext::UiRequest::Toast {
         id: 1,
@@ -1250,7 +1263,9 @@ fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
                 id: serde_json::json!("main"),
                 title: "main".into(),
                 detail: "default".into(),
+                ..Default::default()
             }],
+            ..Default::default()
         },
     };
     let pick_v = serde_json::to_value(&pick).unwrap();
@@ -1261,6 +1276,28 @@ fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
     );
     assert_eq!(pick_v["kind"], "pick");
     assert_eq!(json_roundtrip(&pick), pick);
+
+    let pick_other = ext::UiRequest::Pick {
+        id: 20,
+        pick: ext::Pick {
+            title: "Open".into(),
+            placeholder: "Path or URL".into(),
+            allow_other: true,
+            items: vec![ext::PickItem {
+                id: serde_json::json!("open:/a.pdf"),
+                title: "a.pdf".into(),
+                detail: "10%".into(),
+                search_text: "/a.pdf".into(),
+            }],
+        },
+    };
+    let pick_other_v = serde_json::to_value(&pick_other).unwrap();
+    assert_keys(
+        &pick_other_v,
+        &["kind", "id", "title", "placeholder", "items", "allow_other"],
+        "UiRequest::Pick(allow_other)",
+    );
+    assert_eq!(json_roundtrip(&pick_other), pick_other);
 
     let input = ext::UiRequest::Input {
         id: 3,
@@ -1578,4 +1615,1144 @@ fn permission_actions_and_interrupt_wire_and_json_contract() {
         codec::encode(&Request::InterruptAgent { pane: 1 }).unwrap()[4],
         99
     );
+}
+
+#[test]
+fn idempotency_and_event_dropped_wire_and_json_contract() {
+    use thurm_proto::{CAP_IDEMPOTENCY, CreatePane, TodoListKey};
+
+    assert_eq!(CAP_IDEMPOTENCY, "idempotency");
+    assert!(CAPABILITIES.contains(&CAP_IDEMPOTENCY));
+
+    let req = Request::CreatePaneIdempotent {
+        pane: CreatePane {
+            cwd: Some("/tmp".into()),
+            hold: true,
+            ..Default::default()
+        },
+        idempotency_key: Some("ios-req-1".into()),
+    };
+    let req_val = serde_json::to_value(&req).unwrap();
+    let req_inner = assert_variant(&req_val, "CreatePaneIdempotent", "Request::CreatePaneIdempotent");
+    assert_keys(req_inner, &["pane", "idempotency_key"], "CreatePaneIdempotent");
+    assert_eq!(req_inner["idempotency_key"].as_str(), Some("ios-req-1"));
+
+    let back_req = postcard_roundtrip(&Envelope {
+        id: 500,
+        request: req.clone(),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_req.request).unwrap(),
+        serde_json::to_string(&req).unwrap()
+    );
+
+    let ev = Event::EventDropped { count: 42 };
+    let ev_val = serde_json::to_value(&ev).unwrap();
+    let ev_inner = assert_variant(&ev_val, "EventDropped", "Event::EventDropped");
+    assert_keys(ev_inner, &["count"], "EventDropped");
+    assert_eq!(ev_inner["count"].as_u64(), Some(42));
+    let back_ev = postcard_roundtrip(&ServerMessage::Event(ev));
+    assert!(matches!(
+        back_ev,
+        ServerMessage::Event(Event::EventDropped { count: 42 })
+    ));
+
+    // Frozen v18 indices stay intact; new variants append at Request 105 and Event 29.
+    assert_eq!(
+        codec::encode(&Request::TodoClear {
+            list: TodoListKey::Pane(1),
+        })
+        .unwrap()[4],
+        104
+    );
+    assert_eq!(codec::encode(&req).unwrap()[4], 105);
+    assert_eq!(
+        codec::encode(&Event::TodoChanged {
+            list: TodoListKey::Pane(1),
+            state: None,
+        })
+        .unwrap()[4],
+        28
+    );
+    assert_eq!(
+        codec::encode(&Event::EventDropped { count: 1 }).unwrap()[4],
+        29
+    );
+}
+
+#[test]
+fn undo_close_wire_and_json_contract() {
+    use thurm_proto::{CAP_UNDO_CLOSE, CreatePane, PaneInfo, TodoList, TodoListKey};
+
+    assert_eq!(CAP_UNDO_CLOSE, "undo_close");
+    assert!(CAPABILITIES.contains(&CAP_UNDO_CLOSE));
+
+    let req_single = Request::ClosePaneUndoable {
+        pane: 7,
+        undoable_for_secs: 60,
+    };
+    let req_single_val = serde_json::to_value(&req_single).unwrap();
+    let req_single_inner =
+        assert_variant(&req_single_val, "ClosePaneUndoable", "Request::ClosePaneUndoable");
+    assert_keys(
+        req_single_inner,
+        &["pane", "undoable_for_secs"],
+        "ClosePaneUndoable",
+    );
+
+    let req_group = Request::ClosePanesUndoable {
+        panes: vec![7, 8],
+        undoable_for_secs: 120,
+    };
+    let req_group_val = serde_json::to_value(&req_group).unwrap();
+    let req_group_inner =
+        assert_variant(&req_group_val, "ClosePanesUndoable", "Request::ClosePanesUndoable");
+    assert_keys(
+        req_group_inner,
+        &["panes", "undoable_for_secs"],
+        "ClosePanesUndoable",
+    );
+
+    let req_undo = Request::UndoClose;
+    assert_eq!(serde_json::to_value(&req_undo).unwrap(), serde_json::json!("UndoClose"));
+
+    let resp = Response::UndoRestored {
+        panes: vec![PaneInfo {
+            id: 7,
+            title: "zsh".into(),
+            alive: true,
+            ..Default::default()
+        }],
+    };
+    let resp_val = serde_json::to_value(&resp).unwrap();
+    let resp_inner = assert_variant(&resp_val, "UndoRestored", "Response::UndoRestored");
+    assert_keys(resp_inner, &["panes"], "UndoRestored");
+
+    let back_resp = postcard_roundtrip(&ServerMessage::Response {
+        id: 1,
+        result: Ok(resp.clone()),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_resp).unwrap(),
+        serde_json::to_string(&ServerMessage::Response {
+            id: 1,
+            result: Ok(resp.clone()),
+        })
+        .unwrap()
+    );
+
+    // Frozen v18 indices stay intact; new Request variants append at 106, 107, 108,
+    // and Response::TodoMutated (40) -> Response::UndoRestored (41).
+    assert_eq!(
+        codec::encode(&Request::CreatePaneIdempotent {
+            pane: CreatePane::default(),
+            idempotency_key: None,
+        })
+        .unwrap()[4],
+        105
+    );
+    assert_eq!(codec::encode(&req_single).unwrap()[4], 106);
+    assert_eq!(codec::encode(&req_group).unwrap()[4], 107);
+    assert_eq!(codec::encode(&req_undo).unwrap()[4], 108);
+    assert_eq!(
+        codec::encode(&Response::TodoMutated {
+            list: TodoList {
+                list: TodoListKey::Pane(1),
+                ..Default::default()
+            },
+            added_id: None,
+        })
+        .unwrap()[4],
+        40
+    );
+    assert_eq!(codec::encode(&resp).unwrap()[4], 41);
+}
+
+#[test]
+fn program_resume_v2_wire_and_json_contract() {
+    use thurm_proto::{
+        CAP_PROGRAM_RESUME_V2, PaneResumeRecords, PaneResumeRecordsV2, ResumeRecordInfo,
+        ResumeRecordInfoV2,
+    };
+
+    assert_eq!(CAP_PROGRAM_RESUME_V2, "program-resume-v2");
+    assert!(CAPABILITIES.contains(&CAP_PROGRAM_RESUME_V2));
+
+    let v1_rec = ResumeRecordInfo {
+        pid: 42,
+        process_name: "claude".into(),
+        argv: vec!["claude".into(), "--resume".into(), "sess-1".into()],
+        cwd: Some("/tmp".into()),
+        cwd_from_report: false,
+        first_process: false,
+        reported_at: 1_700_000_000,
+        chosen: true,
+        trusted: true,
+        rule: Some("claude".into()),
+        untrusted_reason: None,
+    };
+    let v1_resp = Response::ResumeRecords(vec![PaneResumeRecords {
+        pane: 1,
+        records: vec![v1_rec.clone()],
+    }]);
+    let v1_json = serde_json::to_value(&v1_resp).unwrap();
+    let v1_arr = assert_variant(&v1_json, "ResumeRecords", "Response::ResumeRecords")
+        .as_array()
+        .unwrap();
+    assert_keys(&v1_arr[0], &["pane", "records"], "PaneResumeRecords");
+    assert_keys(
+        &v1_arr[0]["records"][0],
+        &[
+            "pid",
+            "process_name",
+            "argv",
+            "cwd",
+            "cwd_from_report",
+            "first_process",
+            "reported_at",
+            "chosen",
+            "trusted",
+            "rule",
+            "untrusted_reason",
+        ],
+        "ResumeRecordInfo",
+    );
+
+    let v2_rec = ResumeRecordInfoV2 {
+        pid: v1_rec.pid,
+        process_name: v1_rec.process_name.clone(),
+        argv: v1_rec.argv.clone(),
+        cwd: v1_rec.cwd.clone(),
+        cwd_from_report: v1_rec.cwd_from_report,
+        first_process: v1_rec.first_process,
+        reported_at: v1_rec.reported_at,
+        chosen: v1_rec.chosen,
+        trusted: v1_rec.trusted,
+        rule: v1_rec.rule.clone(),
+        untrusted_reason: v1_rec.untrusted_reason.clone(),
+        detected: true,
+        env_keys: vec!["VIRTUAL_ENV".into()],
+    };
+    let v2_resp = Response::ResumeRecordsV2(vec![PaneResumeRecordsV2 {
+        pane: 1,
+        records: vec![v2_rec],
+    }]);
+    let v2_json = serde_json::to_value(&v2_resp).unwrap();
+    let v2_arr = assert_variant(&v2_json, "ResumeRecordsV2", "Response::ResumeRecordsV2")
+        .as_array()
+        .unwrap();
+    assert_keys(&v2_arr[0], &["pane", "records"], "PaneResumeRecordsV2");
+    assert_keys(
+        &v2_arr[0]["records"][0],
+        &[
+            "pid",
+            "process_name",
+            "argv",
+            "cwd",
+            "cwd_from_report",
+            "first_process",
+            "reported_at",
+            "chosen",
+            "trusted",
+            "rule",
+            "untrusted_reason",
+            "detected",
+            "env_keys",
+        ],
+        "ResumeRecordInfoV2",
+    );
+
+    let req_v2 = Request::ResumeRecordsV2 { pane: Some(1) };
+    let back_req = postcard_roundtrip(&Envelope {
+        id: 77,
+        request: req_v2.clone(),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_req.request).unwrap(),
+        serde_json::to_string(&req_v2).unwrap()
+    );
+    let back_resp = postcard_roundtrip(&ServerMessage::Response {
+        id: 77,
+        result: Ok(v2_resp.clone()),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_resp).unwrap(),
+        serde_json::to_string(&ServerMessage::Response {
+            id: 77,
+            result: Ok(v2_resp),
+        })
+        .unwrap()
+    );
+
+    // Frozen postcard indices: Request appends after UndoClose (108) -> ResumeRecordsV2 (109),
+    // and Response appends after UndoRestored (41) -> ResumeRecordsV2 (42).
+    assert_eq!(codec::encode(&Request::UndoClose).unwrap()[4], 108);
+    assert_eq!(codec::encode(&req_v2).unwrap()[4], 109);
+    assert_eq!(codec::encode(&v1_resp).unwrap()[4], 28);
+    assert_eq!(
+        codec::encode(&Response::ResumeRecordsV2(Vec::new())).unwrap()[4],
+        42
+    );
+}
+
+#[test]
+fn agent_media_v2_wire_contract_and_frozen_indices() {
+    assert_eq!(CAP_AGENT_MEDIA, "agent-media");
+    assert!(CAPABILITIES.contains(&CAP_AGENT_MEDIA));
+
+    let inline_ref = AgentMediaRef::Inline {
+        id: "a".repeat(64),
+        mime: "image/png".into(),
+        width: Some(100),
+        height: Some(200),
+        byte_len: 4096,
+        alt: Some("shot".into()),
+    };
+    let path_ref = AgentMediaRef::Path {
+        id: "b".repeat(64),
+        path: "/repo/assets/diagram.webp".into(),
+        cwd: Some("/repo".into()),
+        mime: Some("image/webp".into()),
+        alt: None,
+    };
+
+    let item_v2 = AgentItemV2 {
+        seq: 7,
+        timestamp_ms: Some(1_700_000_000_000),
+        kind: AgentItemKind::User {
+            text: "Inspect".into(),
+        },
+        attachments: vec![inline_ref, path_ref],
+    };
+    let item_json = serde_json::to_value(&item_v2).unwrap();
+    assert_keys(
+        &item_json,
+        &["seq", "timestamp_ms", "kind", "attachments"],
+        "AgentItemV2",
+    );
+
+    let snap_v2 = AgentStreamV2Snapshot {
+        pane: 5,
+        supported: true,
+        agent_kind: Some("claude".into()),
+        session_id: Some("sess-1".into()),
+        items: vec![item_v2.clone()],
+        has_more: true,
+        total_items: 12,
+    };
+    let delta_v2 = AgentStreamV2Delta {
+        pane: 5,
+        supported: true,
+        agent_kind: Some("claude".into()),
+        session_id: Some("sess-1".into()),
+        reset: false,
+        items: vec![item_v2],
+        has_more: false,
+        total_items: 12,
+    };
+    let chunk = AgentMediaChunk {
+        mime: "image/png".into(),
+        data: vec![0x89, 0x50, 0x4e, 0x47],
+        total_bytes: 4,
+        eof: true,
+    };
+
+    for (req, expected_idx) in [
+        (
+            Request::SubscribeAgentV2 {
+                pane: 5,
+                limit: Some(50),
+            },
+            110u8,
+        ),
+        (
+            Request::AgentStreamPageV2 {
+                pane: 5,
+                before_seq: Some(40),
+                limit: Some(20),
+            },
+            111u8,
+        ),
+        (
+            Request::ReadAgentMedia {
+                pane: 5,
+                id: "a".repeat(64),
+                offset: 0,
+                max_bytes: 131_072,
+            },
+            112u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&Envelope { id: 1, request: req.clone() });
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    for (resp, expected_idx) in [
+        (Response::AgentStreamV2(snap_v2), 43u8),
+        (Response::AgentMediaChunk(chunk), 44u8),
+    ] {
+        assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&ServerMessage::Response {
+            id: 2,
+            result: Ok(resp.clone()),
+        });
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ServerMessage::Response {
+                id: 2,
+                result: Ok(resp),
+            })
+            .unwrap()
+        );
+    }
+
+    let ev = ServerMessage::Event(Event::AgentStreamV2(delta_v2));
+    let back_ev = postcard_roundtrip(&ev);
+    assert_eq!(
+        serde_json::to_value(&back_ev).unwrap(),
+        serde_json::to_value(&ev).unwrap()
+    );
+}
+
+#[test]
+fn plugin_widget_capabilities_and_ext_wire_contract() {
+    use thurm_proto::CAP_WIDGET_ACTIONS;
+    use thurm_proto::ext::{
+        BadgeInfo, BadgeTarget, BadgeTone, ButtonStyle, ListItem, PanelActionInvoke,
+        PanelActionNotice, PanelInfo, ProgressStyle, TextStyle, WidgetClear, WidgetNode,
+        WidgetsChangedKind, WidgetsChangedNotice, WidgetsListParams, WidgetsSnapshot, method,
+        notice,
+    };
+
+    assert_eq!(CAP_WIDGET_ACTIONS, "widget-actions");
+    assert!(!CAPABILITIES.contains(&CAP_WIDGET_ACTIONS));
+
+    assert_eq!(method::UI_BADGE_SET, "ui.badge.set");
+    assert_eq!(method::UI_BADGE_CLEAR, "ui.badge.clear");
+    assert_eq!(method::UI_PANEL_SET, "ui.panel.set");
+    assert_eq!(method::UI_PANEL_CLEAR, "ui.panel.clear");
+    assert_eq!(method::UI_WIDGETS_LIST, "ui.widgets.list");
+    assert_eq!(method::UI_PANEL_ACTION, "ui.panel.action");
+    assert_eq!(notice::UI_WIDGETS_CHANGED, "ui.widgets_changed");
+    assert_eq!(notice::UI_PANEL_ACTION, "ui.panel.action");
+
+    assert!(!ext::method_blocks(method::UI_BADGE_SET));
+    assert!(!ext::method_blocks(method::UI_BADGE_CLEAR));
+    assert!(!ext::method_blocks(method::UI_PANEL_SET));
+    assert!(!ext::method_blocks(method::UI_PANEL_CLEAR));
+    assert!(!ext::method_blocks(method::UI_WIDGETS_LIST));
+    assert!(ext::method_blocks(method::UI_PANEL_ACTION));
+
+    let snap = WidgetsSnapshot {
+        badges: vec![BadgeInfo {
+            plugin: "plugin:demo".into(),
+            id: "b1".into(),
+            pane: Some(4),
+            text: "ok".into(),
+            icon: Some("checkmark".into()),
+            tone: BadgeTone::Success,
+            tooltip: Some("passing".into()),
+            target: BadgeTarget::Both,
+            order: 1,
+            updated_seq: 10,
+        }],
+        panels: vec![PanelInfo {
+            plugin: "plugin:demo".into(),
+            id: "p1".into(),
+            pane: None,
+            title: "Demo".into(),
+            icon: None,
+            order: 0,
+            nodes: vec![
+                WidgetNode::Progress {
+                    value: 1.0,
+                    max: 2.0,
+                    label: Some("Step".into()),
+                    sublabel: None,
+                    style: ProgressStyle::Bar,
+                    tone: BadgeTone::Accent,
+                },
+                WidgetNode::List {
+                    title: Some("Items".into()),
+                    items: vec![ListItem {
+                        id: Some("i1".into()),
+                        title: "One".into(),
+                        subtitle: None,
+                        badge: Some("new".into()),
+                        icon: None,
+                        tone: BadgeTone::Warning,
+                    }],
+                    empty_text: None,
+                },
+                WidgetNode::Text {
+                    text: "body".into(),
+                    tone: BadgeTone::Neutral,
+                    style: TextStyle::Body,
+                    multiline: false,
+                },
+                WidgetNode::Button {
+                    id: "btn".into(),
+                    label: "Click".into(),
+                    icon: None,
+                    style: ButtonStyle::Primary,
+                    disabled: false,
+                    action: Some("demo.go".into()),
+                    args: Some(serde_json::json!({"x": 1})),
+                },
+            ],
+            updated_seq: 10,
+        }],
+        seq: 10,
+    };
+    let snap_val = serde_json::to_value(&snap).unwrap();
+    assert_keys(&snap_val, &["badges", "panels", "seq"], "WidgetsSnapshot");
+    assert_eq!(json_roundtrip(&snap), snap);
+
+    let invoke = PanelActionInvoke {
+        plugin: "plugin:demo".into(),
+        panel_id: "p1".into(),
+        button_id: "btn".into(),
+        pane: Some(4),
+    };
+    let invoke_val = serde_json::to_value(&invoke).unwrap();
+    assert_keys(
+        &invoke_val,
+        &["plugin", "panel_id", "button_id", "pane"],
+        "PanelActionInvoke",
+    );
+    assert_eq!(json_roundtrip(&invoke), invoke);
+
+    let changed = WidgetsChangedNotice {
+        kind: WidgetsChangedKind::All,
+        seq: 11,
+        pane: Some(4),
+        plugin: Some("plugin:demo".into()),
+    };
+    assert_eq!(json_roundtrip(&changed), changed);
+
+    let action_notice = PanelActionNotice {
+        plugin: "plugin:demo".into(),
+        panel_id: "p1".into(),
+        button_id: "btn".into(),
+        pane: None,
+        source: "thurm-web".into(),
+    };
+    assert_eq!(json_roundtrip(&action_notice), action_notice);
+
+    let clear = WidgetClear {
+        id: None,
+        pane: Some(4),
+        all: true,
+    };
+    assert_eq!(json_roundtrip(&clear), clear);
+
+    let list_params = WidgetsListParams { pane: Some(4) };
+    assert_eq!(json_roundtrip(&list_params), list_params);
+}
+
+#[test]
+fn tailnet_discovery_and_host_book_wire_contracts_and_p256_canonical_vectors() {
+    use base64::Engine;
+    use p256::ecdsa::signature::{Signer, Verifier};
+    use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+
+    assert_eq!(PROTOCOL_VERSION, 18);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+    assert!(CAPABILITIES.contains(&CAP_TAILNET_DISCOVER));
+    assert!(CAPABILITIES.contains(&CAP_HOST_BOOK_SYNC));
+
+    // Principal postcard wire compatibility (must keep existing layout; is_owner stays off-wire).
+    let principal = Principal {
+        kind: PrincipalKind::Tailscale,
+        display: "alice@example.ts.net".into(),
+        uid: None,
+        via: Some("node".into()),
+        ..Default::default()
+    };
+    let whoami = Response::Whoami(principal.clone());
+    let whoami_back = postcard_roundtrip(&whoami);
+    assert_eq!(
+        serde_json::to_value(&whoami_back).unwrap(),
+        serde_json::to_value(&whoami).unwrap()
+    );
+
+    // Ingress preamble owner propagation (true, false, omitted -> fail-closed false).
+    let read_preamble = |json: &str| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(json.as_bytes());
+        let mut cur = std::io::Cursor::new(buf);
+        tailnet::read_ingress_with_owner(&mut cur).unwrap()
+    };
+    let (p_true, owner_true) =
+        read_preamble(r#"{"kind":"tailscale","display":"me","via":"node","is_owner":true}"#);
+    assert_eq!(p_true.kind, PrincipalKind::Tailscale);
+    assert!(owner_true);
+    let (_, owner_false) =
+        read_preamble(r#"{"kind":"tailscale","display":"peer","via":"node","is_owner":false}"#);
+    assert!(!owner_false);
+    let (_, owner_omitted) =
+        read_preamble(r#"{"kind":"tailscale","display":"legacy","via":"node"}"#);
+    assert!(!owner_omitted);
+
+    // P-256 canonical signing & verification cross-repo contract (raw 64B (r||s) + 65B 0x04||x||y SEC1).
+    let mut seed = [0u8; 32];
+    seed[31] = 11;
+    let signing = SigningKey::from_slice(&seed).unwrap();
+    let sec1 = signing.verifying_key().to_sec1_point(false);
+    assert_eq!(sec1.as_bytes().len(), 65);
+    assert_eq!(sec1.as_bytes()[0], 0x04);
+    let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(sec1.as_bytes());
+
+    let record = SyncedHostRecord {
+        id: "rec-1".into(),
+        name: "prod".into(),
+        ssh_host: Some("prod.example.ts.net".into()),
+        ssh_port: Some(2222),
+        ssh_user: Some("deploy".into()),
+        ssh_target: Some("deploy@prod.example.ts.net".into()),
+        ssh_socket: None,
+        ssh_host_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey".into()],
+        tailnet_url: Some("wss://prod.example.ts.net/v1/connect".into()),
+        plain_urls: vec!["ws://100.64.0.10:7297/v1/connect".into()],
+        daemon_id: Some("daemon-abc".into()),
+        icon: Some("server".into()),
+        forward_links: true,
+        enabled: true,
+        rev: 3,
+        updated_at_ms: 1_700_000_000_000,
+        writer_id: "local".into(),
+        deleted: false,
+    };
+
+    let mut book = SignedHostBook {
+        book_id: "book-1".into(),
+        revision: 3,
+        updated_at_ms: 1_700_000_000_000,
+        signing_pubkey: pubkey_b64.clone(),
+        signature: String::new(),
+        records: vec![record.clone()],
+    };
+    let book_canonical = canonical_host_book_bytes(&book).unwrap();
+    assert!(book_canonical.starts_with(b"thurm-host-book-v1\n"));
+    let book_sig: Signature = signing.sign(&book_canonical);
+    assert_eq!(book_sig.to_bytes().len(), 64);
+    book.signature = base64::engine::general_purpose::STANDARD.encode(book_sig.to_bytes());
+    let decoded_vk = VerifyingKey::from_sec1_bytes(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&book.signing_pubkey)
+            .unwrap(),
+    )
+    .unwrap();
+    let decoded_sig = Signature::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&book.signature)
+            .unwrap(),
+    )
+    .unwrap();
+    decoded_vk.verify(&book_canonical, &decoded_sig).unwrap();
+
+    let mut patch = HostBookPatch {
+        book_id: "book-1".into(),
+        writer_pubkey: pubkey_b64.clone(),
+        base_revision: 3,
+        records: vec![record],
+        signature: String::new(),
+    };
+    let patch_canonical = canonical_host_book_patch_bytes(&patch).unwrap();
+    assert!(patch_canonical.starts_with(b"thurm-host-book-write-v1\n"));
+    let patch_sig: Signature = signing.sign(&patch_canonical);
+    patch.signature = base64::engine::general_purpose::STANDARD.encode(patch_sig.to_bytes());
+
+    let writer = TrustedWriter {
+        label: "iPhone 16".into(),
+        pubkey: pubkey_b64,
+        added_at_ms: 1_700_000_000_000,
+    };
+    let discovered = vec![DiscoveredPeer {
+        name: "prod".into(),
+        dns_name: "prod.example.ts.net".into(),
+        addrs: vec!["100.64.0.10".into()],
+        online: true,
+        status: PeerProbeStatus::Ready,
+        url: Some("wss://prod.example.ts.net/v1/connect".into()),
+        via: Some("node".into()),
+        protocol: Some(18),
+        build: Some("0.2.0".into()),
+        daemon_id: Some("daemon-abc".into()),
+        already_saved: true,
+        detail: None,
+    }];
+
+    for (req, expected_idx) in [
+        (
+            Request::TailnetDiscover(TailnetDiscoverOptions {
+                include_non_thurm: false,
+                include_offline: false,
+                include_plain: false,
+                timeout_ms: Some(2500),
+            }),
+            116u8,
+        ),
+        (Request::HostBookGet, 117u8),
+        (Request::HostBookSyncPush(patch), 118u8),
+        (Request::HostBookTrustWriter { writer }, 119u8),
+        (
+            Request::HostBookUntrustWriter {
+                pubkey: "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into(),
+            },
+            120u8,
+        ),
+        (Request::HostBookListWriters, 121u8),
+    ] {
+        assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&Envelope { id: 9, request: req.clone() });
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    for (resp, expected_idx) in [
+        (Response::TailnetDiscovered(discovered), 47u8),
+        (Response::HostBook(book.clone()), 48u8),
+        (
+            Response::HostBookWriters(vec![HostBookWriterInfo {
+                name: "iPhone 16".into(),
+                pubkey: "Btest==".into(),
+                added_at_ms: 4242,
+            }]),
+            49u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&ServerMessage::Response {
+            id: 9,
+            result: Ok(resp.clone()),
+        });
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ServerMessage::Response {
+                id: 9,
+                result: Ok(resp),
+            })
+            .unwrap()
+        );
+    }
+
+    let ev = ServerMessage::Event(Event::HostBookUpdated(book));
+    let back_ev = postcard_roundtrip(&ev);
+    assert_eq!(
+        serde_json::to_value(&back_ev).unwrap(),
+        serde_json::to_value(&ev).unwrap()
+    );
+}
+
+#[test]
+fn replay_export_wire_and_capability_contract() {
+    use thurm_proto::{CAP_REPLAY, ReplayCast};
+
+    assert_eq!(CAP_REPLAY, "replay");
+    assert!(CAPABILITIES.contains(&CAP_REPLAY));
+
+    let raw_req = r#"{"ExportReplay":{"pane":42}}"#;
+    let req: Request = serde_json::from_str(raw_req).unwrap();
+    assert!(matches!(req, Request::ExportReplay { pane: 42 }));
+    let back_req = postcard_roundtrip(&Envelope {
+        id: 700,
+        request: req.clone(),
+    });
+    assert_eq!(back_req.id, 700);
+    assert_eq!(serde_json::to_string(&back_req.request).unwrap(), raw_req);
+
+    let cast = ReplayCast {
+        pane: 42,
+        cast: "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1700000000,\"env\":{\"TERM\":\"xterm-256color\"}}\n[0.1,\"o\",\"hello\\r\\n\"]\n".into(),
+        truncated: true,
+    };
+    let resp = Response::ReplayCast(cast.clone());
+    let resp_json = serde_json::to_value(&resp).unwrap();
+    let inner = assert_variant(&resp_json, "ReplayCast", "Response::ReplayCast");
+    assert_keys(inner, &["pane", "cast", "truncated"], "ReplayCast");
+    assert_eq!(inner["pane"].as_u64(), Some(42));
+    assert_eq!(inner["truncated"].as_bool(), Some(true));
+
+    let msg = ServerMessage::Response {
+        id: 700,
+        result: Ok(resp.clone()),
+    };
+    let back_msg = postcard_roundtrip(&msg);
+    assert_eq!(
+        serde_json::to_string(&back_msg).unwrap(),
+        serde_json::to_string(&msg).unwrap()
+    );
+
+    // Frozen postcard indices: Request appends after HostBookListWriters (121) -> NvimOpen (124) -> ExportReplay (125),
+    // and Response appends after HostBookWriters (49) -> ReplayCast (50).
+    assert_eq!(codec::encode(&Request::HostBookListWriters).unwrap()[4], 121);
+    assert_eq!(
+        codec::encode(&Request::NvimOpen {
+            pane: 1,
+            path: "a".into(),
+            line: None,
+            dir: thurm_proto::SplitDir::Right,
+            cwd: None,
+        })
+        .unwrap()[4],
+        124
+    );
+    assert_eq!(codec::encode(&req).unwrap()[4], 125);
+    assert_eq!(
+        codec::encode(&Response::HostBookWriters(Vec::new())).unwrap()[4],
+        49
+    );
+    assert_eq!(codec::encode(&resp).unwrap()[4], 50);
+}
+
+#[test]
+fn share_presence_and_ingress_preamble_wire_contracts_and_frozen_indices() {
+    assert_eq!(PROTOCOL_VERSION, 18);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+    assert_eq!(CAP_SHARE, "share");
+    assert_eq!(CAP_PRESENCE, "presence");
+    assert!(CAPABILITIES.contains(&CAP_SHARE));
+    assert!(CAPABILITIES.contains(&CAP_PRESENCE));
+
+    assert_eq!(MIN_SHARE_TTL_SECS, 10);
+    assert_eq!(DEFAULT_SHARE_TTL_SECS, 1800);
+    assert_eq!(MAX_SHARE_TTL_SECS, 86_400);
+    assert_eq!(MAX_ACTIVE_SHARES, 64);
+    assert_eq!(MAX_PEERS_PER_SHARE, 16);
+    assert_eq!(MAX_PRESENCE_PER_PANE, 32);
+    assert_eq!(MAX_SHARE_LABEL_BYTES, 128);
+    assert_eq!(MAX_CONTROL_REASON_BYTES, 160);
+    assert_eq!(SHARE_ID_LEN, 22);
+    assert_eq!(SHARE_SECRET_LEN, 43);
+
+    let share_id = "AbCdEf0123456789_-abcd".to_owned();
+    let secret = "0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE".to_owned();
+    assert!(validate_share_id(&share_id).is_ok());
+    assert!(validate_share_secret(&secret).is_ok());
+    assert_eq!(validate_share_ttl(1800).unwrap(), 1800);
+    assert_eq!(validate_share_label("  Pair  ").unwrap(), "Pair");
+    assert_eq!(
+        validate_control_reason("  let me\nrun tests ").unwrap(),
+        "let me run tests"
+    );
+    assert!(ct_eq_32(&[7u8; 32], &[7u8; 32]));
+    assert!(!ct_eq_32(&[7u8; 32], &[8u8; 32]));
+
+    // Principal postcard stability + IngressPreamble share_id / is_owner fail-closed semantics.
+    let principal = Principal {
+        kind: PrincipalKind::Tailscale,
+        display: "guest@example.ts.net".into(),
+        uid: None,
+        user_id: Some(77),
+        login_name: Some("guest@example.ts.net".into()),
+        node: Some("guestbook".into()),
+        tags: vec![],
+        remote_addr: Some("100.64.0.99:4321".into()),
+        via: Some("node".into()),
+    };
+    let whoami = Response::Whoami(principal.clone());
+    let whoami_back = postcard_roundtrip(&whoami);
+    assert_eq!(
+        serde_json::to_value(&whoami_back).unwrap(),
+        serde_json::to_value(&whoami).unwrap()
+    );
+
+    let preamble = IngressPreamble {
+        principal: principal.clone(),
+        share_id: Some(share_id.clone()),
+    };
+    let mut wire = Vec::new();
+    tailnet::write_ingress_with_share(&mut wire, &preamble).unwrap();
+    let magic = u32::from_le_bytes(wire[..4].try_into().unwrap());
+    assert_eq!(magic, tailnet::INGRESS_MAGIC);
+    let (decoded_preamble, decoded_owner) =
+        tailnet::read_ingress_with_share(&mut &wire[4..]).unwrap();
+    assert_eq!(decoded_preamble, preamble);
+    assert!(!decoded_owner);
+    assert_eq!(
+        tailnet::read_ingress(&mut &wire[4..]).unwrap(),
+        principal
+    );
+
+    // Even when a gateway JSON preamble carries is_owner: true alongside share_id, is_owner fails closed.
+    let owner_plus_share = format!(
+        r#"{{"kind":"peer","uid":0,"display":"owner","is_owner":true,"share_id":"{share_id}","via":"node"}}"#
+    );
+    let mut frame = (owner_plus_share.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(owner_plus_share.as_bytes());
+    let (spoof_preamble, spoof_owner) =
+        tailnet::read_ingress_with_share(&mut &frame[..]).unwrap();
+    assert!(!spoof_owner);
+    assert_eq!(spoof_preamble.principal.kind, PrincipalKind::Tailscale);
+    assert_eq!(spoof_preamble.principal.uid, None);
+    assert_eq!(spoof_preamble.share_id.as_deref(), Some(share_id.as_str()));
+
+    // Frozen boundary indices before Share / Presence variants.
+    assert_eq!(codec::encode(&Request::ExportReplay { pane: 1 }).unwrap()[4], 125);
+    assert_eq!(
+        codec::encode(&Response::ReplayCast(thurm_proto::ReplayCast {
+            pane: 1,
+            cast: String::new(),
+            truncated: false,
+        }))
+        .unwrap()[4],
+        50
+    );
+    assert_eq!(
+        codec::encode(&Event::NvimOpen {
+            pane: 1,
+            path: "a".into(),
+            line: None,
+            dir: thurm_proto::SplitDir::Right,
+            cwd: None,
+        })
+        .unwrap()[4],
+        35
+    );
+
+    // ShareScope / ShareMode JSON shapes.
+    assert_eq!(
+        serde_json::to_value(ShareScope::Pane(7)).unwrap(),
+        serde_json::json!({ "pane": 7 })
+    );
+    assert_eq!(
+        serde_json::to_value(ShareScope::Workspace(3)).unwrap(),
+        serde_json::json!({ "workspace": 3 })
+    );
+    assert_eq!(
+        serde_json::to_value(ShareMode::ReadOnly).unwrap(),
+        serde_json::json!("read_only")
+    );
+    assert_eq!(
+        serde_json::to_value(ShareMode::Interactive).unwrap(),
+        serde_json::json!("interactive")
+    );
+
+    let ctrl_req = ShareControlRequest {
+        request_id: 42,
+        share_id: share_id.clone(),
+        peer_id: 9,
+        peer_display: "guest@example.ts.net".into(),
+        peer_node: Some("guestbook".into()),
+        reason: Some("run cargo test".into()),
+        scope: ShareScope::Workspace(3),
+        requested_at_ms: 1_700_000_000_000,
+    };
+    assert_keys(
+        &serde_json::to_value(&ctrl_req).unwrap(),
+        &[
+            "request_id",
+            "share_id",
+            "peer_id",
+            "peer_display",
+            "peer_node",
+            "reason",
+            "scope",
+            "requested_at_ms",
+        ],
+        "ShareControlRequest",
+    );
+
+    let share_info = ShareInfo {
+        id: share_id.clone(),
+        scope: ShareScope::Pane(7),
+        mode: ShareMode::ReadOnly,
+        label: Some("pair".into()),
+        created_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_001_800_000,
+        peer_count: 1,
+        pending_control_requests: vec![ctrl_req.clone()],
+    };
+    assert_keys(
+        &serde_json::to_value(&share_info).unwrap(),
+        &[
+            "id",
+            "scope",
+            "mode",
+            "label",
+            "created_at_ms",
+            "expires_at_ms",
+            "peer_count",
+            "pending_control_requests",
+        ],
+        "ShareInfo",
+    );
+
+    let session_state = ShareSessionState {
+        is_share: true,
+        share_id: Some(share_id.clone()),
+        peer_id: 9,
+        scope: Some(ShareScope::Pane(7)),
+        interactive: false,
+        can_edit_layout: false,
+        expires_at_ms: Some(1_700_001_800_000),
+        control_requested: true,
+    };
+    assert_keys(
+        &serde_json::to_value(&session_state).unwrap(),
+        &[
+            "is_share",
+            "share_id",
+            "peer_id",
+            "scope",
+            "interactive",
+            "can_edit_layout",
+            "expires_at_ms",
+            "control_requested",
+        ],
+        "ShareSessionState",
+    );
+
+    let peer_presence = PeerPresence {
+        peer_id: 9,
+        label: "guest@example.ts.net".into(),
+        color_index: 2,
+        interactive: false,
+        is_share: true,
+        col: Some(12),
+        row: Some(4),
+    };
+    assert_keys(
+        &serde_json::to_value(&peer_presence).unwrap(),
+        &[
+            "peer_id",
+            "label",
+            "color_index",
+            "interactive",
+            "is_share",
+            "col",
+            "row",
+        ],
+        "PeerPresence",
+    );
+
+    // Request indices 126..=133.
+    for (req, expected_idx) in [
+        (
+            Request::CreateShare {
+                scope: ShareScope::Pane(7),
+                mode: ShareMode::ReadOnly,
+                ttl_secs: DEFAULT_SHARE_TTL_SECS,
+                label: Some("pair".into()),
+            },
+            126u8,
+        ),
+        (Request::ListShares, 127u8),
+        (
+            Request::RevokeShare {
+                share_id: Some(share_id.clone()),
+            },
+            128u8,
+        ),
+        (
+            Request::AuthenticateShare {
+                share_id: share_id.clone(),
+                secret: secret.clone(),
+            },
+            129u8,
+        ),
+        (
+            Request::RequestShareControl {
+                reason: Some("run tests".into()),
+            },
+            130u8,
+        ),
+        (
+            Request::AnswerShareControl {
+                request_id: 42,
+                allow: true,
+            },
+            131u8,
+        ),
+        (Request::ShareStatus, 132u8),
+        (
+            Request::UpdatePresence {
+                pane: 7,
+                col: Some(12),
+                row: Some(4),
+            },
+            133u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&Envelope {
+            id: 55,
+            request: req.clone(),
+        });
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    // Response indices 51..=53.
+    for (resp, expected_idx) in [
+        (
+            Response::ShareCreated {
+                share: share_info.clone(),
+                secret,
+            },
+            51u8,
+        ),
+        (Response::Shares(vec![share_info]), 52u8),
+        (Response::ShareSession(session_state), 53u8),
+    ] {
+        assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&ServerMessage::Response {
+            id: 55,
+            result: Ok(resp.clone()),
+        });
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ServerMessage::Response {
+                id: 55,
+                result: Ok(resp),
+            })
+            .unwrap()
+        );
+    }
+
+    // Event indices 36..=39.
+    for (ev, expected_idx) in [
+        (Event::ShareControlRequested(ctrl_req), 36u8),
+        (
+            Event::ShareControlUpdated {
+                share_id: share_id.clone(),
+                peer_id: 9,
+                interactive: true,
+                approved_by_host: true,
+            },
+            37u8,
+        ),
+        (
+            Event::ShareRevoked {
+                share_id,
+                reason: "revoked by host".into(),
+            },
+            38u8,
+        ),
+        (
+            Event::PanePresence {
+                pane: 7,
+                peers: vec![peer_presence],
+            },
+            39u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&ev).unwrap()[4], expected_idx);
+        let msg = ServerMessage::Event(ev);
+        let back = postcard_roundtrip(&msg);
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&msg).unwrap()
+        );
+    }
 }

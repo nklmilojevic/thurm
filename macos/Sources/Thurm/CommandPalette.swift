@@ -6,10 +6,26 @@ private final class PalettePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     var onKeyEquivalent: ((NSEvent) -> Bool)?
+    var onAccessibilityCancel: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onKeyEquivalent?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func accessibilityPerformCancel() -> Bool {
+        onAccessibilityCancel?()
+        return true
+    }
+}
+
+@MainActor
+private final class PaletteContentView: NSView {
+    var onAccessibilityCancel: (() -> Void)?
+
+    override func accessibilityPerformCancel() -> Bool {
+        onAccessibilityCancel?()
+        return true
     }
 }
 
@@ -70,7 +86,21 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
                       action != #selector(NSWindow.makeKeyAndOrderFront(_:))
                 else { continue }
                 let title = (path + [item.title]).joined(separator: ": ")
-                out.append(Item(title: title, detail: top, shortcut: shortcut(item)) { [weak item] in
+                let meta = item.representedObject as? [String: String]
+                let extraSearch = meta?["search"] ?? ""
+                let remoteHost = meta?["host"].flatMap { $0 == localHost ? nil : $0 }
+                let detail = remoteHost.map { "\(top) · \($0)" } ?? top
+                var searchText = extraSearch.isEmpty ? title : "\(title) \(extraSearch)"
+                if action == #selector(AppDelegate.showDiagnostics(_:)) {
+                    searchText += " Open Diagnostics Inspector"
+                } else if action == #selector(AppDelegate.copyDebugInfo(_:)) {
+                    searchText += " Copy Debug Info Sanitized Diagnostics"
+                } else if action == #selector(AppDelegate.closePortForward(_:)) {
+                    searchText += " Stop Kill Remove Tunnel Active Port Forwards"
+                } else if action == #selector(TerminalWindowController.copySessionLink(_:)) {
+                    searchText += " Copy Session Link URL Deep Link thurm://session"
+                }
+                out.append(Item(title: title, detail: detail, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
                     guard let item else { return }
                     NSApp.sendAction(action, to: item.target, from: item)
                 })
@@ -112,12 +142,20 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var table: NSTableView?
     private var allItems: [Item] = []
     private var onQuery: ((String) -> Void)?
+    /// Called when the user submits typed text in an `allow_other` picker.
+    private var onSubmitText: ((String) -> Void)?
     /// Called when the palette closes without running an item (Escape, clicking away).
     private var onCancel: (() -> Void)?
     /// The item whose preview ran last, so selecting it again doesn't rerun it.
     private var previewed: String?
     private var filtered: [Item] = []
+    private var currentPlaceholder = "Type a command…"
+    private var currentFooterHint: String?
+    private var emptyStatusMessage: String?
     private weak var targetWindow: NSWindow?
+    /// Test hook for observing VoiceOver announcements posted by the palette.
+    var announcementHandlerForTesting: ((String) -> Void)?
+    var backgroundViewForTesting: NSView? { background }
 
     deinit { liveTimer?.invalidate() }
 
@@ -126,15 +164,18 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // MARK: Showing
 
     func show(items: [Item], over window: NSWindow?, placeholder: String = "Type a command…",
-              footer hint: String? = nil, initialRow: Int = 0, onQuery: ((String) -> Void)? = nil, onCancel: (() -> Void)? = nil) {
+              footer hint: String? = nil, initialRow: Int = 0, onQuery: ((String) -> Void)? = nil,
+              onSubmitText: ((String) -> Void)? = nil, onCancel: (() -> Void)? = nil) {
         cancelIfOpen()
         liveTimer?.invalidate()
         liveTimer = nil
         allItems = items
         filtered = items
+        emptyStatusMessage = nil
         targetWindow = window
         self.onCancel = onCancel
         self.onQuery = onQuery
+        self.onSubmitText = onSubmitText
         previewed = items.indices.contains(initialRow) ? items[initialRow].title : nil
         let panel = self.panel ?? buildPanel()
         applyStyle(placeholder: placeholder, footer: hint)
@@ -173,17 +214,37 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         liveTimer?.invalidate()
         liveTimer = nil
         onQuery = nil
+        onSubmitText = nil
+        emptyStatusMessage = nil
         panel?.orderOut(nil)
     }
 
     /// Replace asynchronous search results without changing the field or keyboard focus.
-    func updateSearch(items: [Item], hint: String) {
+    func updateSearch(items: [Item], hint: String, emptyStatus: String? = nil) {
         guard isVisible, onQuery != nil else { return }
         allItems = items
         filtered = items
+        currentFooterHint = hint
+        let trimmedStatus = emptyStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+        emptyStatusMessage = (trimmedStatus?.isEmpty == false) ? trimmedStatus : nil
         footer?.stringValue = hint
         table?.reloadData()
-        selectRow(0)
+        selectRow(0, announce: false)
+        if items.isEmpty {
+            announce(emptyStatusMessage ?? "No matches")
+        } else {
+            announceFilterResult()
+        }
+    }
+
+    func applyThemeIfOpen() {
+        guard isVisible else { return }
+        let selected = table?.selectedRow ?? -1
+        applyStyle(placeholder: currentPlaceholder, footer: currentFooterHint)
+        table?.reloadData()
+        if selected >= 0, selected < filtered.count {
+            table?.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false)
+        }
     }
 
     func setSearchQuery(_ query: String) {
@@ -222,12 +283,20 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         panel.isReleasedWhenClosed = false
 
         // Themed like the terminal (see `applyStyle`).
-        let effect = NSView(frame: rect)
+        let effect = PaletteContentView(frame: rect)
         effect.wantsLayer = true
         effect.layer?.cornerRadius = ChromeRadius.window
-        effect.layer?.borderWidth = ChromeStroke.width
+        effect.layer?.borderWidth = ChromeStroke.effectiveWidth
         effect.layer?.masksToBounds = true
         effect.autoresizingMask = [.width, .height]
+        let cancelAction: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.close()
+            self.cancelIfOpen()
+            self.targetWindow?.makeKeyAndOrderFront(nil)
+        }
+        panel.onAccessibilityCancel = cancelAction
+        effect.onAccessibilityCancel = cancelAction
         panel.contentView = effect
         background = effect
 
@@ -276,14 +345,23 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
         panel.onKeyEquivalent = { [weak self] event in
             guard let self, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                  event.charactersIgnoringModifiers == "r", let table = self.table,
-                  table.selectedRow >= 0, table.selectedRow < self.filtered.count,
-                  let rename = self.filtered[table.selectedRow].rename
+                  let table = self.table,
+                  table.selectedRow >= 0, table.selectedRow < self.filtered.count
             else { return false }
-            self.close()
-            self.targetWindow?.makeKeyAndOrderFront(nil)
-            rename()
-            return true
+            let item = self.filtered[table.selectedRow]
+            if event.charactersIgnoringModifiers == "r", let rename = item.rename {
+                self.close()
+                self.targetWindow?.makeKeyAndOrderFront(nil)
+                rename()
+                return true
+            }
+            if event.charactersIgnoringModifiers == ",", let navigate = item.navigate {
+                self.onCancel = nil
+                self.close()
+                navigate()
+                return true
+            }
+            return false
         }
         self.panel = panel
         self.field = field
@@ -293,10 +371,15 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// Terminal theme and font, re-read on every show (themes and fonts change).
     private func applyStyle(placeholder: String, footer hint: String?) {
+        currentPlaceholder = placeholder
+        currentFooterHint = hint
         style = PopupStyle(config: SessionManager.shared.config)
+        let prefs = DisplayAccessibilityPreferences.current
         panel?.appearance = NSAppearance(named: SessionManager.shared.config.theme.isDark ? .darkAqua : .aqua)
-        background?.layer?.backgroundColor = style.background.cgColor
+        let bgColor = prefs.reduceTransparency ? style.background.withAlphaComponent(1) : style.background
+        background?.layer?.backgroundColor = bgColor.cgColor
         background?.layer?.borderColor = style.border.cgColor
+        background?.layer?.borderWidth = ChromeStroke.effectiveWidth
         separator?.layer?.backgroundColor = style.border.cgColor
         let big = NSFont(descriptor: style.font.fontDescriptor, size: style.font.pointSize + 2) ?? style.font
         field?.font = big
@@ -334,22 +417,80 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return 1000 + gaps
     }
 
-    private func applyFilter() {
-        let query = field?.stringValue.trimmingCharacters(in: .whitespaces) ?? ""
-        let scored: [(Int, Int, Item)] = allItems.enumerated().compactMap { entry in
-            guard let s = CommandPalette.score(entry.element.searchText, query) else { return nil }
+    /// Filters and ranks `items` against `query`. When `onSubmitText` is set and `query` is
+    /// non-empty (and not already an exact item title), appends a row that submits `query`.
+    static func filterItems(_ items: [Item], query: String, onSubmitText: ((String) -> Void)? = nil) -> [Item] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scored: [(Int, Int, Item)] = items.enumerated().compactMap { entry in
+            guard let s = CommandPalette.score(entry.element.searchText, trimmed) else { return nil }
             return (s, entry.offset, entry.element)
         }
-        filtered = scored.sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }.map { $0.2 }
-        table?.reloadData()
-        selectRow(0)
+        var out = scored.sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }.map { $0.2 }
+        if let onSubmitText, !trimmed.isEmpty, !out.contains(where: { $0.title == trimmed }) {
+            out.append(Item(title: trimmed, detail: "Use typed text", action: { onSubmitText(trimmed) }))
+        }
+        return out
     }
 
-    private func selectRow(_ row: Int) {
-        guard let table = table, !filtered.isEmpty else { return }
+    private func applyFilter() {
+        filtered = CommandPalette.filterItems(allItems, query: field?.stringValue ?? "", onSubmitText: onSubmitText)
+        table?.reloadData()
+        selectRow(0, announce: false)
+        announceFilterResult()
+    }
+
+    private func selectRow(_ row: Int, announce shouldAnnounce: Bool = false) {
+        guard let table = table else { return }
+        guard !filtered.isEmpty else {
+            if shouldAnnounce {
+                if onQuery != nil {
+                    announce(emptyStatusMessage ?? "No matches")
+                } else {
+                    announce("No matching commands")
+                }
+            }
+            return
+        }
+        let previous = table.selectedRow
         let r = max(0, min(filtered.count - 1, row))
         table.selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
         table.scrollRowToVisible(r)
+        if shouldAnnounce && r != previous {
+            announceSelection(at: r)
+        }
+    }
+
+    private func announceFilterResult() {
+        guard !filtered.isEmpty else {
+            announce("No matching commands")
+            return
+        }
+        let countLabel = filtered.count == 1 ? "1 match" : "\(filtered.count) matches"
+        announce("\(countLabel), \(filtered[0].title)")
+    }
+
+    private func announceSelection(at row: Int) {
+        guard filtered.indices.contains(row) else { return }
+        let item = filtered[row]
+        let position = "\(row + 1) of \(filtered.count)"
+        let message = item.detail.isEmpty
+            ? "\(item.title), \(position)"
+            : "\(item.title), \(item.detail), \(position)"
+        announce(message)
+    }
+
+    private func announce(_ message: String) {
+        guard !message.isEmpty else { return }
+        announcementHandlerForTesting?(message)
+        guard let panel else { return }
+        NSAccessibility.post(
+            element: panel,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     @objc private func tableClicked() {
@@ -430,10 +571,10 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard let table = table else { return false }
         switch commandSelector {
         case #selector(NSResponder.moveDown(_:)):
-            selectRow(table.selectedRow + 1)
+            selectRow(table.selectedRow + 1, announce: true)
             return true
         case #selector(NSResponder.moveUp(_:)):
-            selectRow(table.selectedRow - 1)
+            selectRow(table.selectedRow - 1, announce: true)
             return true
         case #selector(NSResponder.insertNewline(_:)):
             runSelected()
@@ -493,9 +634,10 @@ private final class PaletteCell: NSView {
     }
 
     func apply(_ style: PopupStyle, selected: Bool) {
+        let shortcutFont = DisplayAccessibilityPreferences.current.systemFont(ofSize: style.detailFont.pointSize)
         title.font = style.font
         detail.font = style.detailFont
-        shortcut.font = .systemFont(ofSize: style.detailFont.pointSize)
+        shortcut.font = shortcutFont
         title.textColor = selected ? style.selectionText : style.text
         let dim = selected ? style.selectionText.withAlphaComponent(0.7) : style.secondary
         detail.textColor = dim
@@ -505,7 +647,7 @@ private final class PaletteCell: NSView {
         paragraph.alignment = .right
         paragraph.lineBreakMode = .byTruncatingTail
         let hint = NSMutableAttributedString(string: shortcut.stringValue, attributes: [
-            .font: NSFont.systemFont(ofSize: style.detailFont.pointSize),
+            .font: shortcutFont,
             .foregroundColor: dim,
             .paragraphStyle: paragraph,
         ])

@@ -20,3 +20,8 @@ web-time.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[features]
+default = ["flow-cards"]
+flow-cards = []
+testing = []

@@ -25,90 +25,264 @@ struct SplitDivider: Equatable {
     let container: CGRect
 }
 
-/// Binary split tree of pane ids, mirroring `LayoutNode`.
+/// Binary split tree of terminal panes, browser preview surfaces, and plugin blocks, mirroring `LayoutNode`.
 indirect enum SplitNode {
     case leaf(PaneKey)
+    case browser(BrowserSurfaceSpec)
+    case pluginBlock(PluginBlockSpec)
     case split(axis: SplitAxis, ratio: CGFloat, first: SplitNode, second: SplitNode)
 
     var panes: [PaneKey] {
         switch self {
         case .leaf(let id):
             return [id]
+        case .browser, .pluginBlock:
+            return []
         case .split(_, _, let first, let second):
             return first.panes + second.panes
         }
     }
 
+    var browsers: [BrowserSurfaceSpec] {
+        switch self {
+        case .leaf, .pluginBlock:
+            return []
+        case .browser(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.browsers + second.browsers
+        }
+    }
+
+    var pluginBlocks: [PluginBlockSpec] {
+        switch self {
+        case .leaf, .browser:
+            return []
+        case .pluginBlock(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.pluginBlocks + second.pluginBlocks
+        }
+    }
+
+    var surfaces: [SurfaceKey] {
+        switch self {
+        case .leaf(let id):
+            return [.pane(id)]
+        case .browser(let spec):
+            return [.browser(spec.id)]
+        case .pluginBlock(let spec):
+            return [.pluginBlock(spec.key)]
+        case .split(_, _, let first, let second):
+            return first.surfaces + second.surfaces
+        }
+    }
+
     func contains(_ id: PaneKey) -> Bool {
+        containsSurface(.pane(id))
+    }
+
+    func containsBrowser(_ id: String) -> Bool {
+        containsSurface(.browser(id))
+    }
+
+    func containsPluginBlock(_ key: PluginBlockKey) -> Bool {
+        containsSurface(.pluginBlock(key))
+    }
+
+    func containsPluginBlock(_ id: String, host: HostId? = nil) -> Bool {
+        if let host {
+            return containsSurface(.pluginBlock(PluginBlockKey(host: host, id: id)))
+        }
+        return pluginBlocks.contains { $0.id == id }
+    }
+
+    func containsSurface(_ target: SurfaceKey) -> Bool {
         switch self {
         case .leaf(let leaf):
-            return leaf == id
+            return .pane(leaf) == target
+        case .browser(let spec):
+            return .browser(spec.id) == target
+        case .pluginBlock(let spec):
+            return .pluginBlock(spec.key) == target
         case .split(_, _, let first, let second):
-            return first.contains(id) || second.contains(id)
+            return first.containsSurface(target) || second.containsSurface(target)
+        }
+    }
+
+    func updatingBrowser(_ spec: BrowserSurfaceSpec) -> SplitNode {
+        switch self {
+        case .leaf, .pluginBlock:
+            return self
+        case .browser(let existing):
+            return existing.id == spec.id ? .browser(spec) : self
+        case .split(let axis, let ratio, let first, let second):
+            return .split(axis: axis, ratio: ratio,
+                          first: first.updatingBrowser(spec),
+                          second: second.updatingBrowser(spec))
+        }
+    }
+
+    /// Splits `target`, putting `newNode` on the given side with `share` of the space.
+    func insertingSurface(_ newNode: SplitNode, at target: SurfaceKey, direction: SplitDirName,
+                          share: CGFloat = 0.5) -> SplitNode {
+        switch self {
+        case .leaf(let id) where .pane(id) == target:
+            return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
+        case .browser(let spec) where .browser(spec.id) == target:
+            return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
+        case .pluginBlock(let spec) where .pluginBlock(spec.key) == target:
+            return Self.makeSplit(existing: self, inserted: newNode, direction: direction, share: share)
+        case .leaf, .browser, .pluginBlock:
+            return self
+        case .split(let axis, let ratio, let first, let second):
+            return .split(axis: axis, ratio: ratio,
+                          first: first.insertingSurface(newNode, at: target, direction: direction, share: share),
+                          second: second.insertingSurface(newNode, at: target, direction: direction, share: share))
+        }
+    }
+
+    private static func makeSplit(existing: SplitNode, inserted: SplitNode, direction: SplitDirName,
+                                  share: CGFloat) -> SplitNode {
+        switch direction {
+        case .right: return .split(axis: .horizontal, ratio: 1 - share, first: existing, second: inserted)
+        case .left: return .split(axis: .horizontal, ratio: share, first: inserted, second: existing)
+        case .down: return .split(axis: .vertical, ratio: 1 - share, first: existing, second: inserted)
+        case .up: return .split(axis: .vertical, ratio: share, first: inserted, second: existing)
         }
     }
 
     /// Splits `target`, putting `newPane` on the given side with `share` of the space.
     func inserting(_ newPane: PaneKey, at target: PaneKey, direction: SplitDirName,
                    share: CGFloat = 0.5) -> SplitNode {
-        switch self {
-        case .leaf(let id):
-            guard id == target else { return self }
-            switch direction {
-            case .right: return .split(axis: .horizontal, ratio: 1 - share, first: self, second: .leaf(newPane))
-            case .left: return .split(axis: .horizontal, ratio: share, first: .leaf(newPane), second: self)
-            case .down: return .split(axis: .vertical, ratio: 1 - share, first: self, second: .leaf(newPane))
-            case .up: return .split(axis: .vertical, ratio: share, first: .leaf(newPane), second: self)
-            }
-        case .split(let axis, let ratio, let first, let second):
-            return .split(axis: axis, ratio: ratio,
-                          first: first.inserting(newPane, at: target, direction: direction, share: share),
-                          second: second.inserting(newPane, at: target, direction: direction, share: share))
-        }
+        insertingSurface(.leaf(newPane), at: .pane(target), direction: direction, share: share)
+    }
+
+    /// `newNode` on the `edge` side of the whole tree, with `share` of the space.
+    func wrappingSurface(_ newNode: SplitNode, edge: SplitDirName, share: CGFloat = 0.5) -> SplitNode {
+        Self.makeSplit(existing: self, inserted: newNode, direction: edge, share: share)
     }
 
     /// `newPane` on the `edge` side of the whole tree, with `share` of the space.
     func wrapping(_ newPane: PaneKey, edge: SplitDirName, share: CGFloat = 0.5) -> SplitNode {
-        switch edge {
-        case .right: return .split(axis: .horizontal, ratio: 1 - share, first: self, second: .leaf(newPane))
-        case .left: return .split(axis: .horizontal, ratio: share, first: .leaf(newPane), second: self)
-        case .down: return .split(axis: .vertical, ratio: 1 - share, first: self, second: .leaf(newPane))
-        case .up: return .split(axis: .vertical, ratio: share, first: .leaf(newPane), second: self)
+        wrappingSurface(.leaf(newPane), edge: edge, share: share)
+    }
+
+    private func leafNode(for target: SurfaceKey) -> SplitNode? {
+        switch self {
+        case .leaf(let id) where .pane(id) == target:
+            return self
+        case .browser(let spec) where .browser(spec.id) == target:
+            return self
+        case .pluginBlock(let spec) where .pluginBlock(spec.key) == target:
+            return self
+        case .leaf, .browser, .pluginBlock:
+            return nil
+        case .split(_, _, let first, let second):
+            return first.leafNode(for: target) ?? second.leafNode(for: target)
         }
     }
 
-    /// Exchanges the places of two panes (their splits stay where they are).
+    func movingSurface(_ surface: SurfaceKey, nextTo target: SurfaceKey, direction: SplitDirName,
+                       share: CGFloat?, autoBalance: Bool) -> SplitNode? {
+        guard surface != target,
+              let node = leafNode(for: surface),
+              let rest = removingSurface(surface),
+              rest.containsSurface(target) else {
+            return nil
+        }
+        let inserted = rest.insertingSurface(node, at: target, direction: direction, share: share ?? 0.5)
+        return share == nil && autoBalance ? inserted.equalized() : inserted
+    }
+
+    /// Exchanges the places of two surfaces (their splits stay where they are).
+    func swappingSurfaces(_ a: SurfaceKey, _ b: SurfaceKey) -> SplitNode {
+        guard let nodeA = leafNode(for: a), let nodeB = leafNode(for: b), a != b else {
+            return self
+        }
+        return replacingSurfaces(a, with: nodeB, b, with: nodeA)
+    }
+
+    private func replacingSurfaces(_ a: SurfaceKey, with nodeB: SplitNode,
+                                   _ b: SurfaceKey, with nodeA: SplitNode) -> SplitNode {
+        switch self {
+        case .leaf(let id):
+            if .pane(id) == a { return nodeB }
+            if .pane(id) == b { return nodeA }
+            return self
+        case .browser(let spec):
+            if .browser(spec.id) == a { return nodeB }
+            if .browser(spec.id) == b { return nodeA }
+            return self
+        case .pluginBlock(let spec):
+            if .pluginBlock(spec.key) == a { return nodeB }
+            if .pluginBlock(spec.key) == b { return nodeA }
+            return self
+        case .split(let axis, let ratio, let first, let second):
+            return .split(axis: axis, ratio: ratio,
+                          first: first.replacingSurfaces(a, with: nodeB, b, with: nodeA),
+                          second: second.replacingSurfaces(a, with: nodeB, b, with: nodeA))
+        }
+    }
+
+    /// Exchanges the places of two panes (or replaces `a` with `b` across tabs when only `a` is in `self`).
     func swapping(_ a: PaneKey, _ b: PaneKey) -> SplitNode {
         switch self {
         case .leaf(let id):
             if id == a { return .leaf(b) }
             if id == b { return .leaf(a) }
             return self
+        case .browser, .pluginBlock:
+            return self
         case .split(let axis, let ratio, let first, let second):
             return .split(axis: axis, ratio: ratio, first: first.swapping(a, b), second: second.swapping(a, b))
         }
     }
 
-    /// Removes a pane; nil when the tree becomes empty.
-    func removing(_ id: PaneKey) -> SplitNode? {
+    /// Removes a surface; nil when the tree becomes empty.
+    func removingSurface(_ target: SurfaceKey) -> SplitNode? {
         switch self {
         case .leaf(let leaf):
-            return leaf == id ? nil : self
+            return .pane(leaf) == target ? nil : self
+        case .browser(let spec):
+            return .browser(spec.id) == target ? nil : self
+        case .pluginBlock(let spec):
+            return .pluginBlock(spec.key) == target ? nil : self
         case .split(let axis, let ratio, let first, let second):
-            let a = first.removing(id)
-            let b = second.removing(id)
+            let a = first.removingSurface(target)
+            let b = second.removingSurface(target)
             if let a = a, let b = b { return .split(axis: axis, ratio: ratio, first: a, second: b) }
             return a ?? b
         }
     }
 
+    /// Removes a pane; nil when the tree becomes empty.
+    func removing(_ id: PaneKey) -> SplitNode? {
+        removingSurface(.pane(id))
+    }
+
+    private var surfaceKeyIfLeaf: SurfaceKey? {
+        switch self {
+        case .leaf(let id): return .pane(id)
+        case .browser(let spec): return .browser(spec.id)
+        case .pluginBlock(let spec): return .pluginBlock(spec.key)
+        case .split: return nil
+        }
+    }
+
+    /// The split that holds `target` as a direct child: its axis, and whether `target` is the
+    /// second (right or bottom) child. Nil for a lone surface or one not in the tree.
+    func sideOfSurface(_ target: SurfaceKey) -> (axis: SplitAxis, second: Bool)? {
+        guard case .split(let axis, _, let first, let second) = self else { return nil }
+        if first.surfaceKeyIfLeaf == target { return (axis, false) }
+        if second.surfaceKeyIfLeaf == target { return (axis, true) }
+        return first.sideOfSurface(target) ?? second.sideOfSurface(target)
+    }
+
     /// The split that holds `id` as a direct child: its axis, and whether `id` is the second
     /// (right or bottom) child. Nil for a lone pane or one not in the tree.
     func side(of id: PaneKey) -> (axis: SplitAxis, second: Bool)? {
-        guard case .split(let axis, _, let first, let second) = self else { return nil }
-        if case .leaf(let leaf) = first, leaf == id { return (axis, false) }
-        if case .leaf(let leaf) = second, leaf == id { return (axis, true) }
-        return first.side(of: id) ?? second.side(of: id)
+        sideOfSurface(.pane(id))
     }
 
     /// `rect` flattened onto its outer edge along `axis`: the far edge for a second child, the
@@ -122,14 +296,26 @@ indirect enum SplitNode {
         }
     }
 
-    /// Frames of every pane inside `rect`, leaving `gap` points for each divider.
-    func frames(in rect: CGRect, gap: CGFloat) -> [(PaneKey, CGRect)] {
+    /// Frames of every surface inside `rect`, leaving `gap` points for each divider.
+    func surfaceFrames(in rect: CGRect, gap: CGFloat) -> [(SurfaceKey, CGRect)] {
         switch self {
         case .leaf(let id):
-            return [(id, rect)]
+            return [(.pane(id), rect)]
+        case .browser(let spec):
+            return [(.browser(spec.id), rect)]
+        case .pluginBlock(let spec):
+            return [(.pluginBlock(spec.key), rect)]
         case .split(let axis, let ratio, let first, let second):
             let (a, b, _) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
-            return first.frames(in: a, gap: gap) + second.frames(in: b, gap: gap)
+            return first.surfaceFrames(in: a, gap: gap) + second.surfaceFrames(in: b, gap: gap)
+        }
+    }
+
+    /// Frames of every pane inside `rect`, leaving `gap` points for each divider.
+    func frames(in rect: CGRect, gap: CGFloat) -> [(PaneKey, CGRect)] {
+        surfaceFrames(in: rect, gap: gap).compactMap { key, frame in
+            if case .pane(let pane) = key { return (pane, frame) }
+            return nil
         }
     }
 
@@ -176,10 +362,10 @@ indirect enum SplitNode {
         return .split(axis: axis, ratio: ratio, first: first.settingRatio(at: rest, to: newRatio), second: second)
     }
 
-    /// Number of panes along `axis` (for equalizing).
+    /// Number of surfaces along `axis` (for equalizing).
     func weight(along axis: SplitAxis) -> Int {
         switch self {
-        case .leaf:
+        case .leaf, .browser, .pluginBlock:
             return 1
         case .split(let a, _, let first, let second):
             if a == axis {
@@ -196,14 +382,14 @@ indirect enum SplitNode {
         return .split(axis: axis, ratio: w1 / max(1, w1 + w2), first: first.equalized(), second: second.equalized())
     }
 
-    /// Moves the nearest divider of `axis` around `pane` by `delta` (fraction of the split).
-    func resizing(_ pane: PaneKey, axis: SplitAxis, delta: CGFloat) -> (SplitNode, Bool) {
+    /// Moves the nearest divider of `axis` around `surface` by `delta` (fraction of the split).
+    func resizingSurface(_ surface: SurfaceKey, axis: SplitAxis, delta: CGFloat) -> (SplitNode, Bool) {
         guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
-        if first.contains(pane) {
-            let (node, done) = first.resizing(pane, axis: axis, delta: delta)
+        if first.containsSurface(surface) {
+            let (node, done) = first.resizingSurface(surface, axis: axis, delta: delta)
             if done { return (.split(axis: a, ratio: ratio, first: node, second: second), true) }
-        } else if second.contains(pane) {
-            let (node, done) = second.resizing(pane, axis: axis, delta: delta)
+        } else if second.containsSurface(surface) {
+            let (node, done) = second.resizingSurface(surface, axis: axis, delta: delta)
             if done { return (.split(axis: a, ratio: ratio, first: first, second: node), true) }
         } else {
             return (self, false)
@@ -214,12 +400,107 @@ indirect enum SplitNode {
         return (self, false)
     }
 
+    /// Moves the nearest divider of `axis` around `pane` by `delta` (fraction of the split).
+    func resizing(_ pane: PaneKey, axis: SplitAxis, delta: CGFloat) -> (SplitNode, Bool) {
+        resizingSurface(.pane(pane), axis: axis, delta: delta)
+    }
+
+    /// Adjusts the nearest enclosing split of `axis` containing `pane` by `deltaFraction`,
+    /// inverting sign when `pane` is in `second` so positive `deltaFraction` always grows `pane`.
+    func resizingPane(_ pane: PaneKey, axis: SplitAxis, deltaFraction: CGFloat) -> (SplitNode, Bool) {
+        guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
+        let inFirst = first.contains(pane)
+        let inSecond = !inFirst && second.contains(pane)
+        guard inFirst || inSecond else { return (self, false) }
+        if inFirst {
+            let (node, done) = first.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+            if done { return (.split(axis: a, ratio: ratio, first: node, second: second), true) }
+        } else {
+            let (node, done) = second.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+            if done { return (.split(axis: a, ratio: ratio, first: first, second: node), true) }
+        }
+        if a == axis {
+            let signedDelta = inFirst ? deltaFraction : -deltaFraction
+            let nextRatio = min(0.95, max(0.05, ratio + signedDelta))
+            return (.split(axis: a, ratio: nextRatio, first: first, second: second), true)
+        }
+        return (self, false)
+    }
+
+    /// Sets the share of `pane` along `axis`. When `maximizeAncestors` is true, every enclosing
+    /// split along `axis` on the path to `pane` gives `pane`'s branch 0.95 (or 0.05 to the sibling).
+    /// Otherwise only the nearest enclosing split along `axis` is adjusted to `targetFraction`
+    /// (clamped to `[0.05, 0.95]`).
+    func settingPaneShare(_ pane: PaneKey, axis: SplitAxis, targetFraction: CGFloat,
+                          maximizeAncestors: Bool) -> (SplitNode, Bool) {
+        guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
+        let inFirst = first.contains(pane)
+        let inSecond = !inFirst && second.contains(pane)
+        guard inFirst || inSecond else { return (self, false) }
+
+        let (nextFirst, nextSecond, childDone): (SplitNode, SplitNode, Bool)
+        if inFirst {
+            let (node, done) = first.settingPaneShare(pane, axis: axis, targetFraction: targetFraction,
+                                                      maximizeAncestors: maximizeAncestors)
+            nextFirst = node
+            nextSecond = second
+            childDone = done
+        } else {
+            let (node, done) = second.settingPaneShare(pane, axis: axis, targetFraction: targetFraction,
+                                                       maximizeAncestors: maximizeAncestors)
+            nextFirst = first
+            nextSecond = node
+            childDone = done
+        }
+
+        if maximizeAncestors {
+            if a == axis {
+                let nextRatio: CGFloat = inFirst ? 0.95 : 0.05
+                return (.split(axis: a, ratio: nextRatio, first: nextFirst, second: nextSecond), true)
+            }
+            return (.split(axis: a, ratio: ratio, first: nextFirst, second: nextSecond), childDone)
+        }
+
+        if childDone {
+            return (.split(axis: a, ratio: ratio, first: nextFirst, second: nextSecond), true)
+        }
+        if a == axis {
+            let clamped = min(0.95, max(0.05, targetFraction))
+            let nextRatio = inFirst ? clamped : (1.0 - clamped)
+            return (.split(axis: a, ratio: nextRatio, first: nextFirst, second: nextSecond), true)
+        }
+        return (self, false)
+    }
+
+    /// Bounding rectangle in `rect` of the nearest enclosing split of `axis` containing `pane`.
+    func enclosingSplitContainer(for pane: PaneKey, axis: SplitAxis, in rect: CGRect, gap: CGFloat) -> CGRect? {
+        guard case .split(let a, let ratio, let first, let second) = self else { return nil }
+        let (aRect, bRect, _) = SplitNode.divide(rect, axis: a, ratio: ratio, gap: gap)
+        if first.contains(pane) {
+            if let inner = first.enclosingSplitContainer(for: pane, axis: axis, in: aRect, gap: gap) {
+                return inner
+            }
+            return a == axis ? rect : nil
+        }
+        if second.contains(pane) {
+            if let inner = second.enclosingSplitContainer(for: pane, axis: axis, in: bRect, gap: gap) {
+                return inner
+            }
+            return a == axis ? rect : nil
+        }
+        return nil
+    }
+
     // MARK: Layout conversion
 
     init(layout: LayoutNode) {
         switch layout {
         case .pane(let id):
             self = .leaf(id)
+        case .browser(let spec):
+            self = .browser(spec)
+        case .pluginBlock(let spec):
+            self = .pluginBlock(spec)
         case .split(let dir, let ratio, let first, let second):
             let axis: SplitAxis = (dir == .right || dir == .left) ? .horizontal : .vertical
             // `left`/`up` put `second` before `first`; the tree stores panes in screen order
@@ -238,6 +519,10 @@ indirect enum SplitNode {
         switch self {
         case .leaf(let id):
             return .pane(id)
+        case .browser(let spec):
+            return .browser(spec)
+        case .pluginBlock(let spec):
+            return .pluginBlock(spec)
         case .split(let axis, let ratio, let first, let second):
             return .split(dir: axis == .horizontal ? .right : .down, ratio: Double(ratio),
                           first: first.layoutNode, second: second.layoutNode)
@@ -252,9 +537,46 @@ struct SplitDockTarget: Equatable {
     let rect: CGRect
 }
 
+/// Target surface, side, and preview rect when docking a dragged surface or floating card.
+struct SplitSurfaceDockTarget: Equatable {
+    let surface: SurfaceKey
+    let side: SplitDirName
+    let rect: CGRect
+}
+
+enum SplitPaneDropZone: Equatable, Sendable {
+    case split(SplitDirName)
+    case swap
+}
+
+enum SplitPaneDropTarget: Equatable, Sendable {
+    case tabEdge(SplitDirName, rect: CGRect)
+    case surface(target: SurfaceKey, zone: SplitPaneDropZone, rect: CGRect)
+
+    var rect: CGRect {
+        switch self {
+        case .tabEdge(_, let rect), .surface(_, _, let rect):
+            return rect
+        }
+    }
+
+    var indicatorStyle: DockIndicatorStyle {
+        if case .surface(_, .swap, _) = self { return .swap }
+        return .split
+    }
+}
+
 /// Resolved drop target for a floating card drag step.
 enum SplitCardDropResult: Equatable {
     case dock(SplitDockTarget)
+    case sidebarGap
+    case edge(SplitDirName)
+    case freeMove
+}
+
+/// Resolved drop target for a floating surface card drag step.
+enum SplitSurfaceCardDropResult: Equatable {
+    case dock(SplitSurfaceDockTarget)
     case sidebarGap
     case edge(SplitDirName)
     case freeMove
@@ -277,17 +599,17 @@ enum SplitLayoutGeometry {
         }
     }
 
-    static func dividerAt(_ point: CGPoint, dividers: [SplitDivider], cardFrames: [(PaneKey, CGRect)],
-                          band: CGFloat) -> SplitDivider? {
+    static func dividerAt<ID>(_ point: CGPoint, dividers: [SplitDivider], cardFrames: [(ID, CGRect)],
+                              band: CGFloat) -> SplitDivider? {
         guard !cardFrames.contains(where: { $0.1.insetBy(dx: -band, dy: -band).contains(point) }) else { return nil }
         return dividers.first { $0.hitRect.contains(point) }
     }
 
     /// The frame next to `cur` in `direction`: overlapping ones first, then the closest. A card
     /// and a pane it lies over go by their centers.
-    static func neighbor(of cur: CGRect, among frames: [(PaneKey, CGRect)],
-                         _ direction: FocusDirection) -> PaneKey? {
-        var best: (PaneKey, CGFloat)?
+    static func neighbor<ID>(of cur: CGRect, among frames: [(ID, CGRect)],
+                             _ direction: FocusDirection) -> ID? {
+        var best: (ID, CGFloat)?
         for (id, f) in frames {
             let overlap: Bool
             let distance: CGFloat
@@ -332,10 +654,92 @@ enum SplitLayoutGeometry {
         return best?.0
     }
 
-    static func nearestPane(to center: CGPoint, among frames: [(PaneKey, CGRect)]) -> PaneKey? {
+    static func nearestPane<ID>(to center: CGPoint, among frames: [(ID, CGRect)]) -> ID? {
         frames.min(by: { a, b in
             hypot(a.1.midX - center.x, a.1.midY - center.y) < hypot(b.1.midX - center.x, b.1.midY - center.y)
         })?.0
+    }
+
+    static let paneSwapInsetFraction: CGFloat = 0.28
+
+    static func paneDropZone(at point: CGPoint, in rect: CGRect) -> SplitPaneDropZone {
+        let center = rect.insetBy(dx: rect.width * paneSwapInsetFraction, dy: rect.height * paneSwapInsetFraction)
+        if center.width > 0 && center.height > 0 && center.contains(point) {
+            return .swap
+        }
+        return .split(FloatingGeometry.dockSide(point, in: rect))
+    }
+
+    static func paneDropTarget(
+        at point: CGPoint,
+        excluding surface: SurfaceKey,
+        root: SplitNode,
+        tiledArea: CGRect,
+        tiledFrames: [(SurfaceKey, CGRect)],
+        occludingFrames: [CGRect] = [],
+        gap: CGFloat,
+        autoBalance: Bool = false,
+        allowTabEdges: Bool = false
+    ) -> SplitPaneDropTarget? {
+        guard tiledArea.contains(point),
+              !occludingFrames.contains(where: { $0.contains(point) })
+        else {
+            return nil
+        }
+        if allowTabEdges, let edge = FloatingGeometry.edge(at: point, in: tiledArea) {
+            return .tabEdge(edge, rect: FloatingGeometry.edgeRect(edge, in: tiledArea))
+        }
+        guard let (id, rect) = tiledFrames.first(where: { $0.0 != surface && $0.1.contains(point) }) else {
+            return nil
+        }
+        let zone = paneDropZone(at: point, in: rect)
+        let previewRect: CGRect
+        switch zone {
+        case .swap:
+            previewRect = rect
+        case .split(let side):
+            let proposed = root.movingSurface(
+                surface,
+                nextTo: id,
+                direction: side,
+                share: nil,
+                autoBalance: autoBalance
+            )
+            previewRect = proposed?.surfaceFrames(in: tiledArea, gap: gap).first { $0.0 == surface }?.1
+                ?? FloatingGeometry.dockRect(rect, side: side, gap: gap)
+        }
+        return .surface(target: id, zone: zone, rect: previewRect)
+    }
+
+    static func surfaceDockTarget(at point: CGPoint, excluding surface: SurfaceKey,
+                                  tiledFrames: [(SurfaceKey, CGRect)], gap: CGFloat) -> SplitSurfaceDockTarget? {
+        guard let (id, rect) = tiledFrames.first(where: { $0.0 != surface && $0.1.contains(point) }) else {
+            return nil
+        }
+        let side = FloatingGeometry.dockSide(point, in: rect)
+        return SplitSurfaceDockTarget(surface: id, side: side, rect: FloatingGeometry.dockRect(rect, side: side, gap: gap))
+    }
+
+    static func surfaceDockAnchor(for cardRect: CGRect, tiledFocus: SurfaceKey, tiles: [(SurfaceKey, CGRect)],
+                                  fallbackSurface: SurfaceKey) -> (surface: SurfaceKey, side: SplitDirName) {
+        let center = CGPoint(x: cardRect.midX, y: cardRect.midY)
+        let anchor = tiles.first { $0.0 == tiledFocus }
+            ?? tiles.min { hypot($0.1.midX - center.x, $0.1.midY - center.y) < hypot($1.1.midX - center.x, $1.1.midY - center.y) }
+        guard let anchor else { return (fallbackSurface, .right) }
+        return (anchor.0, FloatingGeometry.dockSide(center, in: anchor.1))
+    }
+
+    static func resolveSurfaceCardDrop(point: CGPoint, tiledArea: CGRect, hasSidebarDrop: Bool,
+                                       commandPressed: Bool, preferEdges: Bool, excluding surface: SurfaceKey,
+                                       tiledFrames: [(SurfaceKey, CGRect)], gap: CGFloat) -> SplitSurfaceCardDropResult {
+        guard !hasSidebarDrop else { return .sidebarGap }
+        let edge = FloatingGeometry.edge(at: point, in: tiledArea)
+        if commandPressed && !(preferEdges && edge != nil),
+           let target = surfaceDockTarget(at: point, excluding: surface, tiledFrames: tiledFrames, gap: gap) {
+            return .dock(target)
+        }
+        if let edge { return .edge(edge) }
+        return .freeMove
     }
 
     /// The pane of the splits under `point` a card dropped there docks next to, its side, and
@@ -407,6 +811,39 @@ enum SplitLayoutGeometry {
     }
 }
 
+/// Pure hit-testing policy for `window.pane_headers = "hover"`.
+enum PaneHeaderHoverPolicy {
+    /// Narrow top-edge reveal strip when hidden so row 0/1 text selection remains unobstructed.
+    static let triggerStripHeight: CGFloat = 8
+
+    /// Returns which tiled pane (if any) should show its hover-reveal header at `point`
+    /// (in `TabContentView` coordinates). Floating cards and interactive overlays occlude
+    /// the tiled panes underneath so hovering them does not reveal a background header.
+    static func hoveredPane<ID: Equatable>(
+        mode: PaneHeadersMode,
+        point: CGPoint?,
+        tiledFrames: [(ID, CGRect)],
+        occludingFrames: [CGRect],
+        currentHovered: ID?,
+        headerHeight: CGFloat = 30,
+        allowsHover: Bool = true,
+        isSuppressed: Bool = false
+    ) -> ID? {
+        guard mode == .hover, allowsHover, !isSuppressed, let point else { return nil }
+        if occludingFrames.contains(where: { $0.contains(point) }) {
+            return nil
+        }
+        guard let hit = tiledFrames.first(where: { $0.1.contains(point) }) else {
+            return nil
+        }
+        // Only reveal when entering the narrow top strip; once revealed for a pane, keep open
+        // across the full header height + 4pt hysteresis so users can interact with buttons.
+        let bandHeight = currentHovered == hit.0 ? max(triggerStripHeight, headerHeight + 4) : triggerStripHeight
+        let band = CGRect(x: hit.1.minX, y: hit.1.minY, width: hit.1.width, height: min(bandHeight, hit.1.height))
+        return band.contains(point) ? hit.0 : nil
+    }
+}
+
 /// The split cards' shapes, apart from `CardChrome` for tests.
 enum CardPath {
     /// The pane area with the cards cut out. Cards are cut out of their union rather than with an
@@ -436,5 +873,61 @@ enum CardPath {
         p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX + tl, y: r.minY), radius: tl)
         p.closeSubpath()
         return p
+    }
+}
+
+/// Pure vertical split geometry for a pane's Chat surface (top) and collapsible Metal Terminal
+/// drawer (bottom) separated by a draggable horizontal divider.
+enum ChatTerminalDrawerGeometry {
+    static let defaultChatRatio: CGFloat = 0.65
+    static let minChatRatio: CGFloat = 0.20
+    static let maxChatRatio: CGFloat = 0.80
+    static let dividerThickness: CGFloat = 1
+    static let dividerHitHeight: CGFloat = 9
+
+    struct Frames: Equatable {
+        let chat: CGRect
+        let divider: CGRect
+        let terminal: CGRect
+    }
+
+    static func clampedRatio(_ ratio: CGFloat) -> CGFloat {
+        guard ratio.isFinite else { return defaultChatRatio }
+        return min(max(ratio, minChatRatio), maxChatRatio)
+    }
+
+    static func frames(in bodyFrame: CGRect, chatRatio: CGFloat) -> Frames {
+        let ratio = clampedRatio(chatRatio)
+        let gap = min(dividerThickness, max(0, bodyFrame.height))
+        let available = max(0, bodyFrame.height - gap)
+        let chatHeight = min(max(0, (available * ratio).rounded()), available)
+        let terminalHeight = max(0, available - chatHeight)
+
+        let chatRect = CGRect(
+            x: bodyFrame.minX,
+            y: bodyFrame.minY,
+            width: bodyFrame.width,
+            height: chatHeight
+        )
+        let dividerRect = CGRect(
+            x: bodyFrame.minX,
+            y: chatRect.maxY,
+            width: bodyFrame.width,
+            height: gap
+        )
+        let terminalRect = CGRect(
+            x: bodyFrame.minX,
+            y: dividerRect.maxY,
+            width: bodyFrame.width,
+            height: terminalHeight
+        )
+        return Frames(chat: chatRect, divider: dividerRect, terminal: terminalRect)
+    }
+
+    static func ratio(forPointerY y: CGFloat, in bodyFrame: CGRect) -> CGFloat {
+        let available = bodyFrame.height - dividerThickness
+        guard available > 0 else { return defaultChatRatio }
+        let raw = (y - bodyFrame.minY - dividerThickness * 0.5) / available
+        return clampedRatio(raw)
     }
 }

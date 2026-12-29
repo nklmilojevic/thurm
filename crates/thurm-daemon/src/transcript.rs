@@ -13,9 +13,18 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+use memchr::memmem;
 use serde::Deserialize;
+
+static TITLE_NEEDLE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"-title\""));
+static SESSION_INFO_NEEDLE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"\"session_info\""));
+static INTERRUPTED_NEEDLE: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"\"interruptedMessageId\""));
 
 /// Longest title we keep, in characters.
 const MAX_TITLE: usize = 60;
@@ -195,10 +204,15 @@ impl TitleReader {
         }
     }
 
+    fn may_contain_entry(line: &[u8]) -> bool {
+        TITLE_NEEDLE.find(line).is_some()
+            || SESSION_INFO_NEEDLE.find(line).is_some()
+            || INTERRUPTED_NEEDLE.find(line).is_some()
+    }
+
     fn consume(&mut self, line: &[u8]) {
         // Most lines are large messages; only parse the ones that can be titles or interrupts.
-        let has = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-        if !has(b"-title\"") && !has(b"\"session_info\"") && !has(b"\"interruptedMessageId\"") {
+        if !Self::may_contain_entry(line) {
             return;
         }
         match serde_json::from_slice::<Entry>(line) {
@@ -538,5 +552,38 @@ mod tests {
         r.poll();
         assert_eq!(r.title(), Some("After big line"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn consume_matches_all_three_needles_and_skips_unrelated_lines() {
+        let mut r = TitleReader::new("/dev/null");
+        let filler = vec![b'a'; 64 * 1024];
+        let mut big = Vec::with_capacity(filler.len() + 64);
+        big.extend_from_slice(br#"{"type":"assistant","text":""#);
+        big.extend_from_slice(&filler);
+        big.extend_from_slice(br#""}"#);
+        assert!(
+            !TitleReader::may_contain_entry(&big),
+            "prefilter must reject large unrelated assistant lines before JSON parsing"
+        );
+        r.consume(&big);
+        assert_eq!(r.title(), None);
+        assert!(!r.take_interrupted());
+
+        let ai_line = br#"{"type":"ai-title","aiTitle":"Generated"}"#;
+        assert!(TitleReader::may_contain_entry(ai_line));
+        r.consume(ai_line);
+        assert_eq!(r.title(), Some("Generated"));
+
+        let session_line = br#"{"type":"session_info","name":"Named"}"#;
+        assert!(TitleReader::may_contain_entry(session_line));
+        r.consume(session_line);
+        assert_eq!(r.title(), Some("Named"));
+
+        let interrupted_line =
+            br#"{"type":"user","interruptedMessageId":"m1","isSidechain":false}"#;
+        assert!(TitleReader::may_contain_entry(interrupted_line));
+        r.consume(interrupted_line);
+        assert!(r.take_interrupted());
     }
 }

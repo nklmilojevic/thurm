@@ -2,9 +2,13 @@
 //! its own: dropped and pasted files go up as one batch the daemon types the paths of once all
 //! have landed; a file in a remote pane comes back to read here.
 
+use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +17,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use thurm_client::stream::{self, StreamOpener, StreamReader, StreamWriter, UnixSocketOpener};
 use thurm_client::{Client, ClientError};
 use thurm_proto::stream::{MAX_DATA, StreamClose};
-use thurm_proto::{CAP_COPY, CAP_TRANSFER, DownloadInfo, PaneId, UploadBatch};
+use thurm_proto::{
+    CAP_COPY, CAP_TRANSFER, CAP_TRANSFER_CWD, DownloadInfo, MAX_UPLOAD_BATCH,
+    MAX_UPLOAD_BATCH_BYTES, MAX_UPLOAD_DEPTH, PaneId, UploadBatch, UploadDestination,
+    UploadEntryKind,
+};
 
 /// A host's daemon: the connection that asks, and the socket streams open on (the tunnel's
 /// local end for a remote host).
@@ -108,6 +116,13 @@ impl CancelPair {
 }
 
 const MAX_CONCURRENT_UPLOADS: usize = 4;
+
+/// Controls where and how [`upload_with_options`] / [`upload_on_with_options`] sends items.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadOptions {
+    pub destination: UploadDestination,
+    pub allow_folders: bool,
+}
 
 /// A file to send.
 #[derive(Clone, Debug)]
@@ -220,6 +235,38 @@ impl TransferError {
             _ => None,
         }
     }
+
+    /// Whether this remote error carries the daemon's partial-publication detail suffix
+    /// (`" (<n> already published in working directory...)"`), listing entries that remained in
+    /// the working directory after a mid-commit failure.
+    pub fn has_partial_publish_detail(&self) -> bool {
+        let Self::Remote(msg) = self else {
+            return false;
+        };
+        is_partial_publish_message(msg)
+    }
+}
+
+fn is_partial_publish_message(msg: &str) -> bool {
+    const MARKER: &str = " already published in working directory";
+    let Some(rest) = msg.strip_suffix(')') else {
+        return false;
+    };
+    // Scan every occurrence of the marker so a published filename containing the marker phrase
+    // inside the display list cannot shadow the daemon's count-prefixed header:
+    // `"<error> (<n> already published in working directory[: <names>])"`.
+    rest.match_indices(MARKER).any(|(marker, _)| {
+        let after = &rest[marker + MARKER.len()..];
+        if !after.is_empty() && !after.starts_with(": ") {
+            return false;
+        }
+        let before = &rest[..marker];
+        let Some(open) = before.rfind(" (") else {
+            return false;
+        };
+        let count = &before[open + 2..];
+        !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 impl std::fmt::Display for TransferError {
@@ -377,6 +424,601 @@ fn batch_id() -> String {
     )
 }
 
+/// An upload item planned for streaming (either a legacy `Drops` file or a direct-to-CWD
+/// file/folder entry).
+enum PlannedItem<'a> {
+    Drops(Planned<'a>),
+    CwdFile {
+        root_index: u32,
+        rel_path: String,
+        size: u64,
+        mode: Option<u32>,
+        source: CwdFileSource<'a>,
+    },
+    CwdDir {
+        root_index: u32,
+        rel_path: String,
+        mode: u32,
+    },
+}
+
+enum CwdFileSource<'a> {
+    Data(&'a [u8]),
+    /// Top-level regular file (opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+    TopPath {
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+    },
+    /// Regular file inside a walked folder: opened by walking `sub_components` from `root_dir`
+    /// with `O_NOFOLLOW | O_DIRECTORY` on every step so intermediate symlink swaps fail closed.
+    Nested {
+        root_dir: PathBuf,
+        root_dev: u64,
+        root_ino: u64,
+        sub_components: Vec<String>,
+        dev: u64,
+        ino: u64,
+    },
+}
+
+impl<'a> PlannedItem<'a> {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Drops(p) => p.size,
+            Self::CwdFile { size, .. } => *size,
+            Self::CwdDir { .. } => 0,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Drops(p) => &p.name,
+            Self::CwdFile { rel_path, .. } | Self::CwdDir { rel_path, .. } => rel_path,
+        }
+    }
+
+    fn entry_kind(&self) -> UploadEntryKind {
+        match self {
+            Self::CwdDir { .. } => UploadEntryKind::Directory,
+            Self::Drops(_) | Self::CwdFile { .. } => UploadEntryKind::File,
+        }
+    }
+
+    fn mode(&self) -> Option<u32> {
+        match self {
+            Self::Drops(_) => None,
+            Self::CwdFile { mode, .. } => *mode,
+            Self::CwdDir { mode, .. } => Some(*mode),
+        }
+    }
+
+    fn root_index(&self) -> Option<u32> {
+        match self {
+            Self::Drops(_) => None,
+            Self::CwdFile { root_index, .. } | Self::CwdDir { root_index, .. } => Some(*root_index),
+        }
+    }
+
+    fn open(&self) -> Result<Source<'a>, TransferError> {
+        match self {
+            Self::Drops(p) => open_planned(p),
+            Self::CwdDir { rel_path, .. } => Ok(Source {
+                name: rel_path.clone(),
+                size: 0,
+                reader: Box::new(std::io::empty()),
+            }),
+            Self::CwdFile {
+                rel_path,
+                size,
+                source,
+                ..
+            } => match source {
+                CwdFileSource::Data(bytes) => Ok(Source {
+                    name: rel_path.clone(),
+                    size: *size,
+                    reader: Box::new(std::io::Cursor::new(*bytes)),
+                }),
+                CwdFileSource::TopPath { path, dev, ino } => {
+                    let shown = path.display().to_string();
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(path)
+                        .map_err(|e| TransferError::Local(format!("{shown}: {e}")))?;
+                    let meta = file
+                        .metadata()
+                        .map_err(|e| TransferError::Local(format!("{shown}: {e}")))?;
+                    if !meta.is_file()
+                        || meta.len() != *size
+                        || (meta.dev(), meta.ino()) != (*dev, *ino)
+                    {
+                        return Err(TransferError::Local(format!(
+                            "{shown} changed since it was chosen"
+                        )));
+                    }
+                    Ok(Source {
+                        name: rel_path.clone(),
+                        size: *size,
+                        reader: Box::new(file),
+                    })
+                }
+                CwdFileSource::Nested {
+                    root_dir,
+                    root_dev,
+                    root_ino,
+                    sub_components,
+                    dev,
+                    ino,
+                } => {
+                    let file = open_nested_file_safely(
+                        root_dir,
+                        *root_dev,
+                        *root_ino,
+                        sub_components,
+                        rel_path,
+                    )?;
+                    let meta = file
+                        .metadata()
+                        .map_err(|e| TransferError::Local(format!("{rel_path}: {e}")))?;
+                    if !meta.is_file()
+                        || meta.len() != *size
+                        || (meta.dev(), meta.ino()) != (*dev, *ino)
+                    {
+                        return Err(TransferError::Local(format!(
+                            "{rel_path} changed since it was chosen"
+                        )));
+                    }
+                    Ok(Source {
+                        name: rel_path.clone(),
+                        size: *size,
+                        reader: Box::new(file),
+                    })
+                }
+            },
+        }
+    }
+}
+
+struct OwnedDir(*mut libc::DIR);
+
+impl Drop for OwnedDir {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<(OwnedFd, u64, u64, u32), TransferError> {
+    let shown = path.display().to_string();
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| TransferError::Local(format!("{shown}: path contains NUL byte")))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(TransferError::Local(format!("{shown}: {e}")));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(TransferError::Local(format!("{shown}: {e}")));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(TransferError::Local(format!("{shown} is not a folder")));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((
+        owned,
+        st.st_dev as u64,
+        st.st_ino as u64,
+        (st.st_mode as u32) & 0o777,
+    ))
+}
+
+fn open_nested_file_safely(
+    root_dir: &Path,
+    root_dev: u64,
+    root_ino: u64,
+    sub_components: &[String],
+    rel_path: &str,
+) -> Result<File, TransferError> {
+    let (mut cur_fd, actual_dev, actual_ino, _) = open_dir_nofollow(root_dir)?;
+    if (actual_dev, actual_ino) != (root_dev, root_ino) {
+        return Err(TransferError::Local(format!(
+            "{rel_path} changed since it was chosen"
+        )));
+    }
+    let (file_name, dirs) = sub_components
+        .split_last()
+        .ok_or_else(|| TransferError::Local(format!("{rel_path}: missing filename")))?;
+    for seg in dirs {
+        let c_seg = CString::new(seg.as_bytes())
+            .map_err(|_| TransferError::Local(format!("{rel_path}: NUL byte in path")))?;
+        let next_fd = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(TransferError::Local(format!("{rel_path}: {e}")));
+        }
+        cur_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+    let c_file = CString::new(file_name.as_bytes())
+        .map_err(|_| TransferError::Local(format!("{rel_path}: NUL byte in filename")))?;
+    let fd = unsafe {
+        libc::openat(
+            cur_fd.as_raw_fd(),
+            c_file.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(TransferError::Local(format!("{rel_path}: {e}")));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+struct WalkContext<'a> {
+    root_index: u32,
+    root_dir: PathBuf,
+    root_dev: u64,
+    root_ino: u64,
+    cancel: &'a Cancel,
+    total_bytes: u64,
+    out: Vec<PlannedItem<'a>>,
+    ancestors: HashSet<(u64, u64)>,
+}
+
+#[cfg(test)]
+type WalkChildHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+std::thread_local! {
+    /// Deterministic test hook invoked inside [`WalkContext::walk_dir`] right after each child
+    /// entry is processed.
+    static TEST_WALK_AFTER_CHILD: std::cell::RefCell<Option<WalkChildHook>> =
+        std::cell::RefCell::new(None);
+}
+
+fn clear_errno() {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+}
+
+impl<'a> WalkContext<'a> {
+    fn push_entry(&mut self, item: PlannedItem<'a>) -> Result<(), TransferError> {
+        if self.out.len() >= MAX_UPLOAD_BATCH as usize {
+            return Err(TransferError::Local(format!(
+                "at most {} files are sent at once",
+                MAX_UPLOAD_BATCH
+            )));
+        }
+        let next_total = self.total_bytes.saturating_add(item.size());
+        if next_total > MAX_UPLOAD_BATCH_BYTES {
+            return Err(TransferError::Local(format!(
+                "upload exceeds the maximum batch size ({} GiB)",
+                MAX_UPLOAD_BATCH_BYTES >> 30
+            )));
+        }
+        self.total_bytes = next_total;
+        self.out.push(item);
+        Ok(())
+    }
+
+    fn walk_dir(
+        &mut self,
+        dir_fd: libc::c_int,
+        rel_components: &mut Vec<String>,
+        dir_mode: u32,
+    ) -> Result<(), TransferError> {
+        if self.cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        // Emit directory metadata for EVERY directory (not only empty ones) so the daemon
+        // preserves source directory modes (e.g. `0700` nonempty folders never widen under umask).
+        let dir_rel_path = rel_components.join("/");
+        thurm_proto::validate_upload_rel_path(&dir_rel_path).map_err(TransferError::Local)?;
+        self.push_entry(PlannedItem::CwdDir {
+            root_index: self.root_index,
+            rel_path: dir_rel_path.clone(),
+            mode: dir_mode,
+        })?;
+        let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(TransferError::Local(format!("{dir_rel_path}: {e}")));
+        }
+        let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+        if dir_ptr.is_null() {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(TransferError::Local(format!("{dir_rel_path}: {e}")));
+        }
+        let _dir = OwnedDir(dir_ptr);
+        let mut names: Vec<String> = Vec::new();
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            clear_errno();
+            let ent = unsafe { libc::readdir(dir_ptr) };
+            if ent.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|code| code != 0) {
+                    return Err(TransferError::Local(format!("{dir_rel_path}: {err}")));
+                }
+                break;
+            }
+            let raw = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = raw.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let name = std::str::from_utf8(bytes)
+                .map_err(|_| {
+                    TransferError::Local(format!("{dir_rel_path}: filename is not valid UTF-8"))
+                })?
+                .to_owned();
+            names.push(name);
+            if names.len() > MAX_UPLOAD_BATCH as usize - self.out.len() {
+                return Err(TransferError::Local(format!(
+                    "at most {MAX_UPLOAD_BATCH} files or folders are sent at once"
+                )));
+            }
+        }
+        drop(_dir);
+        names.sort();
+        for name in names {
+            if self.cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
+            if rel_components.len() + 1 > MAX_UPLOAD_DEPTH {
+                return Err(TransferError::Local(format!(
+                    "folder nesting exceeds the maximum depth of {MAX_UPLOAD_DEPTH}"
+                )));
+            }
+            let c_name = CString::new(name.as_bytes())
+                .map_err(|_| TransferError::Local("filename contains NUL byte".into()))?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+                != 0
+            {
+                let e = std::io::Error::last_os_error();
+                return Err(TransferError::Local(format!(
+                    "{}/{name}: {e}",
+                    rel_components.join("/")
+                )));
+            }
+            rel_components.push(name);
+            let rel_path = rel_components.join("/");
+            thurm_proto::validate_upload_rel_path(&rel_path).map_err(TransferError::Local)?;
+            let ftype = st.st_mode & libc::S_IFMT;
+            #[allow(clippy::unnecessary_cast)]
+            let (dev, ino, mode) = (st.st_dev as u64, st.st_ino as u64, (st.st_mode as u32) & 0o777);
+            match ftype {
+                libc::S_IFLNK => {
+                    return Err(TransferError::Local(format!(
+                        "{rel_path} is a symbolic link and cannot be uploaded"
+                    )));
+                }
+                libc::S_IFREG => {
+                    let size = u64::try_from(st.st_size).unwrap_or(0);
+                    let sub_components = rel_components[1..].to_vec();
+                    self.push_entry(PlannedItem::CwdFile {
+                        root_index: self.root_index,
+                        rel_path: rel_path.clone(),
+                        size,
+                        mode: Some(mode),
+                        source: CwdFileSource::Nested {
+                            root_dir: self.root_dir.clone(),
+                            root_dev: self.root_dev,
+                            root_ino: self.root_ino,
+                            sub_components,
+                            dev,
+                            ino,
+                        },
+                    })?;
+                }
+                libc::S_IFDIR => {
+                    let child_fd = unsafe {
+                        libc::openat(
+                            dir_fd,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if child_fd < 0 {
+                        let e = std::io::Error::last_os_error();
+                        return Err(TransferError::Local(format!("{rel_path}: {e}")));
+                    }
+                    let child = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                    let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::fstat(child.as_raw_fd(), &mut child_st) } != 0 {
+                        let e = std::io::Error::last_os_error();
+                        return Err(TransferError::Local(format!("{rel_path}: {e}")));
+                    }
+                    #[allow(clippy::unnecessary_cast)]
+                    let (child_dev, child_ino, child_mode) = (
+                        child_st.st_dev as u64,
+                        child_st.st_ino as u64,
+                        (child_st.st_mode as u32) & 0o777,
+                    );
+                    if (child_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                        || (child_dev, child_ino) != (dev, ino)
+                    {
+                        return Err(TransferError::Local(format!(
+                            "{rel_path} changed since it was chosen"
+                        )));
+                    }
+                    if !self.ancestors.insert((child_dev, child_ino)) {
+                        return Err(TransferError::Local(format!(
+                            "{rel_path} forms a folder cycle and cannot be uploaded"
+                        )));
+                    }
+                    let walk_res = self.walk_dir(child.as_raw_fd(), rel_components, child_mode);
+                    self.ancestors.remove(&(child_dev, child_ino));
+                    walk_res?;
+                }
+                _ => {
+                    return Err(TransferError::Local(format!(
+                        "{rel_path} is not a regular file or folder"
+                    )));
+                }
+            }
+            #[cfg(test)]
+            TEST_WALK_AFTER_CHILD.with(|cell| {
+                if let Some(hook) = cell.borrow_mut().as_mut() {
+                    hook(&rel_path);
+                }
+            });
+            rel_components.pop();
+        }
+        Ok(())
+    }
+}
+
+fn plan_cwd_uploads<'a>(
+    files: &'a [Upload],
+    allow_folders: bool,
+    cancel: &'a Cancel,
+) -> Result<Vec<PlannedItem<'a>>, TransferError> {
+    let mut out: Vec<PlannedItem<'a>> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for (root_idx, upload) in files.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
+        let root_index = root_idx as u32;
+        match upload {
+            Upload::Data { name, data } => {
+                if name.contains('/') {
+                    return Err(TransferError::Local(format!(
+                        "invalid file name: {name:?}"
+                    )));
+                }
+                thurm_proto::validate_upload_rel_path(name).map_err(TransferError::Local)?;
+                if out.len() >= MAX_UPLOAD_BATCH as usize {
+                    return Err(TransferError::Local(format!(
+                        "at most {} files are sent at once",
+                        MAX_UPLOAD_BATCH
+                    )));
+                }
+                let size = data.len() as u64;
+                total_bytes = total_bytes.saturating_add(size);
+                if total_bytes > MAX_UPLOAD_BATCH_BYTES {
+                    return Err(TransferError::Local(format!(
+                        "upload exceeds the maximum batch size ({} GiB)",
+                        MAX_UPLOAD_BATCH_BYTES >> 30
+                    )));
+                }
+                out.push(PlannedItem::CwdFile {
+                    root_index,
+                    rel_path: name.clone(),
+                    size,
+                    mode: None,
+                    source: CwdFileSource::Data(data.as_slice()),
+                });
+            }
+            Upload::Path(path) | Upload::Named { path, .. } => {
+                let (shown, root_name) = shown_and_name(upload, path);
+                let meta = std::fs::symlink_metadata(path)
+                    .map_err(|e| TransferError::Local(format!("{shown}: {e}")))?;
+                if meta.file_type().is_symlink() {
+                    return Err(TransferError::Local(format!(
+                        "{shown} is a symbolic link and cannot be uploaded"
+                    )));
+                }
+                if meta.is_dir() {
+                    if !allow_folders {
+                        return Err(TransferError::Folder(root_name));
+                    }
+                    if root_name.contains('/') {
+                        return Err(TransferError::Local(format!(
+                            "invalid folder name: {root_name:?}"
+                        )));
+                    }
+                    thurm_proto::validate_upload_rel_path(&root_name)
+                        .map_err(TransferError::Local)?;
+                    let (dir_fd, dev, ino, mode) = open_dir_nofollow(path)?;
+                    if (dev, ino) != (meta.dev(), meta.ino()) {
+                        return Err(TransferError::Local(format!(
+                            "{shown} changed since it was chosen"
+                        )));
+                    }
+                    let mut ctx = WalkContext {
+                        root_index,
+                        root_dir: path.clone(),
+                        root_dev: dev,
+                        root_ino: ino,
+                        cancel,
+                        total_bytes,
+                        out,
+                        ancestors: HashSet::from([(dev, ino)]),
+                    };
+                    let mut rel_components = vec![root_name];
+                    ctx.walk_dir(dir_fd.as_raw_fd(), &mut rel_components, mode)?;
+                    out = ctx.out;
+                    total_bytes = ctx.total_bytes;
+                } else if meta.is_file() {
+                    if root_name.contains('/') {
+                        return Err(TransferError::Local(format!(
+                            "invalid file name: {root_name:?}"
+                        )));
+                    }
+                    thurm_proto::validate_upload_rel_path(&root_name)
+                        .map_err(TransferError::Local)?;
+                    if out.len() >= MAX_UPLOAD_BATCH as usize {
+                        return Err(TransferError::Local(format!(
+                            "at most {} files are sent at once",
+                            MAX_UPLOAD_BATCH
+                        )));
+                    }
+                    let size = meta.len();
+                    total_bytes = total_bytes.saturating_add(size);
+                    if total_bytes > MAX_UPLOAD_BATCH_BYTES {
+                        return Err(TransferError::Local(format!(
+                            "upload exceeds the maximum batch size ({} GiB)",
+                            MAX_UPLOAD_BATCH_BYTES >> 30
+                        )));
+                    }
+                    out.push(PlannedItem::CwdFile {
+                        root_index,
+                        rel_path: root_name,
+                        size,
+                        mode: Some(meta.permissions().mode() & 0o777),
+                        source: CwdFileSource::TopPath {
+                            path: path.clone(),
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                        },
+                    });
+                } else {
+                    return Err(TransferError::Local(format!(
+                        "{shown} is not a regular file or folder"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Sends `files` to `pane`'s host as one batch. Once all have landed, the daemon types their
 /// paths into the pane; if one fails or this is cancelled, nothing is typed and nothing kept.
 /// `progress` hears the bytes sent of the batch's total.
@@ -391,12 +1033,71 @@ pub fn upload(
     upload_on(host.client, &opener, pane, files, cancel, progress)
 }
 
+/// Like [`upload`], with explicit destination and folder-upload options.
+///
+/// Cancellation stops a batch only until the daemon starts committing it: commit can begin before
+/// any top-level entry is visible in the destination directory, and once commit has started,
+/// cancelling no longer stops publication or paste and does not undo the commit. For
+/// [`UploadDestination::Drops`], if an entry fails or cancellation arrives before commit starts,
+/// nothing is typed and nothing is kept. For [`UploadDestination::PaneCwd`], entries are staged in
+/// a private directory inside the pane's working directory and removed on any failure before
+/// publication or cancellation before commit starts; once top-level entries are published into the
+/// working directory, a subsequent verification or paste failure (for example if the pane closes
+/// mid-commit) leaves those already-published entries in place rather than unlinking by name in
+/// the working directory, and returns an error naming the entries that remain.
+pub fn upload_with_options(
+    host: Host,
+    pane: PaneId,
+    files: &[Upload],
+    options: UploadOptions,
+    cancel: &Cancel,
+    progress: impl FnMut(Progress),
+) -> Result<(), TransferError> {
+    let opener = UnixSocketOpener(host.socket.to_path_buf());
+    upload_on_with_options(host.client, &opener, pane, files, options, cancel, progress)
+}
+
 /// Like [`upload`], opening secondary streams via `opener`.
 pub fn upload_on(
     client: &Client,
     opener: &dyn StreamOpener,
     pane: PaneId,
     files: &[Upload],
+    cancel: &Cancel,
+    progress: impl FnMut(Progress),
+) -> Result<(), TransferError> {
+    upload_on_with_options(
+        client,
+        opener,
+        pane,
+        files,
+        UploadOptions::default(),
+        cancel,
+        progress,
+    )
+}
+
+/// Like [`upload_on`], with explicit destination and folder-upload options.
+///
+/// Failure and cancellation semantics: cancellation stops a batch only until the daemon starts
+/// committing it; commit can begin before any top-level entry is visible, and once commit has
+/// started, cancelling no longer stops publication or paste and does not undo the commit. For
+/// [`UploadDestination::Drops`], a failed batch or one cancelled before commit starts leaves
+/// nothing behind. For [`UploadDestination::PaneCwd`], failures before publication or
+/// cancellations before commit starts remove the daemon's private staging directory cleanly,
+/// whereas a verification or paste failure after roots have already been published into the
+/// working directory leaves those published entries in place and reports them in the returned
+/// error.
+///
+/// Backwards compatibility: if the remote daemon lacks [`CAP_TRANSFER_CWD`], file-only uploads
+/// fall back gracefully to the legacy `Drops` destination, while folder uploads fail cleanly with
+/// [`TransferError::Folder`] before sending any bytes.
+pub fn upload_on_with_options(
+    client: &Client,
+    opener: &dyn StreamOpener,
+    pane: PaneId,
+    files: &[Upload],
+    options: UploadOptions,
     cancel: &Cancel,
     mut progress: impl FnMut(Progress),
 ) -> Result<(), TransferError> {
@@ -406,40 +1107,71 @@ pub fn upload_on(
     if files.is_empty() {
         return Ok(());
     }
-    // Every file is checked before the first goes: a folder refuses the batch up front. Each
-    // is opened only when its turn comes.
-    // More than a batch holds is refused before any file goes, not at the first one over.
-    if files.len() > thurm_proto::MAX_UPLOAD_BATCH as usize {
-        return Err(TransferError::Local(format!(
-            "at most {} files are sent at once",
-            thurm_proto::MAX_UPLOAD_BATCH
-        )));
+    let supports_cwd = client.has_capability(CAP_TRANSFER_CWD);
+    let effective_destination = if options.destination == UploadDestination::PaneCwd && supports_cwd
+    {
+        UploadDestination::PaneCwd
+    } else {
+        UploadDestination::Drops
+    };
+    let effective_allow_folders = options.allow_folders && supports_cwd;
+
+    let planned: Vec<PlannedItem<'_>> = if effective_destination == UploadDestination::PaneCwd {
+        plan_cwd_uploads(files, effective_allow_folders, cancel)?
+    } else {
+        // Legacy Drops path (or older daemon fallback): check every file up front; a folder
+        // refuses the batch with TransferError::Folder before any bytes go.
+        if files.len() > MAX_UPLOAD_BATCH as usize {
+            return Err(TransferError::Local(format!(
+                "at most {} files are sent at once",
+                MAX_UPLOAD_BATCH
+            )));
+        }
+        files
+            .iter()
+            .map(plan)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(PlannedItem::Drops)
+            .collect()
+    };
+    if planned.is_empty() {
+        return Ok(());
     }
-    let planned = files.iter().map(plan).collect::<Result<Vec<_>, _>>()?;
     let count = planned.len() as u32;
     let id = batch_id();
     let mut p = Progress {
         done: 0,
-        total: planned.iter().map(|s| s.size).sum(),
+        total: planned.iter().map(PlannedItem::size).sum(),
     };
     progress(p);
+
+    let begin_item = |index: usize, item: &PlannedItem<'_>, batch_id: String| {
+        client
+            .upload_begin_with(
+                pane,
+                item.name(),
+                item.size(),
+                Some(UploadBatch {
+                    id: batch_id,
+                    index: index as u32,
+                    count,
+                }),
+                effective_destination,
+                item.entry_kind(),
+                item.mode(),
+                item.root_index(),
+            )
+            .map_err(TransferError::from)
+    };
+
     if planned.len() == 1 {
         if cancel.is_cancelled() {
             return Err(TransferError::Cancelled);
         }
-        let mut source = open_planned(&planned[0])?;
-        let ticket = client
-            .upload_begin(
-                pane,
-                &source.name,
-                source.size,
-                Some(UploadBatch {
-                    id,
-                    index: 0,
-                    count,
-                }),
-            )
-            .map_err(TransferError::from)?;
+        let item = &planned[0];
+        let mut source = item.open()?;
+        let ticket = begin_item(0, item, id)?;
         if cancel.is_cancelled() {
             abort_ticket(opener, &ticket.ticket);
             return Err(TransferError::Cancelled);
@@ -497,42 +1229,30 @@ pub fn upload_on(
                 break;
             }
             let item = &planned[index];
-            let opened = open_planned(item).and_then(|source| {
+            let opened = item.open().and_then(|source| {
                 if pair.is_cancelled() {
                     return Err(TransferError::Cancelled);
                 }
-                client
-                    .upload_begin(
-                        pane,
-                        &source.name,
-                        source.size,
-                        Some(UploadBatch {
-                            id: id.clone(),
-                            index: index as u32,
-                            count,
-                        }),
-                    )
-                    .map_err(TransferError::from)
-                    .and_then(|ticket| {
-                        if pair.is_cancelled() {
-                            if !open_failed.load(Ordering::Acquire) {
+                begin_item(index, item, id.clone()).and_then(|ticket| {
+                    if pair.is_cancelled() {
+                        if !open_failed.load(Ordering::Acquire) {
+                            abort_ticket(opener, &ticket.ticket);
+                        }
+                        return Err(TransferError::Cancelled);
+                    }
+                    match open_watched_pair_outcome(opener, &ticket.ticket, &pair) {
+                        Ok(opened) => Ok((source, opened)),
+                        Err(e) => {
+                            if e.open_raw_failed {
+                                open_failed.store(true, Ordering::Release);
+                            }
+                            if e.abort_ticket && !open_failed.load(Ordering::Acquire) {
                                 abort_ticket(opener, &ticket.ticket);
                             }
-                            return Err(TransferError::Cancelled);
+                            Err(e.err)
                         }
-                        match open_watched_pair_outcome(opener, &ticket.ticket, &pair) {
-                            Ok(opened) => Ok((source, opened)),
-                            Err(e) => {
-                                if e.open_raw_failed {
-                                    open_failed.store(true, Ordering::Release);
-                                }
-                                if e.abort_ticket && !open_failed.load(Ordering::Acquire) {
-                                    abort_ticket(opener, &ticket.ticket);
-                                }
-                                Err(e.err)
-                            }
-                        }
-                    })
+                    }
+                })
             });
             let (mut source, (reader, writer, watch, handle)) = match opened {
                 Ok(v) => v,
@@ -2474,6 +3194,18 @@ mod tests {
         + Sync
         + 'static,
     ) -> (PathBuf, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        start_mock_transfer_server_with_caps(dir, &[], on_begin, on_stream)
+    }
+
+    fn start_mock_transfer_server_with_caps(
+        dir: &Path,
+        extra_caps: &[&str],
+        on_begin: impl Fn(&str, u64, Option<&UploadBatch>) -> Result<String, String> + Send + Sync + 'static,
+        on_stream: impl Fn(String, &mut std::io::BufReader<UnixStream>, &mut UnixStream)
+        + Send
+        + Sync
+        + 'static,
+    ) -> (PathBuf, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
         use std::os::unix::net::UnixListener;
         let sock = dir.join("mock.sock");
         let _ = std::fs::remove_file(&sock);
@@ -2483,6 +3215,7 @@ mod tests {
         let stop_srv = Arc::clone(&stop);
         let on_begin = Arc::new(on_begin);
         let on_stream = Arc::new(on_stream);
+        let extra_caps: Vec<String> = extra_caps.iter().map(|s| (*s).to_owned()).collect();
         let handle = std::thread::spawn(move || {
             let mut conns = Vec::new();
             while !stop_srv.load(Ordering::Acquire) {
@@ -2491,6 +3224,7 @@ mod tests {
                         stream.set_nonblocking(false).unwrap();
                         let on_begin = Arc::clone(&on_begin);
                         let on_stream = Arc::clone(&on_stream);
+                        let extra_caps = extra_caps.clone();
                         conns.push(std::thread::spawn(move || {
                             let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
                             let mut w = stream;
@@ -2498,6 +3232,12 @@ mod tests {
                                 let env: Envelope = codec::decode(&frame).unwrap();
                                 match env.request {
                                     Request::Hello { .. } => {
+                                        let mut capabilities = vec![
+                                            CAP_ACTIVE_SIZE.into(),
+                                            CAP_STREAMS.into(),
+                                            CAP_TRANSFER.into(),
+                                        ];
+                                        capabilities.extend(extra_caps.iter().cloned());
                                         let msg = ServerMessage::Response {
                                             id: env.id,
                                             result: Ok(Response::Hello {
@@ -2505,16 +3245,15 @@ mod tests {
                                                 daemon_pid: 1,
                                                 restored: false,
                                                 build: "fixture".into(),
-                                                capabilities: vec![
-                                                    CAP_ACTIVE_SIZE.into(),
-                                                    CAP_STREAMS.into(),
-                                                    CAP_TRANSFER.into(),
-                                                ],
+                                                capabilities,
                                             }),
                                         };
                                         let _ = codec::write_message(&mut w, &msg);
                                     }
                                     Request::UploadBegin {
+                                        name, size, batch, ..
+                                    }
+                                    | Request::UploadBeginCwd {
                                         name, size, batch, ..
                                     } => {
                                         let res = on_begin(&name, size, batch.as_ref()).map(
@@ -3130,6 +3869,40 @@ mod tests {
         assert_eq!(
             TransferError::Remote("no such pane: 42".into()).kind(),
             Some(TransferErrorKind::TerminalClosed)
+        );
+
+        let partial_closed = TransferError::Remote(
+            "This terminal has closed. (2 already published in working directory: a.txt, folder)"
+                .into(),
+        );
+        assert_eq!(
+            partial_closed.kind(),
+            Some(TransferErrorKind::TerminalClosed)
+        );
+        assert!(partial_closed.has_partial_publish_detail());
+        assert!(
+            TransferError::Remote(
+                "This terminal has closed. (256 already published in working directory)".into()
+            )
+            .has_partial_publish_detail()
+        );
+        // A published filename that itself contains the marker phrase must not shadow the
+        // count-prefixed partial-publication header.
+        assert!(
+            TransferError::Remote(
+                "This terminal has closed. (1 already published in working directory: notes already published in working directory.txt)".into()
+            )
+            .has_partial_publish_detail()
+        );
+        assert!(
+            !TransferError::Remote("This terminal has closed.".into()).has_partial_publish_detail()
+        );
+        assert!(
+            !TransferError::Remote(
+                "cannot open a already published in working directory.txt: no space left on device"
+                    .into()
+            )
+            .has_partial_publish_detail()
         );
 
         assert_eq!(TransferError::Cancelled.kind(), None);
@@ -4173,6 +4946,157 @@ mod tests {
         let sock = dir.join("daemon.sock");
         let listener = UnixListener::bind(&sock).expect("socket path must stay under SUN_LEN");
         drop(listener);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn older_daemon_without_transfer_cwd_falls_back_for_files_and_refuses_folders() {
+        let dir = temp_dir("older-daemon-fallback");
+        let seen_begins = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_begins.clone();
+        // `start_mock_transfer_server` advertises `CAP_TRANSFER` only (no `CAP_TRANSFER_CWD`).
+        let (sock, stop, srv) = start_mock_transfer_server(
+            &dir,
+            move |name, _size, _batch| {
+                seen_clone.lock().unwrap().push(name.to_owned());
+                Ok(format!("t-{name}"))
+            },
+            |_ticket, r, w| {
+                while let Ok(Some(frame)) = thurm_proto::stream::read_frame(r) {
+                    if matches!(frame, thurm_proto::stream::StreamFrame::End) {
+                        break;
+                    }
+                }
+                let _ = thurm_proto::stream::write_frame(
+                    w,
+                    &thurm_proto::stream::StreamFrame::Close(StreamClose::Ok),
+                );
+            },
+        );
+        let stream = thurm_client::connect_daemon(&sock).unwrap();
+        let client = Client::from_stream(stream, "test-older", true, &[], |_| {}, || {}).unwrap();
+
+        let file_path = dir.join("note.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let sub_dir = dir.join("my-folder");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("a.txt"), b"a").unwrap();
+
+        let opts = UploadOptions {
+            destination: UploadDestination::PaneCwd,
+            allow_folders: true,
+        };
+        let host = Host {
+            client: &client,
+            socket: &sock,
+        };
+
+        // 1. Folder upload against older daemon fails cleanly with TransferError::Folder before any RPC.
+        let err = upload_with_options(
+            host,
+            1,
+            &[Upload::Path(sub_dir)],
+            opts,
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TransferError::Folder(ref n) if n == "my-folder"),
+            "{err}"
+        );
+        assert!(seen_begins.lock().unwrap().is_empty());
+
+        // 2. Regular file upload against older daemon falls back gracefully to legacy Drops.
+        upload_with_options(
+            host,
+            1,
+            &[Upload::Path(file_path)],
+            opts,
+            &Cancel::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(seen_begins.lock().unwrap().as_slice(), ["note.txt"]);
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cwd_upload_cancelled_during_walk_sends_nothing() {
+        let dir = temp_dir("walk-cancel");
+        let sub = dir.join("folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), b"first").unwrap();
+        std::fs::write(sub.join("b.txt"), b"second").unwrap();
+
+        let seen_begins = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_begins.clone();
+        let (sock, stop, srv) = start_mock_transfer_server_with_caps(
+            &dir,
+            &[thurm_proto::CAP_TRANSFER_CWD],
+            move |name, _size, _batch| {
+                seen_clone.lock().unwrap().push(name.to_owned());
+                Ok(format!("t-{name}"))
+            },
+            |_ticket, _r, _w| {},
+        );
+        let stream = thurm_client::connect_daemon(&sock).unwrap();
+        let client = Client::from_stream(stream, "test-walk-cancel", true, &[], |_| {}, || {})
+            .unwrap();
+        let host = Host {
+            client: &client,
+            socket: &sock,
+        };
+
+        let cancel = Arc::new(Cancel::default());
+        let cancel_in_hook = Arc::clone(&cancel);
+        let processed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let processed_in_hook = Arc::clone(&processed);
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                TEST_WALK_AFTER_CHILD.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetHook;
+        TEST_WALK_AFTER_CHILD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |rel_path: &str| {
+                processed_in_hook.lock().unwrap().push(rel_path.to_owned());
+                cancel_in_hook.cancel();
+            }));
+        });
+
+        let err = upload_with_options(
+            host,
+            1,
+            &[Upload::Path(sub)],
+            UploadOptions {
+                destination: UploadDestination::PaneCwd,
+                allow_folders: true,
+            },
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, TransferError::Cancelled), "{err:?}");
+        assert_eq!(
+            processed.lock().unwrap().as_slice(),
+            ["folder/a.txt"],
+            "cancellation must trigger deterministically after processing the first child inside walk_dir"
+        );
+        assert!(
+            seen_begins.lock().unwrap().is_empty(),
+            "no UploadBegin/UploadBeginCwd RPC may be sent after mid-walk cancellation"
+        );
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

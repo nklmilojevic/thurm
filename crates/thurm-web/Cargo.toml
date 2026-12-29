@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 thurm-proto.workspace = true
-thurm-term.workspace = true
+thurm-term = { path = "../thurm-term", default-features = false }
 thurm-config.workspace = true
 serde.workspace = true
 serde_json.workspace = true
