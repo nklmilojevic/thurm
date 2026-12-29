@@ -1623,12 +1623,11 @@ fn open_socket_timeout_bounds_stalled_streamlocal_channels() {
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let port = listener.local_addr().unwrap().port();
-    let config = Arc::new(server::Config {
-        keys: vec![crate::testing::host_key()],
-        auth_rejection_time: Duration::from_millis(10),
-        nodelay: true,
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![crate::testing::host_key()];
+    config.auth_rejection_time = Duration::from_millis(10);
+    config.nodelay = true;
+    let config = Arc::new(config);
     rt.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let handler = StalledStreamLocal {
