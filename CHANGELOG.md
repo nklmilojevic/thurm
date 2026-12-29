@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.42.0 - 2026-12-29
+
+Release 0.41.0 lets paired phones receive push notifications without extra setup. It also fixes agent resume on restore when a folder path uses a symlink.
+
+### New features
+
+- Paired phones can now register push relays by default. To turn this off, set `[push] enabled = false` in `config.toml`.
+
+### Fixes
+
+- Agent resume on restore no longer guesses wrongly when a folder is reached through a symlink. The daemon now compares resolved folder paths instead of raw text.
+
 ## v0.41.0 - 2026-12-28
 
 This release adds peer-to-peer phone and remote access, a native Agent Chat, and new terminal tools. It also fixes Codex, shell, and port forward problems.
