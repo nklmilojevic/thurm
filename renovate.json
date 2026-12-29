@@ -81,6 +81,22 @@
         "mcr.microsoft.com/playwright"
       ],
       "groupName": "Playwright"
+    },
+    {
+      "description": "thurm-web and thurm-web-iroh must match the wasm-bindgen-cli version shipped by nixpkgs in flake.lock. Hold routine bumps behind Dependency Dashboard approval so they move together with flake.lock once nixpkgs updates wasm-bindgen-cli, while keeping security vulnerability PRs visible.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "wasm-bindgen",
+        "wasm-bindgen-futures",
+        "wasm-bindgen-macro",
+        "wasm-bindgen-macro-support",
+        "wasm-bindgen-shared",
+        "js-sys",
+        "web-sys"
+      ],
+      "dependencyDashboardApproval": true
     }
   ]
 }

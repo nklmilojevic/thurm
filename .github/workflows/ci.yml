@@ -66,7 +66,7 @@ jobs:
           area app-icon '^(macos/Resources/AppIcon\.icon/|macos/compile-icon\.sh$|macos/build\.sh$|\.github/workflows/ci\.yml$)'
           area docs '^(docs/|config\.example\.toml$|\.github/workflows/ci\.yml$)'
           area go '^(tailnet/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$)'
-          area web '^(web/|crates/thurm-(web|web-iroh|term|proto|config)/|crates/thurm-iroh-relay/tests/wasm_pq_handshake\.rs$|tailnet/internal/(web|gateway|node)/|tailnet/cmd/thurm-(webtest|tailnet)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(build-web\.sh|flaky-tests\.py)$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)'
+          area web '^(web/|crates/thurm-(web|web-iroh|term|proto|config)/|crates/thurm-iroh-relay/tests/wasm_pq_handshake\.rs$|tailnet/internal/(web|gateway|node)/|tailnet/cmd/thurm-(webtest|tailnet)/|Cargo\.(toml|lock)$|flake\.(nix|lock)$|rust-toolchain\.toml$|scripts/(build-web\.sh|flaky-tests\.py)$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)'
           cat "$GITHUB_OUTPUT"
 
   rust:
