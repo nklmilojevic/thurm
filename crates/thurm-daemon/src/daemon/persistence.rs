@@ -27,6 +27,14 @@ pub(super) fn next_layout_epoch_rev() -> u64 {
     }
 }
 
+/// Normalizes a saved pane cwd for shared-directory agent-resume ambiguity checks so a symlinked
+/// launcher cwd (or macOS `/var`) matches a canonicalized shell/OSC 7 cwd (`/private/var`).
+fn resume_cwd_key(cwd: Option<&str>) -> Option<PathBuf> {
+    let raw = cwd?;
+    let expanded = thurm_config::expand_home(raw);
+    Some(std::fs::canonicalize(&expanded).unwrap_or(expanded))
+}
+
 /// Whether `exe` is the `thurm` CLI (by name: see [`Client::is_local_cli`]).
 pub(super) fn is_cli_executable(exe: &std::path::Path) -> bool {
     exe.file_name().is_some_and(|n| n == "thurm")
@@ -1463,16 +1471,25 @@ impl Daemon {
             }
         }
 
+        let resume_cwd_keys: Vec<Option<PathBuf>> = if cfg.session.resume_agents {
+            snap.panes
+                .iter()
+                .map(|p| resume_cwd_key(p.cwd.as_deref()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut restored = 0;
         let now_secs = persist::now_secs();
         let mut referenced_seals = HashSet::new();
-        for ((((p, had_valid_uid), plan), tried_before), restored_info) in snap
+        for (idx, ((((p, had_valid_uid), plan), tried_before), restored_info)) in snap
             .panes
             .iter()
             .zip(valid_uid_indices)
             .zip(plans)
             .zip(tried_before)
             .zip(restored_records)
+            .enumerate()
         {
             let restored_uid = match p.uid.clone() {
                 Some(u) if migration_save_failed && !had_valid_uid => panes::PaneUidInit::Pending(u),
@@ -1653,11 +1670,13 @@ impl Daemon {
                                 .and_then(|k| defs.iter().find(|d| &d.kind == k));
                             // "The last one here" is only this pane's while no other pane (ordinary
                             // or direct-launcher) ran the same agent in the same directory.
+                            let cwd_key = &resume_cwd_keys[idx];
                             let shared = snap
                                 .panes
                                 .iter()
-                                .filter(|o| {
-                                    o.effective_agent() == p.effective_agent() && o.cwd == p.cwd
+                                .zip(&resume_cwd_keys)
+                                .filter(|(o, o_cwd)| {
+                                    o.effective_agent() == p.effective_agent() && *o_cwd == cwd_key
                                 })
                                 .count()
                                 > 1;
