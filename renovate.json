@@ -100,7 +100,7 @@
       "dependencyDashboardApproval": true
     },
     {
-      "description": "patches/ holds vendored upstream crates excluded from the Cargo workspace (see Cargo.toml). Updating their manifests directly breaks Renovate's Cargo.lock artifact update; workspace-reachable transitive versions stay covered by Cargo.lock and cargo audit.",
+      "description": "patches/ holds vendored upstream crates excluded from the Cargo workspace (see Cargo.toml). Updating their manifests directly breaks Renovate's Cargo.lock artifact update. Note: enabled: false also suppresses Renovate OSV fix PRs for crates declared only in patches/**; when root cargo audit reports an advisory on one, run cargo update -p <crate>@<locked-version> --precise <fixed-version> from the repo root, loosen the vendored constraint only if it excludes the fix, rerun cargo audit, and commit Cargo.lock.",
       "matchManagers": [
         "cargo"
       ],
