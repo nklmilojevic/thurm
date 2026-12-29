@@ -5414,7 +5414,7 @@ impl Terminal {
         let kind = *rest.first()?;
         let mut mark = match (num, kind) {
             (b"133", _) => rest.to_vec(),
-            (b"633", b'A' | b'B' | b'C' | b'D') => rest.to_vec(),
+            (b"633", b'A'..=b'D') => rest.to_vec(),
             _ => return None,
         };
         if kind == b'A' && !rest.windows(7).any(|w| w == b"redraw=") {
