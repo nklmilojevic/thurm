@@ -125,7 +125,7 @@ version = "2.0.1"
 features = ["display"]
 
 [dependencies.lru]
-version = "0.18.0"
+version = "0.19.0"
 
 [dependencies.n0-error]
 version = "1.0.0"
@@ -176,7 +176,7 @@ version = "1.0.7"
 optional = true
 
 [dev-dependencies.hickory-resolver]
-version = "0.26.0"
+version = "0.26.2"
 features = [
     "tokio",
     "system-config",
