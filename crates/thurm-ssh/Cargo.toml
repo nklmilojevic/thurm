@@ -14,7 +14,7 @@ thurm-wg.workspace = true
 thurm-config.workspace = true
 log.workspace = true
 serde.workspace = true
-russh = { version = "0.66", default-features = false, features = [
+russh = { version = "0.67", default-features = false, features = [
   "aws-lc-rs",
   "flate2",
   "key-ecdsa",

@@ -473,13 +473,12 @@ pub fn serve_with(device: &TestKey, opts: Options) -> TestServer {
         },
         None => russh::Preferred::DEFAULT,
     };
-    let config = Arc::new(server::Config {
-        keys: vec![host_key()],
-        auth_rejection_time: Duration::from_millis(10),
-        nodelay: true,
-        preferred,
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![host_key()];
+    config.auth_rejection_time = Duration::from_millis(10);
+    config.nodelay = true;
+    config.preferred = preferred;
+    let config = Arc::new(config);
     let server_allowed = allowed.clone();
     let server_opts = opts.clone();
     let server_config = config.clone();

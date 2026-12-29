@@ -210,14 +210,13 @@ fn client_preferred() -> Preferred {
 }
 
 fn client_config(ssh_compression: bool) -> client::Config {
-    client::Config {
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        nodelay: true,
-        // Our order wins negotiation: delayed zlib where the server has it, else none.
-        preferred: client_preferred_for(ssh_compression),
-        ..Default::default()
-    }
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    // Our order wins negotiation: delayed zlib where the server has it, else none.
+    config.preferred = client_preferred_for(ssh_compression);
+    config
 }
 
 /// Hard cap on buffered remote command output in [`Session::exec`] and [`Session::run`].
