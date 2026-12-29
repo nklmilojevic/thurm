@@ -83,7 +83,7 @@
       "groupName": "Playwright"
     },
     {
-      "description": "thurm-web and thurm-web-iroh must match the wasm-bindgen-cli version shipped by nixpkgs in flake.lock. Hold routine bumps behind Dependency Dashboard approval so they move together with flake.lock once nixpkgs updates wasm-bindgen-cli, while keeping security vulnerability PRs visible.",
+      "description": "thurm-web and thurm-web-iroh must match the wasm-bindgen-cli version shipped by nixpkgs in flake.lock. Keep these crates in their own group behind Dependency Dashboard approval so they are not pulled into the Rust crates PR before nixpkgs updates wasm-bindgen-cli, while keeping security vulnerability PRs visible.",
       "matchManagers": [
         "cargo"
       ],
@@ -96,7 +96,18 @@
         "js-sys",
         "web-sys"
       ],
+      "groupName": "wasm-bindgen",
       "dependencyDashboardApproval": true
+    },
+    {
+      "description": "patches/ holds vendored upstream crates excluded from the Cargo workspace (see Cargo.toml). Updating their manifests directly breaks Renovate's Cargo.lock artifact update; workspace-reachable transitive versions stay covered by Cargo.lock and cargo audit.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchFileNames": [
+        "patches/**"
+      ],
+      "enabled": false
     }
   ]
 }
