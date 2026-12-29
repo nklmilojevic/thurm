@@ -215,10 +215,10 @@ async fn udp_oversized_datagram_rejected_and_queue_bounds_enforced() {
     let noop = TaskWaker::noop();
     let mut cx = Context::from_waker(noop);
     for _ in 0..UDP_QUEUE_PACKETS {
-        let mut fut = Box::pin(udp.send(b"x"));
+        let mut fut = std::pin::pin!(udp.send(b"x"));
         assert!(matches!(fut.as_mut().poll(&mut cx), TaskPoll::Ready(Ok(1))));
     }
-    let mut overflow = Box::pin(udp.send(b"overflow"));
+    let mut overflow = std::pin::pin!(udp.send(b"overflow"));
     assert!(matches!(overflow.as_mut().poll(&mut cx), TaskPoll::Pending));
     assert!(shared.state.lock().send_waker.is_some());
 }
