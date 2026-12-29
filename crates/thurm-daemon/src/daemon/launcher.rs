@@ -4281,6 +4281,119 @@ exec /bin/sleep 30
     }
 
     #[test]
+    fn shared_cwd_ambiguity_matches_symlink_and_canonical_paths() {
+        use thurm_proto::{Request, Response};
+
+        let dir = temp_bin_dir("symlink-shared");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        let real_cwd = dir.join("real");
+        let link_cwd = dir.join("link");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&real_cwd).unwrap();
+        std::os::unix::fs::symlink(&real_cwd, &link_cwd).unwrap();
+        let real_cwd_canonical = std::fs::canonicalize(&real_cwd).unwrap();
+
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\n[ \"$1\" = --help ] || sleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.session.persist = true;
+        cfg.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg.session.resume_agents = true;
+
+        let daemon = Daemon::new(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir];
+
+        let ordinary_id = match daemon
+            .dispatch(
+                &local,
+                Request::CreatePane(thurm_proto::CreatePane {
+                    cwd: Some(real_cwd_canonical.display().to_string()),
+                    command: None,
+                    size: PaneSize::default(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        {
+            Response::PaneCreated { pane } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        {
+            let defs = daemon.agent_defs.read().clone();
+            let pane = daemon.pane(ordinary_id).unwrap();
+            let mut st = pane.state.lock();
+            st.info.cwd = Some(real_cwd_canonical.display().to_string());
+            let fg_pid = st.pty.foreground_pgrp().unwrap_or(1);
+            let proc_info = thurm_proto::ProcessInfo {
+                pid: fg_pid,
+                name: "codex".into(),
+                argv: vec!["codex".into()],
+            };
+            st.agent.update_without_transcript_io(
+                &defs,
+                Some(&proc_info),
+                "",
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+            );
+            assert_eq!(st.agent.state().map(|a| a.kind.as_str()), Some("codex"));
+        }
+
+        let launcher_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "codex".into(),
+                    cwd: Some(format!("{}/", link_cwd.display())),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        daemon.save_session().unwrap();
+        let _ = daemon.close_pane(ordinary_id);
+        let _ = daemon.close_pane(launcher_id);
+        drop(daemon);
+
+        let daemon2 = Daemon::new(
+            cfg,
+            dir.join("s2.sock"),
+            state_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let restored = daemon2.all_panes();
+        assert_eq!(restored.len(), 2);
+        for p in &restored {
+            assert!(
+                p.state.lock().pending_input.is_none(),
+                "pane {} must not guess d.resume when symlink and canonical cwd match",
+                p.id
+            );
+        }
+        for p in restored {
+            let _ = daemon2.close_pane(p.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn full_access_and_detected_program_resume_suppressed_on_direct_launcher_panes() {
         use crate::program_resume::{ResumeHandoff, ResumeRecord};
 
