@@ -75,8 +75,9 @@ pub fn run(
     let user = user_name().ok_or("could not tell this user's name")?;
     let (sync_key, daemon_id) = sync_identity(c);
     let mut payload = PairingPayload {
-        relay: non_empty(config.push.relay.clone()),
-        code: non_empty(config.push.code.clone()).filter(|_| !config.push.relay.is_empty()),
+        relay: non_empty(config.push.relay.clone()).filter(|_| config.push.enabled),
+        code: non_empty(config.push.code.clone())
+            .filter(|_| config.push.enabled && !config.push.relay.is_empty()),
         sync_key,
         daemon_id,
         ..routes.payload(&name, &user)

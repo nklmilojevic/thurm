@@ -3080,7 +3080,9 @@ struct PairPhoneSheet: View {
         let irohRoute = irohRoute
         return PhonePairing.payloadObject(
             name: macName, host: host, port: port,
-            user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
+            user: user, hostKeys: hostKeys,
+            relay: push.enabled ? push.relay : nil,
+            code: push.enabled ? push.code : nil,
             remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
             plain: tailscale.status?.pairingPlain ?? [],
             irohEndpointId: irohRoute?.endpointId,

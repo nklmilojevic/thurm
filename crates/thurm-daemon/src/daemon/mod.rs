@@ -4863,10 +4863,7 @@ impl Daemon {
         let git_channel = crossbeam_channel::bounded(256);
         let git_shutdown = crossbeam_channel::bounded(0);
         let ai_channel = crossbeam_channel::bounded(64);
-        let push = Arc::new(crate::push::Pusher::new(
-            &state_dir,
-            !config.push.relay.is_empty(),
-        ));
+        let push = Arc::new(crate::push::Pusher::new(&state_dir, config.push.enabled));
         push.set_configured_relay(&config.push.relay);
         let ios_builds = crate::ios_builds::IosBuilds::open(&state_dir, &config.ios);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
@@ -6222,7 +6219,7 @@ impl Daemon {
         *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
         *self.agent_defs.write() = cfg.agent_defs();
         *self.program_defs.write() = cfg.program_defs();
-        self.push.set_enabled(!cfg.push.relay.is_empty());
+        self.push.set_enabled(cfg.push.enabled);
         self.push.set_configured_relay(&cfg.push.relay);
         self.ios_builds.configure(&cfg.ios);
         self.tailnet.configure(&cfg.tailscale);

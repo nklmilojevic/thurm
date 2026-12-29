@@ -612,6 +612,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Bool,
     ),
     ("programs.define", "Custom programs", Kind::Table),
+    ("push.enabled", "Allow phone push notifications", Kind::Bool),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),
     ("ios.manifest_url", "Install manifest address", Kind::Text),
