@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.42.1 - 2026-12-30
+
+This release fixes a bug where the `thurm` command started the wrong Thurm app. The CLI now starts only the app that contains it.
+
+### Fixes
+
+* `thurm new-tab` and other window commands start only the Thurm app that contains the CLI. Before, they could start another Thurm.app on the Mac and replace your daemon with its build.
+
+* A CLI installed outside the app, such as from a Nix profile, starts no app. The pane is still created, and the command reports that it cannot be shown.
+
 ## v0.42.0 - 2026-12-29
 
 Release 0.41.0 lets paired phones receive push notifications without extra setup. It also fixes agent resume on restore when a folder path uses a symlink.

@@ -4509,7 +4509,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-acp"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -4523,7 +4523,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-cli"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-client"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -4569,7 +4569,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-config"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "dirs",
  "icu_normalizer",
@@ -4585,7 +4585,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-daemon"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4623,7 +4623,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-direct"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "log",
  "parking_lot 0.13.0",
@@ -4641,7 +4641,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-ffi"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-iroh"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
@@ -4687,7 +4687,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-iroh-relay"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -4713,7 +4713,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-lens"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4722,7 +4722,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-lua"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-mosh"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -4748,7 +4748,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-nvim"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "crossbeam-channel",
  "env_logger",
@@ -4765,7 +4765,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-proto"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "flate2",
  "postcard",
@@ -4775,7 +4775,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-remote"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -4798,7 +4798,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-ssh"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "log",
  "p256",
@@ -4814,7 +4814,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-tailnet-client"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "futures-util",
  "libc",
@@ -4831,7 +4831,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-term"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.3",
@@ -4848,7 +4848,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-web"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "ghostty-vt-rs-sys",
  "serde",
@@ -4862,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-web-iroh"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -4878,7 +4878,7 @@ dependencies = [
 
 [[package]]
 name = "thurm-wg"
-version = "0.42.0"
+version = "0.42.1"
 dependencies = [
  "base64 0.23.1",
  "defguard_boringtun",
