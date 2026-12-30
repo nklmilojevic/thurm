@@ -245,7 +245,7 @@ jobs:
       && needs.linux.result == 'success'
       && ((github.event_name == 'release' && !github.event.release.prerelease)
         || (needs.plan.result == 'success' && needs.plan.outputs.build == 'true'))
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, ARM64, knossos-mac]
     # Apple's notary service sometimes takes over half an hour per submission (app and DMG).
     timeout-minutes: 180
     concurrency:
