@@ -5927,6 +5927,10 @@ impl Daemon {
     /// With none, the trusted remote desktop apps showing this host, so a pane the CLI opens on a
     /// host used from another machine is shown there. An app here always comes first: a remote
     /// one never takes its commands.
+    ///
+    /// Every such remote app gets the command, as every local window does: the daemon cannot
+    /// tell which one shows the panes it names or supports it, and they settle on one result
+    /// through the host's versioned layout.
     pub(super) fn ui_command_clients(&self) -> Vec<Arc<Client>> {
         Self::ui_command_clients_of(self.clients.lock().values())
     }

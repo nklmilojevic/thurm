@@ -10477,9 +10477,23 @@ fn cli_ui_commands_reach_a_trusted_remote_app_only_while_no_local_window_is_open
         .dispatch(&local, Request::SetUiWindow { open: false })
         .unwrap();
     daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
-    assert_eq!(ui_cmds(&remote_rx), vec![open]);
+    assert_eq!(ui_cmds(&remote_rx), vec![open.clone()]);
     assert_eq!(ui_cmds(&local_rx), Vec::new());
     assert_eq!(ui_cmds(&anon_rx), Vec::new());
+
+    // Every trusted remote app gets the command, as every local window would: each carries it
+    // out against the host's shared layout, and the versioned save settles them on one result.
+    let (second, second_rx) = daemon.add_client();
+    *second.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Iroh,
+        node: Some("second".into()),
+        ..Default::default()
+    });
+    daemon.dispatch(&second, remote_hello()).unwrap();
+    daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
+    daemon.dispatch(&cli, Request::Ui(title.clone())).unwrap();
+    assert_eq!(ui_cmds(&remote_rx), vec![open.clone(), title.clone()]);
+    assert_eq!(ui_cmds(&second_rx), vec![open, title]);
 
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
