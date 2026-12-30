@@ -4429,8 +4429,6 @@ pub struct Daemon {
     host_book_sync_lock: Mutex<()>,
     pub(super) next_pane: AtomicU64,
     pub(super) next_client: AtomicU64,
-    /// The UI client that typed into a pane last (0: none yet): the app the user is at.
-    pub(super) last_typing_ui: AtomicU64,
     pub(super) next_layout: AtomicU64,
     pending_layouts: Mutex<HashMap<u64, layouts::PendingLayout>>,
     pub(super) git_tx: crossbeam_channel::Sender<(PaneId, String)>,
@@ -4972,7 +4970,6 @@ impl Daemon {
             host_book_sync_lock: Mutex::new(()),
             next_pane: AtomicU64::new(1),
             next_client: AtomicU64::new(1),
-            last_typing_ui: AtomicU64::new(0),
             next_layout: AtomicU64::new(1),
             pending_layouts: Mutex::new(HashMap::new()),
             git_tx: git_channel.0,
@@ -5440,10 +5437,7 @@ impl Daemon {
         );
         let is_ui_cmd = matches!(event, Event::Ui(_));
         let ui_cmd_clients: Vec<u64> = if is_ui_cmd && ui_only {
-            Self::ui_command_clients_of(
-                clients.iter(),
-                self.last_typing_ui.load(Ordering::Relaxed),
-            )
+            Self::ui_command_clients_of(clients.iter())
                 .iter()
                 .map(|c| c.id)
                 .collect()
@@ -5930,23 +5924,15 @@ impl Daemon {
     }
 
     /// The desktop UIs that carry out UI commands: the apps on this machine with a window open.
-    /// With none, one trusted remote desktop app showing this host, so a pane the CLI opens on a
+    /// With none, the trusted remote desktop apps showing this host, so a pane the CLI opens on a
     /// host used from another machine is shown there. An app here always comes first: a remote
     /// one never takes its commands.
-    ///
-    /// Remote apps share the host's saved layout, so only one of them carries a command out and
-    /// the others take the result from the layout it saves: the one typed in last, else the one
-    /// that connected last.
     pub(super) fn ui_command_clients(&self) -> Vec<Arc<Client>> {
-        Self::ui_command_clients_of(
-            self.clients.lock().values(),
-            self.last_typing_ui.load(Ordering::Relaxed),
-        )
+        Self::ui_command_clients_of(self.clients.lock().values())
     }
 
     fn ui_command_clients_of<'a>(
         clients: impl Iterator<Item = &'a Arc<Client>> + Clone,
-        last_typing_ui: u64,
     ) -> Vec<Arc<Client>> {
         let local: Vec<_> = clients
             .clone()
@@ -5958,9 +5944,7 @@ impl Daemon {
         }
         clients
             .filter(|c| c.is_remote_command_ui())
-            .max_by_key(|c| (c.id == last_typing_ui, c.id))
             .cloned()
-            .into_iter()
             .collect()
     }
 
