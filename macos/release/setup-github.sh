@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One-time setup of the release pipeline (.github/workflows/release.yaml) for this repository.
-# Stores the signing material as GitHub Actions secrets and turns on GitHub Pages for the
-# appcast. Nothing is written to the repository or printed.
+# Stores the signing material as secrets of the `release` environment and turns on GitHub Pages
+# for the appcast. Only main and v* tags may use that environment, so a workflow on any other
+# branch cannot read the keys. Nothing is written to the repository or printed.
 #
 #   macos/release/setup-github.sh \
 #       --certificate  op://Private/Thurm Developer ID/certificate.p12 \
@@ -69,6 +70,16 @@ fetch_text() {
 REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 log "Configuring $REPO"
 
+log "Release environment (the signing secrets, for main and v* tags only)"
+gh api -X PUT "repos/$REPO/environments/release" \
+    -F 'deployment_branch_policy[protected_branches]=false' \
+    -F 'deployment_branch_policy[custom_branch_policies]=true' >/dev/null
+for policy in "main branch" "v* tag"; do
+    set -- $policy
+    gh api -X POST "repos/$REPO/environments/release/deployment-branch-policies" \
+        -f name="$1" -f type="$2" >/dev/null 2>&1 || true # already there
+done
+
 log "Developer ID certificate"
 CERT="$WORK/certificate"
 fetch_file "$CERT_REF" "$CERT"
@@ -83,16 +94,16 @@ fi
 "$HERE/ci-keychain.sh" delete "$WORK/check.keychain-db"
 [[ -n "$IDENTITY" ]] || die "the certificate holds no Developer ID Application identity with its private key"
 log "Certificate OK: $IDENTITY"
-base64 < "$CERT" | gh secret set MACOS_CERTIFICATE_P12 --repo "$REPO"
-gh secret set MACOS_CERTIFICATE_PASSWORD --repo "$REPO" < "$CERT.pass"
+base64 < "$CERT" | gh secret set MACOS_CERTIFICATE_P12 --repo "$REPO" --env release
+gh secret set MACOS_CERTIFICATE_PASSWORD --repo "$REPO" --env release < "$CERT.pass"
 
 log "Notarization API key"
 NOTARY="$WORK/notary"
 fetch_file "$NOTARY_REF" "$NOTARY"
 grep -q "BEGIN PRIVATE KEY" "$NOTARY" || die "the notary key is not an App Store Connect .p8 key"
-base64 < "$NOTARY" | gh secret set NOTARY_API_KEY_P8 --repo "$REPO"
-fetch_text "$NOTARY_ID_REF" | gh secret set NOTARY_API_KEY_ID --repo "$REPO"
-fetch_text "$NOTARY_ISSUER_REF" | gh secret set NOTARY_API_ISSUER_ID --repo "$REPO"
+base64 < "$NOTARY" | gh secret set NOTARY_API_KEY_P8 --repo "$REPO" --env release
+fetch_text "$NOTARY_ID_REF" | gh secret set NOTARY_API_KEY_ID --repo "$REPO" --env release
+fetch_text "$NOTARY_ISSUER_REF" | gh secret set NOTARY_API_ISSUER_ID --repo "$REPO" --env release
 
 log "Sparkle update signing key"
 (cd "$MACOS" && swift package resolve >/dev/null)
@@ -103,7 +114,7 @@ PUBLIC="$("$GENERATE_KEYS" --account thurm -p)"
 [[ -n "$PUBLIC" ]] || die "generate_keys printed no public key"
 gh variable set SPARKLE_PUBLIC_KEY --repo "$REPO" --body "$PUBLIC"
 "$GENERATE_KEYS" --account thurm -x "$WORK/sparkle" >/dev/null
-gh secret set SPARKLE_PRIVATE_KEY --repo "$REPO" < "$WORK/sparkle"
+gh secret set SPARKLE_PRIVATE_KEY --repo "$REPO" --env release < "$WORK/sparkle"
 
 log "GitHub Pages (docs and appcast), deployed by pages.yml"
 if ! gh api -X POST "repos/$REPO/pages" -f build_type=workflow >/dev/null 2>&1; then
