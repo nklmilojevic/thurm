@@ -127,6 +127,12 @@ Use `thurm COMMAND --help` for the full argument list.
 | `ios run\|publish\|list\|remove` | Build an iOS app and install it on your phone from anywhere: `run` (`--scheme`, `--project\|--workspace`, `--configuration`, `--note TEXT`, and xcodebuild flags after `--`), `publish APP.app [--note TEXT]`, `list`, `remove BUNDLE_ID`; see [iOS builds](#ios-builds) |
 | `mcp` | Run a scoped Model Context Protocol (MCP) server over stdio or loopback HTTP (`--workspace ID\|NAME`, `--pane ID`, `--allow-all-workspaces`, `--todo-list NAME`, `--http [ADDR]`, `--token-file PATH`); see [Model Context Protocol (MCP)](#model-context-protocol-mcp) |
 
+`new-tab`, `split`, and `new-float` need a window to show the new pane. If no window is open on a
+Mac, the `thurm` in the app (`Thurm.app/Contents/Helpers/thurm`, also through the `~/.local/bin/thurm`
+link) starts that app. A `thurm` installed outside the app starts no app: the pane is created and
+keeps running, and the command reports that it was not shown. This is the behavior on a Mac that
+runs only the daemon.
+
 `--hold` keeps a pane open after its command exits. Use `--` before a command
 when you need to separate its flags from Thurm flags:
 

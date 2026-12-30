@@ -36,7 +36,12 @@ rustls.workspace = true
 webpki-roots = "1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
+# Reads the Info.plist of the app the CLI is installed in.
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+
 [dev-dependencies]
+plist = "1"
 parking_lot.workspace = true
 # The tailnet stand-ins (thurm-remote's tests/support/tailnet_fakes.rs).
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros"] }

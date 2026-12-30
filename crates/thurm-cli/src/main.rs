@@ -3085,17 +3085,25 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The Mac app `exe` is installed in (`Thurm.app/Contents/Helpers/thurm`). `None` for a
-/// standalone CLI, as on a host that runs only the daemon.
+/// The Mac app to start for the CLI at `exe`: the Thurm.app it is installed in
+/// (`Thurm.app/Contents/Helpers/thurm`), also when run through a link to it such as
+/// `~/.local/bin/thurm`. `None` for a standalone CLI, as on a host that runs only the daemon,
+/// and for a CLI inside another app's bundle.
 #[cfg(any(target_os = "macos", test))]
-fn enclosing_app(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+fn app_to_start(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let exe = std::fs::canonicalize(exe).ok()?;
     let helpers = exe.parent()?;
     let contents = helpers.parent()?;
     let bundle = contents.parent()?;
-    (helpers.file_name()? == "Helpers"
-        && contents.file_name()? == "Contents"
-        && bundle.extension()? == "app")
-        .then(|| bundle.to_path_buf())
+    if helpers.file_name()? != "Helpers"
+        || contents.file_name()? != "Contents"
+        || bundle.extension()? != "app"
+    {
+        return None;
+    }
+    let info = plist::Value::from_file(contents.join("Info.plist")).ok()?;
+    let id = info.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?;
+    (id == APP_BUNDLE_ID).then(|| bundle.to_path_buf())
 }
 
 /// Sends `cmd` to the app, starting the app this CLI is installed in when no window is open.
@@ -3112,9 +3120,8 @@ fn ui(c: &Client, cmd: UiCommand) -> Result<(), String> {
     // app would replace the daemon with its own.
     #[cfg(target_os = "macos")]
     let launched = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
         .ok()
-        .and_then(|exe| enclosing_app(&exe))
+        .and_then(|exe| app_to_start(&exe))
         .is_some_and(|app| {
             std::process::Command::new("open")
                 .arg(app)
@@ -3428,23 +3435,50 @@ pub(crate) fn key_bytes(k: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn only_a_cli_inside_the_app_names_an_app_to_start() {
-        let p = std::path::Path::new;
-        assert_eq!(
-            enclosing_app(p("/Applications/Thurm.app/Contents/Helpers/thurm")),
-            Some(p("/Applications/Thurm.app").to_path_buf())
-        );
-        // A host that runs only the daemon, a Nix profile, a build directory.
-        for standalone in [
-            "/Users/u/.local/share/thurm/bin/thurm",
-            "/nix/store/x-thurm/bin/thurm",
-            "/src/thurm/target/release/thurm",
-            "/Applications/Thurm.app/Contents/MacOS/thurm",
-            "/Helpers/thurm",
-        ] {
-            assert_eq!(enclosing_app(p(standalone)), None, "{standalone}");
+    fn only_a_cli_inside_thurm_app_names_an_app_to_start() {
+        let base = std::env::temp_dir().join(format!("thurm-app-to-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // An app bundle with the CLI in Contents/Helpers; `id` is its bundle identifier.
+        let app = |name: &str, id: Option<&str>| {
+            let contents = base.join(name).join("Contents");
+            std::fs::create_dir_all(contents.join("Helpers")).unwrap();
+            std::fs::write(contents.join("Helpers/thurm"), b"").unwrap();
+            if let Some(id) = id {
+                let mut info = plist::Dictionary::new();
+                info.insert("CFBundleIdentifier".into(), id.into());
+                plist::Value::Dictionary(info)
+                    .to_file_xml(contents.join("Info.plist"))
+                    .unwrap();
+            }
+            std::fs::canonicalize(base.join(name)).unwrap()
+        };
+        // Renamed by the user: still Thurm.
+        let thurm = app("Thurm Renamed.app", Some("com.thurm.terminal"));
+        let cli = thurm.join("Contents/Helpers/thurm");
+        assert_eq!(app_to_start(&cli), Some(thurm.clone()));
+        // Through the link on PATH, as macos/build.sh --install makes it.
+        let link = base.join("bin-thurm");
+        std::os::unix::fs::symlink(&cli, &link).unwrap();
+        assert_eq!(app_to_start(&link), Some(thurm.clone()));
+
+        // Another app's bundle, and one that does not say what it is.
+        let other = app("Other.app", Some("com.example.other"));
+        assert_eq!(app_to_start(&other.join("Contents/Helpers/thurm")), None);
+        let unnamed = app("Unnamed.app", None);
+        assert_eq!(app_to_start(&unnamed.join("Contents/Helpers/thurm")), None);
+
+        // Standalone: a host that runs only the daemon, a build directory, the wrong directory
+        // of the app.
+        for dir in ["share/thurm/bin", "target/release", "Thurm Renamed.app/Contents/MacOS"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            let cli = base.join(dir).join("thurm");
+            std::fs::write(&cli, b"").unwrap();
+            assert_eq!(app_to_start(&cli), None, "{dir}");
         }
+        assert_eq!(app_to_start(&base.join("missing/thurm")), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
