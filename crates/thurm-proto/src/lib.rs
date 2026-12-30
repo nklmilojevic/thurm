@@ -378,7 +378,9 @@ pub const CAP_MOBILE_EXT_FORWARDS: &str = "mobile-ext-forwards";
 /// opts in to running installed actions ([`ext::method::ACTIONS_RUN`]), receiving
 /// [`ext::UiRequest::{Toast, Pick, Input, Confirm}`] and [`ext::notice::UI_CANCEL`], replying via
 /// [`ext::method::UI_REPLY`], and receiving [`Event::Ui`] placement commands for panes opened by
-/// actions it invoked. Intentionally omitted from [`CAPABILITIES`].
+/// actions it invoked. While no desktop app on the daemon's machine has a window open, it also
+/// carries out [`Request::Ui`] commands (`thurm new-tab` on that host shows there) and satisfies
+/// [`Request::CheckUi`]. Intentionally omitted from [`CAPABILITIES`].
 pub const CAP_REMOTE_EXT_UI: &str = "remote-ext-ui";
 
 /// Sent by a client (such as the web UI) that receives [`ext::notice::UI_WIDGETS_CHANGED`] and
@@ -447,8 +449,9 @@ pub const CAP_MOBILE: &str = "mobile";
 
 /// Sent by a remote-workspace tunnel that mirrors pane state, notifications, ports, and clipboard
 /// events for a remote daemon without owning or persisting layouts on that daemon. The daemon
-/// still delivers events to the client, while `CheckUi`, `Request::Ui`, `layout_ui`, and
-/// `ApplyLayout` ignore it.
+/// still delivers events to the client, while `ApplyLayout` ignores it, and `CheckUi`,
+/// `Request::Ui`, and `layout_ui` ignore it unless it is a trusted [`CAP_REMOTE_EXT_UI`] client
+/// and no desktop app on the daemon's machine has a window open.
 pub const CAP_PASSIVE_UI: &str = "passive-ui";
 
 /// The daemon accepts [`Request::SetUiWindow`] so a desktop client can report whether it
