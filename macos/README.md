@@ -115,7 +115,7 @@ needs the old restart, which restores layout and scrollback but not processes.
    keychain (back it up: `generate_keys --account thurm -x FILE`; losing it strands every
    installed copy). It also switches GitHub Pages to deploy from Actions.
 3. Provision a self-hosted macOS runner with labels `self-hosted`, `macOS`, `ARM64`, and
-   `knossos-mac`, and ensure `gh`, `python3`, and Xcode 26 or later (selected for the runner
+   `home-arm64`, and ensure `gh`, `python3`, and Xcode 26 or later (selected for the runner
    account) are installed. Verify the runner shows as online (or that the ephemeral runner
    launcher is active) under **Settings › Actions › Runners** before publishing.
 4. Optional variables: `SPARKLE_FEED_URL` (defaults to

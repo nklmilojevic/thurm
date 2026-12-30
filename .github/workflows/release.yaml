@@ -283,7 +283,7 @@ jobs:
       && needs.linux.result == 'success'
       && ((github.event_name == 'release' && !github.event.release.prerelease && needs.wait-ci.result == 'success')
         || (needs.plan.result == 'success' && needs.plan.outputs.build == 'true'))
-    runs-on: [self-hosted, macOS, ARM64, knossos-mac]
+    runs-on: [self-hosted, macOS, ARM64, home-arm64]
     # Apple's notary service sometimes takes over half an hour per submission (app and DMG).
     timeout-minutes: 180
     concurrency:
@@ -357,7 +357,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: release
+          key: release-${{ runner.environment }}
       # thurm-tailnet, the Tailscale helper bundled next to thurmd.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
