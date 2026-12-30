@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.42.2 - 2026-12-30
+
+This release fixes a bug that hid panes on a host used only from a remote desktop app. Pane commands now reach that remote app.
+
+### Fixes
+
+- The commands `new-tab`, `split`, and `launch` now show panes in the remote desktop app when no Thurm window is open on the host. Before, the pane stayed hidden until the remote app connected again.
+
 ## v0.42.1 - 2026-12-30
 
 This release fixes a bug where the `thurm` command started the wrong Thurm app. The CLI now starts only the app that contains it.
