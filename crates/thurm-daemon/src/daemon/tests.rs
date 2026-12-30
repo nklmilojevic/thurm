@@ -10481,8 +10481,8 @@ fn cli_ui_commands_reach_a_trusted_remote_app_only_while_no_local_window_is_open
     assert_eq!(ui_cmds(&local_rx), Vec::new());
     assert_eq!(ui_cmds(&anon_rx), Vec::new());
 
-    // Two remote apps share the host's saved layout: one carries a command out. The one that
-    // connected last, until one of them is used.
+    // Several remote apps share the host's saved layout, and nothing says which one should
+    // change it: with a second one connected, no window carries the command out.
     let (second, second_rx) = daemon.add_client();
     *second.principal.lock() = Some(thurm_proto::Principal {
         kind: thurm_proto::PrincipalKind::Iroh,
@@ -10490,65 +10490,25 @@ fn cli_ui_commands_reach_a_trusted_remote_app_only_while_no_local_window_is_open
         ..Default::default()
     });
     daemon.dispatch(&second, remote_hello()).unwrap();
-    let send = |cmd: &thurm_proto::UiCommand| daemon.dispatch(&cli, Request::Ui(cmd.clone()));
-    let input = |from: &Arc<Client>| {
-        daemon
-            .dispatch(
-                from,
-                Request::Input {
-                    pane,
-                    data: b"x".to_vec(),
-                },
-            )
-            .unwrap();
-    };
-    send(&open).unwrap();
-    send(&title).unwrap();
-    assert_eq!(ui_cmds(&second_rx), vec![open.clone(), title.clone()]);
-    assert_eq!(ui_cmds(&remote_rx), Vec::new());
-    input(&remote);
-    send(&open).unwrap();
-    send(&title).unwrap();
-    assert_eq!(ui_cmds(&remote_rx), vec![open.clone(), title.clone()]);
-    assert_eq!(ui_cmds(&second_rx), Vec::new());
-
-    // Input in a local window that then closes leaves the remote apps' order as it was.
-    daemon
-        .dispatch(&local, Request::SetUiWindow { open: true })
-        .unwrap();
-    input(&local);
-    daemon
-        .dispatch(&local, Request::SetUiWindow { open: false })
-        .unwrap();
-    let _ = ui_cmds(&local_rx);
-    send(&title).unwrap();
-    assert_eq!(ui_cmds(&remote_rx), vec![title.clone()]);
-    assert_eq!(ui_cmds(&second_rx), Vec::new());
-
-    // A layout command goes to the app showing the pane it changes, before the one used last.
-    let zoom = thurm_proto::UiCommand::Zoom {
-        pane,
-        zoom: Some(true),
-    };
-    daemon
-        .dispatch(&second, Request::Subscribe { pane })
-        .unwrap();
-    send(&zoom).unwrap();
-    assert_eq!(ui_cmds(&second_rx), vec![zoom.clone()]);
-    assert_eq!(ui_cmds(&remote_rx), Vec::new());
-
-    // An app too old for a layout command is passed over, also when it was used last and shows
-    // the pane; commands it does carry out still go to it.
-    second.ui_layout.store(false, Ordering::Relaxed);
-    input(&second);
-    send(&zoom).unwrap();
-    send(&title).unwrap();
-    assert_eq!(ui_cmds(&remote_rx), vec![zoom.clone()]);
-    assert_eq!(ui_cmds(&second_rx), vec![title]);
-    remote.ui_layout.store(false, Ordering::Relaxed);
-    assert_eq!(send(&zoom).unwrap_err(), thurm_proto::UI_TOO_OLD);
+    for cmd in [&open, &title] {
+        assert_eq!(
+            daemon
+                .dispatch(&cli, Request::Ui(cmd.clone()))
+                .unwrap_err(),
+            thurm_proto::LAYOUT_NO_WINDOW
+        );
+    }
+    assert_eq!(
+        daemon.dispatch(&cli, Request::CheckUi).unwrap_err(),
+        thurm_proto::LAYOUT_NO_WINDOW
+    );
     assert_eq!(ui_cmds(&remote_rx), Vec::new());
     assert_eq!(ui_cmds(&second_rx), Vec::new());
+
+    // Back to one remote app: it shows them again.
+    daemon.remove_client(second.id);
+    daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
+    assert_eq!(ui_cmds(&remote_rx), vec![open]);
 
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
