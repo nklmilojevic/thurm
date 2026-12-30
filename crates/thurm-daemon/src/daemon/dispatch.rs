@@ -1282,6 +1282,9 @@ impl Daemon {
                 if att != 0 && att != client.id {
                     return Err("pane input belongs to an attached terminal".into());
                 }
+                if client.ui.load(Ordering::Relaxed) {
+                    self.last_typing_ui.store(client.id, Ordering::Relaxed);
+                }
                 let active_size = client.active_size.load(Ordering::Relaxed);
                 if (active_size && p.size_owner.load(Ordering::Acquire) != client.id)
                     || p.suspended_flag.load(Ordering::Acquire)
