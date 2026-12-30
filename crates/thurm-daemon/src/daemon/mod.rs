@@ -1340,6 +1340,9 @@ pub struct Client {
     /// Trusted remote desktop UI opted into remote extension actions and UI prompts
     /// ([`thurm_proto::CAP_REMOTE_EXT_UI`]).
     pub remote_ext_ui: AtomicBool,
+    /// When this remote desktop app last sent pane input, on the daemon's `remote_ui_uses`
+    /// clock (0: never): among several, the one the user is at.
+    pub(super) remote_ui_used: AtomicU64,
     /// Trusted client opted into declarative widget action invocations and live widget notices
     /// ([`thurm_proto::CAP_WIDGET_ACTIONS`]).
     pub widget_actions: AtomicBool,
@@ -1502,6 +1505,7 @@ impl Client {
             verified_local_app: AtomicBool::new(false),
             ext_forwards: AtomicBool::new(false),
             remote_ext_ui: AtomicBool::new(false),
+            remote_ui_used: AtomicU64::new(0),
             widget_actions: AtomicBool::new(false),
             mobile_ext_ui: AtomicBool::new(false),
             mobile_ext_forwards: AtomicBool::new(false),
@@ -4429,6 +4433,8 @@ pub struct Daemon {
     host_book_sync_lock: Mutex<()>,
     pub(super) next_pane: AtomicU64,
     pub(super) next_client: AtomicU64,
+    /// Orders pane input across remote desktop apps ([`Client::remote_ui_used`]).
+    pub(super) remote_ui_uses: AtomicU64,
     pub(super) next_layout: AtomicU64,
     pending_layouts: Mutex<HashMap<u64, layouts::PendingLayout>>,
     pub(super) git_tx: crossbeam_channel::Sender<(PaneId, String)>,
@@ -4970,6 +4976,7 @@ impl Daemon {
             host_book_sync_lock: Mutex::new(()),
             next_pane: AtomicU64::new(1),
             next_client: AtomicU64::new(1),
+            remote_ui_uses: AtomicU64::new(0),
             next_layout: AtomicU64::new(1),
             pending_layouts: Mutex::new(HashMap::new()),
             git_tx: git_channel.0,
@@ -5920,21 +5927,16 @@ impl Daemon {
     }
 
     pub(super) fn has_ui_clients(&self) -> bool {
-        !self.ui_command_clients().is_empty()
+        self.clients
+            .lock()
+            .values()
+            .any(|c| c.is_layout_ui() || c.is_remote_command_ui())
     }
 
-    /// The desktop UIs that carry out UI commands: the apps on this machine with a window open.
-    /// With none, the trusted remote desktop apps showing this host, so a pane the CLI opens on a
-    /// host used from another machine is shown there. An app here always comes first: a remote
-    /// one never takes its commands.
-    ///
-    /// Every such remote app gets the command, as every local window does: the daemon cannot
-    /// tell which one shows the panes it names or supports it, and they settle on one result
-    /// through the host's versioned layout.
-    pub(super) fn ui_command_clients(&self) -> Vec<Arc<Client>> {
-        Self::ui_command_clients_of(self.clients.lock().values())
-    }
-
+    /// The desktop UIs that carry out a UI command: the apps on this machine with a window open.
+    /// With none, one trusted remote desktop app showing this host ([`Self::pick_remote_ui`]),
+    /// so a pane the CLI opens on a host used from another machine is shown there. An app here
+    /// always comes first: a remote one never takes its commands.
     fn ui_command_clients_of<'a>(
         clients: impl Iterator<Item = &'a Arc<Client>> + Clone,
     ) -> Vec<Arc<Client>> {
@@ -5946,10 +5948,22 @@ impl Daemon {
         if !local.is_empty() {
             return local;
         }
-        clients
-            .filter(|c| c.is_remote_command_ui())
-            .cloned()
+        Self::pick_remote_ui(clients.filter(|c| c.is_remote_command_ui()), |_| false)
+            .into_iter()
             .collect()
+    }
+
+    /// The one of `remotes` that carries a command out. Remote apps share the host's saved
+    /// layout: one changes it and saves it, and the others take the result from that save.
+    /// It is one `preferred` if any, then the one that sent pane input last, then the one that
+    /// connected last.
+    fn pick_remote_ui<'a>(
+        remotes: impl Iterator<Item = &'a Arc<Client>>,
+        preferred: impl Fn(&Client) -> bool,
+    ) -> Option<Arc<Client>> {
+        remotes
+            .max_by_key(|c| (preferred(c), c.remote_ui_used.load(Ordering::Relaxed), c.id))
+            .cloned()
     }
 
     /// A [`thurm_proto::CAP_UI_LAYOUT`] command to one specific client, refusing if the client is
@@ -5973,7 +5987,32 @@ impl Daemon {
     /// when none does, or when an older one shows a pane it changes: that UI would leave the
     /// pane as it is.
     pub(super) fn layout_ui(&self, cmd: thurm_proto::UiCommand) -> Result<Response, String> {
-        let desktops = self.ui_command_clients();
+        let clients: Vec<Arc<Client>> = self.clients.lock().values().cloned().collect();
+        let desktops: Vec<Arc<Client>> = clients
+            .iter()
+            .filter(|c| c.is_layout_ui())
+            .cloned()
+            .collect();
+        if desktops.is_empty() {
+            // No window here: one remote app that can carry it out, first one that shows every
+            // pane it changes (an app with their workspace hidden may leave them as they are).
+            let panes = cmd.layout_panes();
+            let shows = |c: &Client| {
+                panes.iter().all(|p| {
+                    self.pane(*p)
+                        .is_some_and(|p| p.state.lock().subscribers.contains_key(&c.id))
+                })
+            };
+            let remote = Self::pick_remote_ui(
+                clients
+                    .iter()
+                    .filter(|c| c.is_remote_command_ui() && c.supports_layout_cmd(&cmd)),
+                shows,
+            )
+            .ok_or(thurm_proto::UI_TOO_OLD)?;
+            remote.send(ServerMessage::Event(Event::Ui(cmd)));
+            return Ok(Response::Ok);
+        }
         let (capable, older): (Vec<_>, Vec<_>) = desktops
             .into_iter()
             .partition(|c| c.supports_layout_cmd(&cmd));
