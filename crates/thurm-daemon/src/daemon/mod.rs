@@ -5974,7 +5974,15 @@ impl Daemon {
     /// when none does, or when an older one shows a pane it changes: that UI would leave the
     /// pane as it is.
     pub(super) fn layout_ui(&self, cmd: thurm_proto::UiCommand) -> Result<Response, String> {
-        let desktops = self.ui_command_clients();
+        self.layout_ui_to(self.ui_command_clients(), cmd)
+    }
+
+    /// [`Self::layout_ui`] for `desktops`, the [`Self::ui_command_clients`] the caller found.
+    pub(super) fn layout_ui_to(
+        &self,
+        desktops: Vec<Arc<Client>>,
+        cmd: thurm_proto::UiCommand,
+    ) -> Result<Response, String> {
         let (capable, older): (Vec<_>, Vec<_>) = desktops
             .into_iter()
             .partition(|c| c.supports_layout_cmd(&cmd));
