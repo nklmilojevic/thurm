@@ -99,7 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || needs.plan.outputs.sha }}
+          ref: ${{ github.event_name == 'release' && github.sha || needs.plan.outputs.sha }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.101.0
@@ -157,7 +157,7 @@ jobs:
             xz-utils zstd file python3 musl-tools
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || needs.plan.outputs.sha }}
+          ref: ${{ github.event_name == 'release' && github.sha || needs.plan.outputs.sha }}
           fetch-depth: 0 # the build number is the commit count
       - name: Build id
         id: meta
@@ -236,16 +236,56 @@ jobs:
           path: ${{ runner.temp }}/linux/*
           retention-days: 3
 
+  wait-ci:
+    name: Wait for CI
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the CI runs of main
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Wait for main CI
+        run: |
+          set -euo pipefail
+          # Only a commit that passed CI on main is released (like tip builds). vesnik pushes
+          # the bump commit and publishes the release seconds later, so CI may still be running.
+          SHA="$(git rev-parse HEAD)"
+          RUN=""
+          for _ in $(seq 1 30); do
+            RUN="$(gh run list --repo "$REPO" --workflow CI --commit "$SHA" --branch main --event push \
+              --limit 1 --json databaseId -q '.[0].databaseId // empty')"
+            [[ -n "$RUN" ]] && break
+            sleep 10
+          done
+          [[ -n "$RUN" ]] || { echo "::error::No CI run for ${SHA:0:7} on main after 5 minutes; $TAG was not built."; exit 1; }
+          # gh exits non-zero when the run fails; the conclusion below says why.
+          gh run watch "$RUN" --repo "$REPO" --exit-status --interval 30 >/dev/null 2>&1 || true
+          CONCLUSION="$(gh run view "$RUN" --repo "$REPO" --json conclusion -q .conclusion)"
+          if [[ "$CONCLUSION" != success ]]; then
+            echo "::error::CI ended with '${CONCLUSION:-no result}' on ${SHA:0:7}; $TAG was not built."
+            exit 1
+          fi
+
   build:
     name: Build (${{ github.event_name == 'release' && github.event.release.tag_name || 'tip' }})
-    needs: [plan, web, linux]
+    needs: [plan, web, linux, wait-ci]
     if: >-
       always()
       && needs.web.result == 'success'
       && needs.linux.result == 'success'
-      && ((github.event_name == 'release' && !github.event.release.prerelease)
+      && ((github.event_name == 'release' && !github.event.release.prerelease && needs.wait-ci.result == 'success')
         || (needs.plan.result == 'success' && needs.plan.outputs.build == 'true'))
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, ARM64, home-arm64]
+    # Holds the signing secrets. Only main (tip) and v* tags (releases) may use it.
+    environment: release
     # Apple's notary service sometimes takes over half an hour per submission (app and DMG).
     timeout-minutes: 180
     concurrency:
@@ -262,7 +302,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || needs.plan.outputs.sha }}
+          ref: ${{ github.event_name == 'release' && github.sha || needs.plan.outputs.sha }}
           fetch-depth: 0 # the build number is the commit count
 
       - name: Channel and version
@@ -281,24 +321,6 @@ jobs:
             TAG="${{ github.event.release.tag_name }}"
             if [[ "$TAG" != "v$VERSION" ]]; then
               echo "::error::Tag $TAG does not match the workspace version $VERSION in Cargo.toml. Bump it, merge, then tag v$VERSION."
-              exit 1
-            fi
-            # Only a commit that passed CI on main is released (like tip builds). vesnik pushes
-            # the bump commit and publishes the release seconds later, so CI may still be running.
-            SHA="$(git rev-parse HEAD)"
-            RUN=""
-            for _ in $(seq 1 30); do
-              RUN="$(gh run list --repo "$REPO" --workflow CI --commit "$SHA" --branch main --event push \
-                --limit 1 --json databaseId -q '.[0].databaseId // empty')"
-              [[ -n "$RUN" ]] && break
-              sleep 10
-            done
-            [[ -n "$RUN" ]] || { echo "::error::No CI run for ${SHA:0:7} on main after 5 minutes; $TAG was not built."; exit 1; }
-            # gh exits non-zero when the run fails; the conclusion below says why.
-            gh run watch "$RUN" --repo "$REPO" --exit-status --interval 30 >/dev/null 2>&1 || true
-            CONCLUSION="$(gh run view "$RUN" --repo "$REPO" --json conclusion -q .conclusion)"
-            if [[ "$CONCLUSION" != success ]]; then
-              echo "::error::CI ended with '${CONCLUSION:-no result}' on ${SHA:0:7}; $TAG was not built."
               exit 1
             fi
             CHANNEL=release
@@ -337,7 +359,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: release
+          key: release-${{ runner.environment }}
       # thurm-tailnet, the Tailscale helper bundled next to thurmd.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

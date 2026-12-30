@@ -1,4 +1,6 @@
-# The self-hosted runner's label (container jobs only; never pull requests).
+# The self-hosted runners' labels. home-x64 runs container jobs only, never pull requests.
+# home-arm64 runs macOS jobs in a clean VM per job, never pull requests from forks.
 self-hosted-runner:
   labels:
     - home-x64
+    - home-arm64

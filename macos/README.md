@@ -109,12 +109,17 @@ needs the old restart, which restores layout and scrollback but not processes.
        --notary-issuer 'op://Private/Thurm Notary/issuer id'
    ```
 
-   This sets the repository secrets `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`,
+   This sets the `release` environment's secrets `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`,
    `NOTARY_API_KEY_P8`, `NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID` and `SPARKLE_PRIVATE_KEY`,
    and the variable `SPARKLE_PUBLIC_KEY`. It creates the Sparkle EdDSA key in your login
    keychain (back it up: `generate_keys --account thurm -x FILE`; losing it strands every
-   installed copy). It also switches GitHub Pages to deploy from Actions.
-3. Optional variables: `SPARKLE_FEED_URL` (defaults to
+   installed copy). Only `main` and `v*` tags may use the `release` environment, so a workflow
+   on any other branch cannot read the keys. It also switches GitHub Pages to deploy from Actions.
+3. Provision a self-hosted macOS runner with labels `self-hosted`, `macOS`, `ARM64`, and
+   `home-arm64`, and ensure `gh`, `python3`, and Xcode 26 or later (selected for the runner
+   account) are installed. Verify the runner shows as online (or that the ephemeral runner
+   launcher is active) under **Settings › Actions › Runners** before publishing.
+4. Optional variables: `SPARKLE_FEED_URL` (defaults to
    `https://<owner>.github.io/<repo>/appcast.xml`; pin it before renaming the repository.
    This repository sets it to `https://docs.thurm.rs/appcast.xml`) and `MACOS_SIGN_IDENTITY`.
 
