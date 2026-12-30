@@ -114,7 +114,11 @@ needs the old restart, which restores layout and scrollback but not processes.
    and the variable `SPARKLE_PUBLIC_KEY`. It creates the Sparkle EdDSA key in your login
    keychain (back it up: `generate_keys --account thurm -x FILE`; losing it strands every
    installed copy). It also switches GitHub Pages to deploy from Actions.
-3. Optional variables: `SPARKLE_FEED_URL` (defaults to
+3. Provision a self-hosted macOS runner with labels `self-hosted`, `macOS`, `ARM64`, and
+   `knossos-mac`, and ensure `gh`, `python3`, and Xcode 26 or later (selected for the runner
+   account) are installed. Verify the runner shows as online (or that the ephemeral runner
+   launcher is active) under **Settings › Actions › Runners** before publishing.
+4. Optional variables: `SPARKLE_FEED_URL` (defaults to
    `https://<owner>.github.io/<repo>/appcast.xml`; pin it before renaming the repository.
    This repository sets it to `https://docs.thurm.rs/appcast.xml`) and `MACOS_SIGN_IDENTITY`.
 

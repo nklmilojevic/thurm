@@ -118,8 +118,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   macos:
-    # The macOS Swift front end and test target build, on the same runner image as Release so
-    # Swift toolchain differences surface on PRs rather than when tagging a release.
+    # The macOS Swift front end and test target build. PRs run on GitHub-hosted macos-26, while
+    # main pushes use the same runner target as Release.
     name: macOS
     needs: changes
     if: needs.changes.outputs.macos == 'true'
