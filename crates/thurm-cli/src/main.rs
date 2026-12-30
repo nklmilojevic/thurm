@@ -3085,8 +3085,21 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Sends `cmd` to the app, starting the app when no window is open. The error is the daemon's
-/// last answer.
+/// The Mac app `exe` is installed in (`Thurm.app/Contents/Helpers/thurm`). `None` for a
+/// standalone CLI, as on a host that runs only the daemon.
+#[cfg(any(target_os = "macos", test))]
+fn enclosing_app(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let helpers = exe.parent()?;
+    let contents = helpers.parent()?;
+    let bundle = contents.parent()?;
+    (helpers.file_name()? == "Helpers"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then(|| bundle.to_path_buf())
+}
+
+/// Sends `cmd` to the app, starting the app this CLI is installed in when no window is open.
+/// The error is the daemon's last answer.
 fn ui(c: &Client, cmd: UiCommand) -> Result<(), String> {
     let mut last = match c.request(Request::Ui(cmd.clone())) {
         Ok(_) => return Ok(()),
@@ -3094,12 +3107,20 @@ fn ui(c: &Client, cmd: UiCommand) -> Result<(), String> {
         Err(ClientError::Daemon(e)) => e,
         Err(e) => e.to_string(),
     };
-    // No window is open: start the app.
+    // No window is open: start the app. Only the one this CLI belongs to, by path: by bundle
+    // identifier, macOS starts any copy it knows, and on a host that runs only the daemon that
+    // app would replace the daemon with its own.
     #[cfg(target_os = "macos")]
-    let launched = std::process::Command::new("open")
-        .args(["-b", "com.thurm.terminal"])
-        .status()
-        .is_ok_and(|s| s.success());
+    let launched = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|exe| enclosing_app(&exe))
+        .is_some_and(|app| {
+            std::process::Command::new("open")
+                .arg(app)
+                .status()
+                .is_ok_and(|s| s.success())
+        });
     #[cfg(not(target_os = "macos"))]
     let launched = false;
     // The app adopts panes it doesn't know as a background workspace: send the command again
@@ -3406,6 +3427,25 @@ pub(crate) fn key_bytes(k: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_cli_inside_the_app_names_an_app_to_start() {
+        let p = std::path::Path::new;
+        assert_eq!(
+            enclosing_app(p("/Applications/Thurm.app/Contents/Helpers/thurm")),
+            Some(p("/Applications/Thurm.app").to_path_buf())
+        );
+        // A host that runs only the daemon, a Nix profile, a build directory.
+        for standalone in [
+            "/Users/u/.local/share/thurm/bin/thurm",
+            "/nix/store/x-thurm/bin/thurm",
+            "/src/thurm/target/release/thurm",
+            "/Applications/Thurm.app/Contents/MacOS/thurm",
+            "/Helpers/thurm",
+        ] {
+            assert_eq!(enclosing_app(p(standalone)), None, "{standalone}");
+        }
+    }
 
     #[test]
     fn new_tab_accepts_a_source_pane() {
