@@ -1959,7 +1959,10 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Ui(mut cmd) => {
-                if !self.has_ui_clients() {
+                // Found once: an app that comes or goes meanwhile must not leave a command
+                // answered `Ok` with nobody to carry it out.
+                let desktops = self.ui_command_clients();
+                if desktops.is_empty() {
                     return Err("no Thurm window is open".into());
                 }
                 if matches!(cmd, thurm_proto::UiCommand::OpenLayout { .. }) {
@@ -1967,9 +1970,11 @@ impl Daemon {
                 }
                 validate_browser_ui_cmd(&mut cmd)?;
                 if cmd.needs_ui_layout() {
-                    return self.layout_ui(cmd);
+                    return self.layout_ui_to(desktops, cmd);
                 }
-                self.broadcast(Event::Ui(cmd), true);
+                for c in desktops {
+                    c.send(ServerMessage::Event(Event::Ui(cmd.clone())));
+                }
                 Ok(Response::Ok)
             }
             Request::ClipboardReply { pane, text } => {

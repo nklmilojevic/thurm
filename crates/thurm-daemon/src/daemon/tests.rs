@@ -10361,6 +10361,160 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
 }
 
 #[test]
+fn cli_ui_commands_reach_a_trusted_remote_app_only_while_no_local_window_is_open() {
+    let dir = std::env::temp_dir().join(format!("thurm-remote-cmd-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let remote_hello = || Request::Hello {
+        client: "Thurm.app".into(),
+        version: PROTOCOL_VERSION,
+        ui: true,
+        capabilities: vec![
+            thurm_proto::CAP_UI_LAYOUT.into(),
+            thurm_proto::CAP_PASSIVE_UI.into(),
+            thurm_proto::CAP_REMOTE_EXT_UI.into(),
+        ],
+    };
+    let ui_cmds = |rx: &ClientReceiver| {
+        let mut seen = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Event(Event::Ui(cmd)) = msg {
+                seen.push(cmd);
+            }
+        }
+        seen
+    };
+
+    // The app on another machine, over Iroh with an authenticated node.
+    let (remote, remote_rx) = daemon.add_client();
+    *remote.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Iroh,
+        node: Some("node".into()),
+        ..Default::default()
+    });
+    daemon.dispatch(&remote, remote_hello()).unwrap();
+    // The same claim from a peer with no authenticated node is not trusted with commands.
+    let (anon, anon_rx) = daemon.add_client();
+    *anon.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Iroh,
+        node: None,
+        ..Default::default()
+    });
+    daemon.dispatch(&anon, remote_hello()).unwrap();
+    let (cli, _cli_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &cli,
+            Request::Hello {
+                client: "thurm-cli".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: Vec::new(),
+            },
+        )
+        .unwrap();
+    let Response::PaneCreated { pane } = daemon
+        .dispatch(
+            &cli,
+            Request::CreatePane(CreatePane {
+                command: Some(vec!["cat".into()]),
+                hold: true,
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+
+    // `thurm new-tab --background` on a host used only from the remote app.
+    let open = thurm_proto::UiCommand::Open {
+        pane,
+        split: None,
+        target: None,
+        new_window: false,
+        percent: None,
+        background: true,
+    };
+    let title = thurm_proto::UiCommand::SetTabTitle {
+        pane,
+        title: Some("probe".into()),
+    };
+    daemon.dispatch(&cli, Request::CheckUi).unwrap();
+    daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
+    daemon.dispatch(&cli, Request::Ui(title.clone())).unwrap();
+    assert_eq!(ui_cmds(&remote_rx), vec![open.clone(), title.clone()]);
+    assert_eq!(ui_cmds(&anon_rx), Vec::new());
+
+    // An app on this machine with a window open takes the commands; the remote one gets none.
+    let (local, local_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &local,
+            Request::Hello {
+                client: "desktop-app".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_UI_LAYOUT.into(),
+                    thurm_proto::CAP_UI_WINDOW.into(),
+                ],
+            },
+        )
+        .unwrap();
+    daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
+    daemon.dispatch(&cli, Request::Ui(title.clone())).unwrap();
+    assert_eq!(ui_cmds(&local_rx), vec![open.clone(), title.clone()]);
+    assert_eq!(ui_cmds(&remote_rx), Vec::new());
+
+    // Its last window closed: the remote app shows them again.
+    daemon
+        .dispatch(&local, Request::SetUiWindow { open: false })
+        .unwrap();
+    daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
+    assert_eq!(ui_cmds(&remote_rx), vec![open.clone()]);
+    assert_eq!(ui_cmds(&local_rx), Vec::new());
+    assert_eq!(ui_cmds(&anon_rx), Vec::new());
+
+    // Several remote apps share the host's saved layout, and nothing says which one should
+    // change it: with a second one connected, no window carries the command out.
+    let (second, second_rx) = daemon.add_client();
+    *second.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Iroh,
+        node: Some("second".into()),
+        ..Default::default()
+    });
+    daemon.dispatch(&second, remote_hello()).unwrap();
+    for cmd in [&open, &title] {
+        assert_eq!(
+            daemon
+                .dispatch(&cli, Request::Ui(cmd.clone()))
+                .unwrap_err(),
+            thurm_proto::LAYOUT_NO_WINDOW
+        );
+    }
+    assert_eq!(
+        daemon.dispatch(&cli, Request::CheckUi).unwrap_err(),
+        thurm_proto::LAYOUT_NO_WINDOW
+    );
+    assert_eq!(ui_cmds(&remote_rx), Vec::new());
+    assert_eq!(ui_cmds(&second_rx), Vec::new());
+
+    // Back to one remote app: it shows them again.
+    daemon.remove_client(second.id);
+    daemon.dispatch(&cli, Request::Ui(open.clone())).unwrap();
+    assert_eq!(ui_cmds(&remote_rx), vec![open]);
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn versioned_layout_cas_and_self_echo_suppression() {
     let dir = std::env::temp_dir().join(format!("thurm-layout-cas-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -1603,6 +1603,14 @@ impl Client {
             && self.ui_window.load(Ordering::Relaxed)
     }
 
+    /// A trusted remote desktop app showing this host ([`thurm_proto::CAP_REMOTE_EXT_UI`]). It
+    /// carries out UI commands only while no app on this machine has a window open.
+    pub(super) fn is_remote_command_ui(&self) -> bool {
+        !self.is_share_or_pending()
+            && !self.gone.load(Ordering::Relaxed)
+            && self.remote_ext_ui.load(Ordering::Relaxed)
+    }
+
     pub fn total_queued_bytes(&self) -> usize {
         self.queued
             .load(Ordering::Relaxed)
@@ -5428,6 +5436,14 @@ impl Daemon {
             Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
         );
         let is_ui_cmd = matches!(event, Event::Ui(_));
+        let ui_cmd_clients: Vec<u64> = if is_ui_cmd && ui_only {
+            Self::ui_command_clients_of(clients.iter())
+                .iter()
+                .map(|c| c.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let pane_info = matches!(event, Event::PaneInfo(_));
         let closed_pane = match &event {
             Event::PaneClosed { pane } => Some(*pane),
@@ -5579,7 +5595,7 @@ impl Daemon {
                 self.client_receives_clipboard_copy(&c, verifies)
             } else if is_ui_cmd {
                 if ui_only {
-                    c.is_layout_ui()
+                    ui_cmd_clients.contains(&c.id)
                 } else {
                     c.ui.load(Ordering::Relaxed) && !mobile
                 }
@@ -5904,7 +5920,37 @@ impl Daemon {
     }
 
     pub(super) fn has_ui_clients(&self) -> bool {
-        self.clients.lock().values().any(|c| c.is_layout_ui())
+        !self.ui_command_clients().is_empty()
+    }
+
+    /// The desktop UIs that carry out UI commands: the apps on this machine with a window open.
+    /// With none, the trusted remote desktop app showing this host, so a pane the CLI opens on a
+    /// host used from another machine is shown there. An app here always comes first: a remote
+    /// one never takes its commands.
+    ///
+    /// Only a single remote app qualifies. Several share the host's saved layout, and nothing
+    /// here says which of them should change it for a command: with more than one connected,
+    /// there is no window to carry it out, as before.
+    pub(super) fn ui_command_clients(&self) -> Vec<Arc<Client>> {
+        Self::ui_command_clients_of(self.clients.lock().values())
+    }
+
+    fn ui_command_clients_of<'a>(
+        clients: impl Iterator<Item = &'a Arc<Client>> + Clone,
+    ) -> Vec<Arc<Client>> {
+        let local: Vec<_> = clients
+            .clone()
+            .filter(|c| c.is_layout_ui())
+            .cloned()
+            .collect();
+        if !local.is_empty() {
+            return local;
+        }
+        let mut remotes = clients.filter(|c| c.is_remote_command_ui());
+        match (remotes.next(), remotes.next()) {
+            (Some(only), None) => vec![Arc::clone(only)],
+            _ => Vec::new(),
+        }
     }
 
     /// A [`thurm_proto::CAP_UI_LAYOUT`] command to one specific client, refusing if the client is
@@ -5928,13 +5974,15 @@ impl Daemon {
     /// when none does, or when an older one shows a pane it changes: that UI would leave the
     /// pane as it is.
     pub(super) fn layout_ui(&self, cmd: thurm_proto::UiCommand) -> Result<Response, String> {
-        let desktops: Vec<Arc<Client>> = self
-            .clients
-            .lock()
-            .values()
-            .filter(|c| c.is_layout_ui())
-            .cloned()
-            .collect();
+        self.layout_ui_to(self.ui_command_clients(), cmd)
+    }
+
+    /// [`Self::layout_ui`] for `desktops`, the [`Self::ui_command_clients`] the caller found.
+    pub(super) fn layout_ui_to(
+        &self,
+        desktops: Vec<Arc<Client>>,
+        cmd: thurm_proto::UiCommand,
+    ) -> Result<Response, String> {
         let (capable, older): (Vec<_>, Vec<_>) = desktops
             .into_iter()
             .partition(|c| c.supports_layout_cmd(&cmd));
