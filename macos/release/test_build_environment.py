@@ -1,5 +1,6 @@
 """Exercise build.sh through the first Swift product without installing anything."""
 
+import hashlib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -74,28 +75,31 @@ class BuildEnvironmentTests(unittest.TestCase):
         for name in ("libthurm_ffi.a", "thurmd", "thurm", "thurm-nvim"):
             (out / name).touch()
 
-    def run_build(self, *args, skip_rust=False):
+    def run_build(self, *args, skip_rust=False, **env):
         return subprocess.run(
             ["/bin/bash", "-c", HARNESS, "build", *args], cwd=self.root,
             env={"HOME": str(self.root), "TMPDIR": str(self.root), "THURM_VERSION": "1",
                  "SWIFTPM_BUILD_DIR": ".build", "PATH": "/fake/bin:/usr/bin:/bin", "SDKROOT": "/fake/sdk",
                  "CC": "fake-cc", "CXX": "fake-cxx", LINKER: "fake-linker",
-                 "SKIP_RUST": "1" if skip_rust else ""},
+                 "SKIP_RUST": "1" if skip_rust else "", **env},
             capture_output=True, text=True,
         )
 
-    def build(self, *args, skip_rust=False):
-        result = self.run_build(*args, skip_rust=skip_rust)
+    def build(self, *args, **kwargs):
+        result = self.run_build(*args, **kwargs)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
         scratch = (self.root / "Thurm.path").read_text()
         self.assertEqual(scratch, (self.root / "query.path").read_text())
         return Path(scratch.strip())
 
+    def stage_env(self, stage):
+        lines = (self.root / f"{stage}.env").read_text().splitlines()
+        return dict(line.split("=", 1) for line in lines)
+
     def test_install_toolchain(self):
         self.build("--install")
         for stage in ("cargo", "go", "swift"):
-            lines = (self.root / f"{stage}.env").read_text().splitlines()
-            env = dict(line.split("=", 1) for line in lines)
+            env = self.stage_env(stage)
             with self.subTest(stage=stage):
                 if stage == "swift":
                     self.assertNotIn("SWIFTPM_BUILD_DIR", env)
@@ -104,6 +108,20 @@ class BuildEnvironmentTests(unittest.TestCase):
                 self.assertEqual(env["CXX"], "/usr/bin/clang++")
                 self.assertEqual(env[LINKER], "/usr/bin/clang")
                 self.assertEqual(env["PATH"].split(":")[0], "/usr/bin")
+
+    def test_only_cargo_appends_macos_minimum_to_native_flags(self):
+        minimum = "-mmacosx-version-min=14.0"
+        for flags in ({}, {"CFLAGS": "-O2 -DC", "CXXFLAGS": "-O3 -DCXX"}):
+            self.build(MACOSX_DEPLOYMENT_TARGET="27.3", **flags)
+            for stage in ("cargo", "go", "swift"):
+                env = self.stage_env(stage)
+                self.assertNotIn("MACOSX_DEPLOYMENT_TARGET", env)
+                for name in ("CFLAGS", "CXXFLAGS"):
+                    with self.subTest(flags=flags, stage=stage, name=name):
+                        expected = flags.get(name)
+                        if stage == "cargo":
+                            expected = f"{expected} {minimum}" if expected else minimum
+                        self.assertEqual(env.get(name), expected)
 
     def test_install_uses_fresh_scratch_and_cleans_up_on_failure(self):
         existing = self.macos / ".build/keep"
@@ -131,6 +149,17 @@ class BuildEnvironmentTests(unittest.TestCase):
         result = self.run_build(skip_rust=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"missing {self.stamp}", result.stderr)
+        self.assertIn("rebuild without SKIP_RUST", result.stderr)
+
+    def test_skip_rust_rejects_stamp_without_macos_minimum(self):
+        legacy = hashlib.sha256()
+        for path in (self.inputs[0], self.extra_header, *self.inputs[1:]):
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            legacy.update(f"{digest}  {path.relative_to(self.root)}\n".encode())
+        self.stamp.write_text(legacy.hexdigest() + "\n")
+        result = self.run_build(skip_rust=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("stale", result.stderr)
         self.assertIn("rebuild without SKIP_RUST", result.stderr)
 
     def test_skip_rust_rejects_changed_headers_and_shaders(self):
