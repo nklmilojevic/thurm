@@ -688,10 +688,7 @@ extension TerminalView {
         } else {
             return
         }
-        if markedText.length > 0 {
-            markedText.mutableString.setString("")
-            updateMarkedTextOverlay()
-        }
+        unmarkText()
         if keyTextAccumulator != nil {
             keyTextAccumulator?.append(text)
             return
@@ -725,19 +722,23 @@ extension TerminalView {
             markedText = NSMutableAttributedString(attributedString: s)
         } else if let s = string as? String {
             markedText = NSMutableAttributedString(string: s)
+        } else {
+            return
         }
+        markedSelection = containsMarkedRange(selectedRange) ? selectedRange : nil
         updateMarkedTextOverlay()
     }
 
     func unmarkText() {
         if markedText.length > 0 {
+            markedSelection = nil
             markedText.mutableString.setString("")
             updateMarkedTextOverlay()
         }
     }
 
     func selectedRange() -> NSRange {
-        NSRange(location: NSNotFound, length: 0)
+        markedSelection ?? NSRange(location: NSNotFound, length: 0)
     }
 
     func markedRange() -> NSRange {
@@ -748,8 +749,17 @@ extension TerminalView {
         markedText.length > 0
     }
 
+    // AppKit ranges address only the current preedit in UTF-16 units.
+    private func containsMarkedRange(_ range: NSRange) -> Bool {
+        let length = markedText.length
+        guard length > 0, range.location >= 0, range.location <= length else { return false }
+        return range.length >= 0 && range.length <= length - range.location
+    }
+
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        nil
+        guard containsMarkedRange(range) else { return nil }
+        actualRange?.pointee = range
+        return markedText.attributedSubstring(from: range)
     }
 
     func validAttributesForMarkedText() -> [NSAttributedString.Key] {
