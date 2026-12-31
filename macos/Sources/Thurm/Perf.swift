@@ -4,38 +4,64 @@ import QuartzCore
 
 private final class PerfAsyncSink: Sendable {
     struct AsyncWindowData: Sendable {
+        // Limit sample storage per pane if the main thread cannot drain the one-second window.
+        private static let limit = 4096
         var gpuMs: [Double] = []
+        var kernelMs: [Double] = []
         var submitToGpuDoneMs: [Double] = []
         var keyToPresentedMs: [Double] = []
+        var shown = 0
+        var unpresented = 0
+        var stale = 0
+
+        mutating func recordCompletion(gpu: Double?, kernel: Double?, submit: Double?) {
+            if let gpu, gpuMs.count < Self.limit { gpuMs.append(gpu) }
+            if let kernel, kernelMs.count < Self.limit { kernelMs.append(kernel) }
+            if let submit, submitToGpuDoneMs.count < Self.limit { submitToGpuDoneMs.append(submit) }
+        }
+
+        mutating func recordShown(_ samples: [Double]) {
+            shown += 1
+            keyToPresentedMs.append(contentsOf: samples.prefix(Self.limit - keyToPresentedMs.count))
+        }
     }
 
     private let data = OSAllocatedUnfairLock<[PaneKey: AsyncWindowData]>(initialState: [:])
 
-    func recordGPUCompletion(pane: PaneKey, gpuDurationMs: Double?, submitToDoneMs: Double) {
+    func recordCompletion(pane: PaneKey, buffer: MTLCommandBuffer, submitted: Double, completed: Double) {
+        func duration(_ start: Double, _ end: Double) -> Double? {
+            let ms = (end - start) * 1000
+            return start > 0 && ms.isFinite && ms > 0 ? ms : nil
+        }
+        let gpu = duration(buffer.gpuStartTime, buffer.gpuEndTime)
+        let kernel = duration(buffer.kernelStartTime, buffer.kernelEndTime)
+        let submit = duration(submitted, completed)
         data.withLock { map in
-            var entry = map[pane, default: AsyncWindowData()]
-            if let gpuDurationMs {
-                entry.gpuMs.append(gpuDurationMs)
-            }
-            entry.submitToGpuDoneMs.append(submitToDoneMs)
-            map[pane] = entry
+            map[pane, default: AsyncWindowData()].recordCompletion(gpu: gpu, kernel: kernel, submit: submit)
         }
     }
 
-    func recordPresentation(pane: PaneKey, keyToPresentedMs: [Double]) {
-        guard !keyToPresentedMs.isEmpty else { return }
-        data.withLock { map in
-            var entry = map[pane, default: AsyncWindowData()]
-            entry.keyToPresentedMs.append(contentsOf: keyToPresentedMs)
-            map[pane] = entry
+    func recordPresentation(pane: PaneKey, submitted: Double, presented: Double, keys: [Double]) {
+        // Metal reports zero for a drawable that was never shown, including dropped frames.
+        guard presented.isFinite, presented > 0 else {
+            data.withLock { $0[pane, default: AsyncWindowData()].unpresented += 1 }
+            return
         }
+        guard presented >= submitted else {
+            data.withLock { $0[pane, default: AsyncWindowData()].stale += 1 }
+            return
+        }
+        let samples: [Double] = keys.compactMap { key in
+            let ms = (presented - key) * 1000
+            return key <= submitted && ms.isFinite && ms >= 0 ? ms : nil
+        }
+        data.withLock { $0[pane, default: AsyncWindowData()].recordShown(samples) }
     }
 
     func drain() -> [PaneKey: AsyncWindowData] {
         data.withLock { map in
-            let out = map
-            map.removeAll(keepingCapacity: true)
-            return out
+            defer { map = [:] }
+            return map
         }
     }
 }
@@ -255,36 +281,20 @@ final class Perf {
 
     func attachHandlers(pane: PaneKey, generation: UInt64, renderStart: CFTimeInterval,
                         commands: MTLCommandBuffer, drawable: any CAMetalDrawable) {
-        var s = stats[pane, default: Stats()]
         var claimedKeys: [CFTimeInterval] = []
-        if generation != s.lastSubmittedGeneration {
-            if !s.pendingKeysForPresent.isEmpty {
-                claimedKeys = s.pendingKeysForPresent
-                s.pendingKeysForPresent.removeAll(keepingCapacity: true)
-            }
-            s.lastSubmittedGeneration = generation
-            stats[pane] = s
+        if generation != stats[pane, default: Stats()].lastSubmittedGeneration {
+            swap(&claimedKeys, &stats[pane, default: Stats()].pendingKeysForPresent)
+            stats[pane]?.lastSubmittedGeneration = generation
         }
         let sink = self.asyncSink
         let submitTime = nowProvider()
         let nowFn = self.nowProvider
         commands.addCompletedHandler { cb in
-            let doneTime = nowFn()
-            let gpuMs: Double? = (cb.gpuStartTime > 0 && cb.gpuEndTime > cb.gpuStartTime)
-                ? (cb.gpuEndTime - cb.gpuStartTime) * 1000
-                : nil
-            sink.recordGPUCompletion(pane: pane,
-                                     gpuDurationMs: gpuMs,
-                                     submitToDoneMs: max(0, (doneTime - submitTime) * 1000))
+            sink.recordCompletion(pane: pane, buffer: cb, submitted: submitTime, completed: nowFn())
         }
-        if !claimedKeys.isEmpty {
-            let keys = claimedKeys
-            drawable.addPresentedHandler { presented in
-                let fallbackTime = nowFn()
-                let presentedAt = presented.presentedTime > 0 ? presented.presentedTime : fallbackTime
-                let samples = keys.map { max(0, (presentedAt - $0) * 1000) }
-                sink.recordPresentation(pane: pane, keyToPresentedMs: samples)
-            }
+        drawable.addPresentedHandler { [claimedKeys] drawable in
+            sink.recordPresentation(pane: pane, submitted: submitTime,
+                                    presented: drawable.presentedTime, keys: claimedKeys)
         }
     }
 
@@ -348,9 +358,7 @@ final class Perf {
         allPanes.formUnion(asyncData.keys)
         for pane in allPanes.sorted(by: { $0.id < $1.id }) {
             let s = stats[pane] ?? Stats()
-            let a = asyncData[pane]
-            let hasAsync = a.map { !$0.gpuMs.isEmpty || !$0.submitToGpuDoneMs.isEmpty || !$0.keyToPresentedMs.isEmpty } ?? false
-            guard s.renders > 0 || s.skippedClean > 0 || hasAsync else { continue }
+            guard s.renders > 0 || s.skippedClean > 0 || asyncData[pane] != nil else { continue }
             snapshots.append((pane, WindowSnapshot(
                 ticks: s.ticks,
                 renders: s.renders,
@@ -414,13 +422,16 @@ final class Perf {
                 let n = Double(max(1, s.renders))
                 let kf = Perf.percentiles(s.keyFrameSamples)
                 let kp = Perf.percentiles(async.keyToPresentedMs)
-                let gpuSamples = !async.gpuMs.isEmpty ? async.gpuMs : async.submitToGpuDoneMs
-                let gpu = Perf.percentiles(gpuSamples)
+                func timing(_ name: String, _ samples: [Double]) -> String {
+                    let p = Perf.percentiles(samples)
+                    return String(format: "%@ p50 %.2f p95 %.2f p99 %.2f avg %.2f max %.2f ms (n=%d)",
+                                  name, p.p50, p.p95, p.p99, p.avg, p.max, samples.count)
+                }
                 let ka = Perf.percentiles(s.keyToArrivalSamples)
                 let ar = Perf.percentiles(s.arrivalToRenderSamples)
 
                 lines.append(String(
-                    format: "perf pane %llu: ticks %.0f/s (link %.2f ms) renders %.0f/s skipped %.0f/s new frames %.0f/s render avg %.2f ms (grid %.2f, draw %.2f) max %.2f ms | scroll events %.0f/s lines %.0f/s wheel sends %.0f/s | keys %.0f/s key->frame p50 %.1f p95 %.1f p99 %.1f avg %.1f max %.1f ms | key->presented p50 %.1f p95 %.1f p99 %.1f avg %.1f max %.1f ms (n=%d) | gpu p50 %.2f p95 %.2f avg %.2f max %.2f ms (n=%d) | frame gaps 1:%d 2:%d 3+:%d | daemon frames %.0f/s (renders with >1: %d) key->arrival p50 %.1f avg %.1f max %.1f, arrival->render p50 %.1f avg %.1f max %.1f ms",
+                    format: "perf pane %llu: ticks %.0f/s (link %.2f ms) renders %.0f/s skipped %.0f/s new frames %.0f/s render avg %.2f ms (grid %.2f, draw %.2f) max %.2f ms | scroll events %.0f/s lines %.0f/s wheel sends %.0f/s | keys %.0f/s key->frame p50 %.1f p95 %.1f p99 %.1f avg %.1f max %.1f ms | key->presented p50 %.1f p95 %.1f p99 %.1f avg %.1f max %.1f ms (n=%d) | presentation shown %d unpresented %d stale %d | %@ | %@ | %@ | frame gaps 1:%d 2:%d 3+:%d | daemon frames %.0f/s (renders with >1: %d) key->arrival p50 %.1f avg %.1f max %.1f, arrival->render p50 %.1f avg %.1f max %.1f ms",
                     pane.id,
                     Double(s.ticks) / safeSecs,
                     s.linkInterval * 1000,
@@ -437,7 +448,9 @@ final class Perf {
                     Double(s.keys) / safeSecs,
                     kf.p50, kf.p95, kf.p99, kf.avg, kf.max,
                     kp.p50, kp.p95, kp.p99, kp.avg, kp.max, async.keyToPresentedMs.count,
-                    gpu.p50, gpu.p95, gpu.avg, gpu.max, gpuSamples.count,
+                    async.shown, async.unpresented, async.stale,
+                    timing("gpu", async.gpuMs), timing("kernel", async.kernelMs),
+                    timing("submit->completion", async.submitToGpuDoneMs),
                     s.gaps[0], s.gaps[1], s.gaps[2],
                     Double(s.arrivals) / safeSecs,
                     s.multiArrivalRenders,

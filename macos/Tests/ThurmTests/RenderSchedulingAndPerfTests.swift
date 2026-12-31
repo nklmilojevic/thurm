@@ -1141,11 +1141,12 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
 
         nowLock.withLock { $0 = 100.008 }
         perf.attachHandlers(pane: pane, generation: 1, renderStart: 100.006, commands: cb, drawable: drawable)
+        nowLock.withLock { $0 = 100.011 }
         cb.present(drawable)
         cb.commit()
         cb.waitUntilCompleted()
 
-        nowLock.withLock { $0 = 100.009 }
+        nowLock.withLock { $0 = 100.015 }
         perf.rendered(pane: pane, start: 100.006, generation: 1)
         perf.skippedClean(pane: pane)
 
@@ -1156,8 +1157,72 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         let text = try String(contentsOf: logURL, encoding: .utf8)
         XCTAssertTrue(text.contains("perf pane 99:"), "expected perf line in \(text)")
         XCTAssertTrue(text.contains("skipped 1/s"), "expected skipped count in \(text)")
-        XCTAssertTrue(text.contains("key->presented"), "expected presentation timing in \(text)")
-        XCTAssertTrue(text.contains("n=2)"), "expected both overlapping keys attributed in \(text)")
+        let fields = text.components(separatedBy: " | ")
+        let key = try XCTUnwrap(fields.first { $0.hasPrefix("key->presented ") })
+        XCTAssertTrue(key.hasSuffix("(n=2)"), "expected both overlapping keys attributed in \(key)")
+        XCTAssertTrue(text.contains("submit->completion p50 3.00 "), text)
+        for (name, start, end) in [("gpu", cb.gpuStartTime, cb.gpuEndTime),
+                                   ("kernel", cb.kernelStartTime, cb.kernelEndTime)] {
+            let field = try XCTUnwrap(fields.first { $0.hasPrefix("\(name) p50 ") })
+            if start > 0, end > start {
+                let duration = String(format: "%.2f", (end - start) * 1000)
+                XCTAssertTrue(field.hasPrefix("\(name) p50 \(duration) "), field)
+                XCTAssertTrue(field.hasSuffix("(n=1)"), field)
+            } else {
+                XCTAssertTrue(field.hasSuffix("(n=0)"), field)
+            }
+        }
+    }
+
+    func testPerfRequiresRealPresentationTimestampsAcrossLogWindows() throws {
+        let ctx = try requireMetal()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("perf.log")
+        let clock = OSAllocatedUnfairLock(initialState: 100.0)
+        let perf = Perf(logPath: log.path, enabled: false) { clock.withLock { $0 } }
+        let pane = PaneKey.local(98)
+        let layer = SchedulingTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 64, height: 64)
+
+        func submit(_ generation: UInt64, time: Double) throws -> any CAMetalDrawable {
+            layer.simulatedPresentedTime = time
+            let drawable = try XCTUnwrap(layer.nextDrawable())
+            let commands = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+            perf.attachHandlers(pane: pane, generation: generation, renderStart: 100,
+                                commands: commands, drawable: drawable)
+            commands.commit()
+            commands.waitUntilCompleted()
+            return drawable
+        }
+
+        for (index, time) in [0, -1, Double.nan, .infinity, 99.9].enumerated() {
+            perf.key(pane: pane)
+            try submit(UInt64(index + 1), time: time).present()
+        }
+        perf.key(pane: pane)
+        clock.withLock { $0 = 100.004 }
+        perf.key(pane: pane)
+        clock.withLock { $0 = 100.008 }
+        try submit(6, time: 100.014).present()
+        let late = try submit(6, time: 100.024)
+        let absent = try submit(6, time: 0)
+        perf.flushNowForTesting()
+
+        // These draws have no pending keys or other activity in the new log window.
+        late.present()
+        absent.present()
+        perf.flushNowForTesting()
+        let lines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+            .filter { $0.hasPrefix("perf pane 98:") }
+        let first = try XCTUnwrap(lines.first)
+        let samples = first.components(separatedBy: " | ").first { $0.hasPrefix("key->presented ") }
+        XCTAssertEqual(samples, "key->presented p50 14.0 p95 14.0 p99 14.0 avg 12.0 max 14.0 ms (n=2)")
+        XCTAssertTrue(first.contains("presentation shown 1 unpresented 4 stale 1"), first)
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines.last?.contains("presentation shown 1 unpresented 1 stale 0") == true)
     }
 
     // MARK: - 9. CAMetalLayer displaySyncEnabled and frameArrived pacing
