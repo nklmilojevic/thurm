@@ -301,4 +301,33 @@ final class InputPathAndSessionIndexTests: XCTestCase {
         XCTAssertEqual(view.keyTextAccumulator ?? [], ["a"])
         XCTAssertNil(view.markedLabel)
     }
+
+    func testTerminalCompositionReportsTheActiveUTF16SelectionAndCommitsOnce() throws {
+        let view = TerminalView(pane: .local(202))
+        defer { view.detach() }
+        let none = NSRange(location: NSNotFound, length: 0)
+        var sent: [String] = []
+        view.plainInputSenderForTesting = { _, text in sent.append(text) }
+        let preedit = NSAttributedString(string: "🌸よみ", attributes: [.underlineStyle: 1])
+        let selection = NSRange(location: 2, length: 1)
+        view.setMarkedText(preedit, selectedRange: selection, replacementRange: none)
+        XCTAssertTrue(view.hasMarkedText())
+        XCTAssertEqual(view.markedLabel?.stringValue, preedit.string)
+        XCTAssertEqual(view.markedRange(), NSRange(location: 0, length: 4))
+        XCTAssertEqual(view.selectedRange(), selection)
+        var actual = none
+        let chosen = view.attributedSubstring(forProposedRange: selection, actualRange: &actual)
+        XCTAssertEqual(chosen?.string, "よ")
+        XCTAssertEqual(actual, selection)
+        XCTAssertTrue(sent.isEmpty)
+
+        let caret = NSRange(location: 2, length: 0)
+        view.setMarkedText("読み", selectedRange: caret, replacementRange: view.markedRange())
+        XCTAssertEqual(view.selectedRange(), caret)
+        view.insertText(NSAttributedString(string: "読み"), replacementRange: view.markedRange())
+        XCTAssertEqual(sent, ["読み"])
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertNil(view.markedLabel)
+        XCTAssertNil(view.attributedSubstring(forProposedRange: selection, actualRange: nil))
+    }
 }
