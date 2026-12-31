@@ -1,6 +1,8 @@
 //! Build the three ordered batches consumed by the terminal Metal pass.
 mod colors;
+mod echo;
 mod ffi;
+mod padding;
 mod selection;
 
 use crate::{
@@ -31,7 +33,7 @@ const NO_COLOR: u32 = 0xff00_0000;
 const INVERTIBLE: u32 = 1 << 8;
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Cell {
     ch: u32,
     fg: u32,
@@ -41,6 +43,10 @@ struct Cell {
     link: u16,
 }
 impl Cell {
+    fn is_selected(&self) -> bool {
+        self.has(SELECTED) && !self.has(SEARCH_MATCH | SEARCH_FOCUS)
+    }
+
     fn has(&self, flags: u16) -> bool {
         self.flags & flags != 0
     }
@@ -100,18 +106,21 @@ impl Atlas {
         span: u8,
         cell: Option<CellBox>,
     ) -> Option<GlyphEntry> {
-        let key = std::ptr::from_ref(font);
-        let id = if let Some((_, id)) = self.fonts.get(&key) {
-            *id
-        } else {
-            if self.fonts.len() >= 1024 {
-                self.fonts.clear()
-            }
-            self.next_id = self.next_id.checked_add(1)?;
-            self.fonts.insert(key, (font.retain(), self.next_id));
-            self.next_id
-        };
+        let id = self.font_id(font)?;
         self.cache.lookup(id, font, glyph, color, span, cell)
+    }
+
+    fn font_id(&mut self, font: &CTFont) -> Option<usize> {
+        let key = std::ptr::from_ref(font);
+        if let Some((_, id)) = self.fonts.get(&key) {
+            return Some(*id);
+        }
+        if self.fonts.len() >= 1024 {
+            self.fonts.clear();
+        }
+        self.next_id = self.next_id.checked_add(1)?;
+        self.fonts.insert(key, (font.retain(), self.next_id));
+        Some(self.next_id)
     }
 }
 
@@ -155,14 +164,28 @@ impl Rows {
             height: p.height,
             baseline: p.baseline,
         };
+        // The shaped row retains each face throughout the loop. Resolve
+        // its atlas ID once per contiguous run, including fallback runs.
+        let mut last_font = std::ptr::null();
+        let mut font_id = 0;
         for g in shaped {
             let Some(c) = cells.get(g.col) else { continue };
             if c.has(HIDDEN) {
                 continue;
             }
-            let Some(e) = self
-                .atlas
-                .lookup(&g.font, g.glyph, g.color, g.span, Some(fit))
+            let font = std::ptr::from_ref(&*g.font);
+            if font != last_font {
+                let Some(id) = self.atlas.font_id(&g.font) else {
+                    b.retry = true;
+                    continue;
+                };
+                last_font = font;
+                font_id = id;
+            }
+            let Some(e) =
+                self.atlas
+                    .cache
+                    .lookup(font_id, &g.font, g.glyph, g.color, g.span, Some(fit))
             else {
                 b.retry = true;
                 continue;
@@ -198,7 +221,7 @@ impl Batch {
         let mut run = None;
         for col in 0..=cells.len() {
             let color = cells.get(col).and_then(|c| {
-                self.has_selection |= c.has(SELECTED) && !c.has(SEARCH_MATCH | SEARCH_FOCUS);
+                self.has_selection |= c.is_selected();
                 colors.background(c)
             });
             if let Some((start, bg)) = run {
@@ -312,6 +335,55 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn contiguous_glyphs_and_returning_fonts_share_only_their_own_ids() {
+        use objc2_core_foundation::CFString;
+        use objc2_metal::MTLCreateSystemDefaultDevice;
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("Metal unavailable");
+            return;
+        };
+        // SAFETY: The names are live and null selects the identity transform.
+        let face =
+            |name| unsafe { CTFont::with_name(&CFString::from_str(name), 15., std::ptr::null()) };
+        let regular = face("Menlo-Regular");
+        let bold = face("Menlo-Bold");
+        let mut rows = Rows {
+            shaper: RowCache::new([&regular, &bold, &regular, &bold]),
+            atlas: Atlas {
+                cache: GlyphCache::new(&device, None).unwrap(),
+                fonts: HashMap::new(),
+                next_id: 0,
+            },
+            batch: Batch::default(),
+            batch_ready: false,
+        };
+        let cells = [0, 0, 1, 1, 0].map(|flags| Cell {
+            ch: 'M' as u32,
+            flags,
+            ..Cell::default()
+        });
+        let input: Vec<_> = cells
+            .iter()
+            .map(|c| shaping::Cell {
+                ch: c.ch,
+                flags: c.flags,
+                cluster: None,
+            })
+            .collect();
+        rows.build(&metrics(), &cells, &input, &[]).unwrap();
+        let glyphs = &rows.batch.glyphs;
+        assert_eq!(glyphs.len(), 5);
+        assert_eq!(glyphs[0].uv, glyphs[1].uv);
+        assert_ne!(glyphs[1].uv, glyphs[2].uv);
+        assert_eq!(glyphs[2].uv, glyphs[3].uv);
+        assert_eq!(glyphs[0].uv, glyphs[4].uv);
+        let old_id = rows.atlas.font_id(&regular).unwrap();
+        rows.atlas.fonts.clear();
+        assert!(rows.atlas.font_id(&regular).unwrap() > old_id);
+    }
 
     fn metrics() -> Params {
         Params {

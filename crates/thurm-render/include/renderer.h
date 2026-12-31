@@ -43,3 +43,7 @@ bool thurm_frame_wants(thurm_frame_schedule state, double now);
 #include "scroll.h"
 #include "invalidation.h"
 #include "overlays.h"
+#include "echo.h"
+#include "selection.h"
+#include "padding.h"
+#include "commands.h"

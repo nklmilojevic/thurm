@@ -34,3 +34,5 @@ pub mod scroll;
 pub mod invalidation;
 
 pub mod overlays;
+
+pub mod commands;

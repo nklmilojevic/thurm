@@ -25,3 +25,14 @@ typedef struct {
 // Borrow disjoint arrays of count initialized rows and updates for this call.
 bool thurm_plan_rows(thurm_row_changes changes, const thurm_cached_row *cached,
                      thurm_row_update *updates, size_t count);
+
+// Cache changes accumulate until a draw. Clusters refresh on each snapshot.
+typedef struct {
+    uint64_t dirty_rows, cluster_dirty;
+    intptr_t shift;
+    bool full_rebuild;
+} thurm_pending_rows;
+
+thurm_pending_rows thurm_accumulate_rows(uint64_t pending_dirty, intptr_t pending_shift,
+                                         bool pending_full, bool size_changed,
+                                         intptr_t shift, uint64_t dirty, size_t rows);

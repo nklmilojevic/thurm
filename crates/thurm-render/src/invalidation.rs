@@ -3,6 +3,88 @@
 use std::slice;
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingRows {
+    pub dirty_rows: u64,
+    pub cluster_dirty: u64,
+    pub shift: isize,
+    pub full_rebuild: bool,
+}
+
+fn low_bits(n: usize) -> u64 {
+    if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+}
+
+/// Move the old dirty mask into the new viewport and mark the exposed edge.
+/// Bit 63 represents *all* rows starting at index 63.
+fn shift_dirty(mask: u64, shift: isize, rows: usize) -> u64 {
+    if shift == 0 || rows == 0 {
+        return mask;
+    }
+    let distance = shift.unsigned_abs();
+    if distance >= rows {
+        return u64::MAX;
+    }
+    let kept = rows - distance;
+    if shift < 0 {
+        // Sign extension carries the old tail into every individual row
+        // that moved out of it. The exposed bottom always dirties the tail.
+        let moved = ((mask as i64) >> distance.min(63)) as u64;
+        return (moved | !low_bits(kept.min(63))) & low_bits(rows);
+    }
+    if distance >= 64 {
+        return u64::MAX;
+    }
+    // Discard rows pushed off screen before collapsing all surviving bits
+    // at or beyond the new tail to bit 63.
+    let src = mask & low_bits(kept);
+    let tail = u64::from(src >> (63 - distance) != 0) << 63;
+    (src << distance) | tail | low_bits(distance)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thurm_accumulate_rows(
+    pending_dirty: u64,
+    pending_shift: isize,
+    pending_full: bool,
+    size_changed: bool,
+    shift: isize,
+    dirty: u64,
+    rows: usize,
+) -> PendingRows {
+    // Clusters reflect the latest snapshot even when the cache must rebuild.
+    let cluster_dirty = if size_changed {
+        u64::MAX
+    } else {
+        shift_dirty(0, shift, rows) | dirty
+    };
+    let rebuild = PendingRows {
+        dirty_rows: u64::MAX,
+        cluster_dirty,
+        shift: 0,
+        full_rebuild: true,
+    };
+    if size_changed || pending_full {
+        return rebuild;
+    }
+    let Some(total) = pending_shift.checked_add(shift) else {
+        return rebuild;
+    };
+    if shift != 0
+        && ((pending_shift != 0 && (pending_shift > 0) != (shift > 0))
+            || total.unsigned_abs() >= rows)
+    {
+        return rebuild;
+    }
+    PendingRows {
+        dirty_rows: shift_dirty(pending_dirty, shift, rows) | dirty,
+        cluster_dirty,
+        shift: total,
+        full_rebuild: false,
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CachedRow {
     pub cursor_col: isize,
@@ -118,6 +200,87 @@ unsafe extern "C" fn thurm_plan_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_shift(mask: u64, shift: isize, rows: usize) -> u64 {
+        if shift == 0 || rows == 0 {
+            return mask;
+        }
+        if shift.unsigned_abs() >= rows {
+            return u64::MAX;
+        }
+        let mut out = 0;
+        for dest in 0..rows {
+            let src = (dest as isize - shift) as usize;
+            if src >= rows || mask & (1 << src.min(63)) != 0 {
+                out |= 1 << dest.min(63);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn shifted_masks_match_the_row_loop_near_the_shared_tail() {
+        for rows in [0, 1, 5, 62, 63, 64, 65, 66, 96, 129] {
+            for shift in -130..=130 {
+                for mask in (0..64)
+                    .map(|bit| 1 << bit)
+                    .chain([0, u64::MAX, 0x5555_aaaa_5555_aaaa])
+                {
+                    assert_eq!(
+                        shift_dirty(mask, shift, rows),
+                        reference_shift(mask, shift, rows),
+                        "rows={rows}, shift={shift}, mask={mask:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_rows_accumulate_but_clusters_track_each_snapshot() {
+        let mut dirty_rows = 0;
+        let mut total = 0;
+        for (shift, dirty) in [(-2, 4), (0, 2), (-1, 8), (-63, 32)] {
+            let next = thurm_accumulate_rows(dirty_rows, total, false, false, shift, dirty, 90);
+            dirty_rows = reference_shift(dirty_rows, shift, 90) | dirty;
+            total += shift;
+            assert_eq!(
+                next,
+                PendingRows {
+                    dirty_rows,
+                    shift: total,
+                    full_rebuild: false,
+                    cluster_dirty: reference_shift(0, shift, 90) | dirty,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn reversal_resize_overflow_and_full_scroll_rebuild_the_cache() {
+        for (previous, shift, pending_full, resize) in [
+            (-1, 1, false, false),
+            (2, 8, false, false),
+            (0, 0, false, true),
+            (0, -2, true, false),
+            (1, isize::MAX, false, false),
+            (-1, isize::MIN, false, false),
+            (0, isize::MIN, false, false),
+        ] {
+            let next = thurm_accumulate_rows(0, previous, pending_full, resize, shift, 4, 10);
+            assert!(next.full_rebuild);
+            assert_eq!(next.shift, 0);
+            assert_eq!(next.dirty_rows, u64::MAX);
+            assert_eq!(
+                next.cluster_dirty,
+                if resize {
+                    u64::MAX
+                } else {
+                    reference_shift(0, shift, 10) | 4
+                }
+            );
+        }
+    }
 
     fn clean() -> CachedRow {
         CachedRow {

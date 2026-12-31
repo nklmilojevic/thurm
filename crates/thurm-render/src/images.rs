@@ -144,5 +144,110 @@ pub fn downsample(
     Some(progress)
 }
 
+/// Metadata only. The host retains ownership of the cached and pending textures.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Resident {
+    pub key: isize,
+    pub bytes: isize,
+    pub last_used: f64,
+}
+
+/// Use the caller's output as sorting scratch while the image cache is locked.
+/// The output prefix contains the chosen keys, in eviction order.
+pub fn evictions(
+    adding: isize,
+    resident: &[Resident],
+    cap: isize,
+    now: f64,
+    keys: &mut [isize],
+) -> Option<usize> {
+    if adding < 0 || adding > cap || keys.len() < resident.len() {
+        return None;
+    }
+    let mut total = adding;
+    let mut protected = adding;
+    let mut eligible = 0;
+    for item in resident {
+        if item.bytes < 0 {
+            return None;
+        }
+        total = total.checked_add(item.bytes)?;
+        if item.last_used < now {
+            eligible += 1;
+        } else {
+            // Current, future, and unordered timestamps all stay resident.
+            protected = protected.checked_add(item.bytes)?;
+        }
+    }
+    if protected > cap {
+        return None;
+    }
+    if total <= cap {
+        return Some(0);
+    }
+    let indices = &mut keys[..eligible];
+    for (slot, (i, _)) in indices.iter_mut().zip(
+        resident
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.last_used < now),
+    ) {
+        *slot = i as isize;
+    }
+    // Filtering excluded NaN. Break ties by source position, including
+    // equal timestamps with different zero signs, as Swift's stable sort does.
+    indices.sort_unstable_by(|&a, &b| {
+        resident[a as usize]
+            .last_used
+            .partial_cmp(&resident[b as usize].last_used)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    for (i, slot) in indices.iter_mut().enumerate() {
+        let item = resident[*slot as usize];
+        *slot = item.key;
+        total -= item.bytes;
+        if total <= cap {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn thurm_render_image_evictions(
+    adding: isize,
+    resident: *const Resident,
+    count: usize,
+    cap: isize,
+    now: f64,
+    keys: *mut isize,
+) -> isize {
+    if count == 0 {
+        return if adding >= 0 && adding <= cap { 0 } else { -1 };
+    }
+    if count > 262_144
+        || resident.is_null()
+        || !resident.is_aligned()
+        || keys.is_null()
+        || !keys.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: Swift lends disjoint initialized arrays of count elements.
+    // The count cap bounds both slice sizes even on 32-bit targets.
+    unsafe {
+        evictions(
+            adding,
+            std::slice::from_raw_parts(resident, count),
+            cap,
+            now,
+            std::slice::from_raw_parts_mut(keys, count),
+        )
+    }
+    .map_or(-1, |n| n as isize)
+}
+
 #[cfg(test)]
 mod tests;

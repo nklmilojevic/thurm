@@ -52,20 +52,43 @@ only needs the packed buffer after the call. Local echo and mixed frames can
 use the staged path. A render thread can keep one spare batch containing
 at most 1,024 quad slots (64 KiB) across all three vectors. Clearing the
 cache drops that spare. Rust computes cursor strips, dim and bell layers.
-Swift still composes synthetic text, padding and semantic command badges.
+Rust scans ordinary and peek-row selections, builds edge and dominant
+padding quads, and positions command rails, badges and fold summaries.
+Swift supplies the dominant color, formats labels and emits synthetic text.
+Band selections and copy pulses still use Swift to collect spans. Rust
+applies sorted local echo edits to a private copy of one row. Swift removes
+the affected grapheme clusters using the returned mask.
 
 A busy three-buffer ring requests another frame. A cancelled acquisition must be finished with a null command buffer.
 Completion blocks capture only the shared slot flags.
 
-Swift retains image admission, invalidation and retry policy. Rust uploads
-textures and downsamples bands. Rust also determines when the renderer needs
-another frame. A draw consumes pending work and collects new requests. An
+Rust combines pending shifts and dirty masks between draws. Swift retains
+texture ownership, pinning, admission reservations and cache invalidation.
+Rust orders eviction candidates, protecting textures used in the current
+draw. It uploads textures, downsamples bands and determines when the
+renderer needs another frame. A draw consumes pending work and collects new requests. An
 immediate redraw takes priority over an allocation retry. Repeated failures
 back off from 250 ms to four seconds. A successful draw clears the backoff.
 Swift owns the display link and wake timer, supplies the monotonic clock and
 shader sources, and manages the window, transactions and input.
 The Apple build links the renderer through thurm-ffi. The existing thurm.h
 contract stays intact.
+
+## Reconnect a test pane on macOS
+
+Use an isolated daemon listening on a Unix socket in a private temporary
+directory under `$TMPDIR`. Have a pane print `THURM_LIVE_RENDER` and keep the process running
+with a stable screen. Set `THURM_RENDER_TEST_SOCKET` to that absolute socket
+path and `THURM_RENDER_TEST_PANE` to the pane ID. From macos, run
+
+```sh
+for mode in rust swift rust; do
+    THURM_RENDERER="$mode" swift test --filter RendererReconnectTests/testLivePane
+done
+```
+
+The three live frame hashes should match. This checks separate client
+connections to a surviving pane. It does not switch a running window in place.
 
 ## Release checks
 

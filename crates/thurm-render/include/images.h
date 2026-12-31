@@ -18,6 +18,17 @@ typedef struct {
 thurm_render_image_size thurm_render_image_target(size_t width, size_t height,
                                                    size_t max_dim, size_t max_bytes);
 
+typedef struct {
+    intptr_t key, bytes;
+    double last_used;
+} thurm_image_resident;
+
+/* Borrow disjoint initialized arrays of count entries. The returned prefix
+ * of keys is in eviction order. -1 rejects admission without evicting. */
+enum { THURM_IMAGE_EVICTION_LIMIT = 262144 };
+intptr_t thurm_render_image_evictions(intptr_t adding, const thurm_image_resident *resident,
+                                      size_t count, intptr_t cap, double now, intptr_t *keys);
+
 /* After cache admission only. Device is a borrowed MTLDevice. Returns a +1 MTLTexture
  * or NULL. A non-NULL source must point to exactly admitted_bytes of locked, tightly
  * packed RGBA8. NULL leaves the texture unpublished for incremental downsampling. */

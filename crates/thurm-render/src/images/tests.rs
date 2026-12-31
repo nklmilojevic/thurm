@@ -127,3 +127,58 @@ fn invalid_or_insufficient_inputs_never_upload() {
         None
     );
 }
+
+#[test]
+fn eviction_respects_draw_time_and_preserves_equal_age_order() {
+    let item = |key, last_used| Resident {
+        key,
+        bytes: 40,
+        last_used,
+    };
+    let resident = [
+        item(9, 0.),
+        item(1, -0.),
+        item(3, -1.),
+        item(4, 10.),
+        item(5, 11.),
+        item(6, f64::NAN),
+    ];
+    let mut keys = [-1; 6];
+    assert_eq!(evictions(20, &resident, 260, 10., &mut keys), Some(0));
+    assert_eq!(evictions(20, &resident, 139, 10., &mut keys), None);
+    assert_eq!(keys, [-1; 6]);
+    // SAFETY: Both arrays have six entries and independent storage.
+    let count = unsafe {
+        thurm_render_image_evictions(
+            20,
+            resident.as_ptr(),
+            resident.len(),
+            140,
+            10.,
+            keys.as_mut_ptr(),
+        )
+    };
+    assert_eq!(count, 3);
+    assert_eq!(&keys[..3], &[3, 9, 1]);
+    assert_eq!(evictions(20, &resident, 180, 10., &mut keys), Some(2));
+    assert_eq!(&keys[..2], &[3, 9]);
+}
+
+#[test]
+fn eviction_rejects_overflow_and_invalid_inputs() {
+    let mut keys = [-1];
+    let item = |bytes| Resident {
+        key: 1,
+        bytes,
+        last_used: 5.,
+    };
+    assert_eq!(
+        evictions(1, &[item(isize::MAX)], isize::MAX, 10., &mut keys),
+        None
+    );
+    assert_eq!(evictions(1, &[item(-1)], 100, 10., &mut keys), None);
+    assert_eq!(evictions(-1, &[], 100, 10., &mut keys), None);
+    assert_eq!(evictions(100, &[item(1)], 100, 10., &mut []), None);
+    assert_eq!(keys, [-1]);
+    assert_eq!(evictions(100, &[], 100, 10., &mut []), Some(0));
+}

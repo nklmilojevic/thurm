@@ -238,6 +238,9 @@ final class SharedRendererHardeningTests: XCTestCase {
         }
         XCTAssertEqual(cache.residentBytes, 3072)
 
+        // The three preceding draws can occupy every in-flight buffer.
+        // Finish them before testing eviction on the fourth upload.
+        ctx.waitForGPU()
         // At t=10.6 draw image 4 alone: evicts least-recently-used image 1 (t=10.0).
         now = 10.6
         renderer.snapshot.setImages([makePlacement(image: 4)])

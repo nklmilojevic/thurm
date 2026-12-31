@@ -1206,7 +1206,19 @@ final class GridSnapshot: MacOSMainActor {
         return out
     }
 
-    private func recordPendingRowChanges(sizeChanged: Bool, shift: Int, dirtyRows: UInt64, rows: Int) {
+    /// Accumulate cache invalidations until draw and return this snapshot's cluster mask.
+    @discardableResult
+    private func recordPendingRowChanges(sizeChanged: Bool, shift: Int, dirtyRows: UInt64, rows: Int) -> UInt64 {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let changes = thurm_accumulate_rows(pendingDirtyRows, pendingShift, pendingFullRebuild,
+                                                sizeChanged, shift, dirtyRows, rows)
+            pendingDirtyRows = changes.dirty_rows
+            pendingShift = changes.shift
+            pendingFullRebuild = changes.full_rebuild
+            return changes.cluster_dirty
+        }
+        #endif
         if sizeChanged {
             pendingFullRebuild = true
             pendingShift = 0
@@ -1224,6 +1236,7 @@ final class GridSnapshot: MacOSMainActor {
         } else if !pendingFullRebuild {
             pendingDirtyRows |= dirtyRows
         }
+        return sizeChanged ? UInt64.max : Self.shiftDirty(0, shift: shift, rows: rows) | dirtyRows
     }
 
     /// Pulls the latest grid. Returns true when anything changed.
@@ -1282,10 +1295,8 @@ final class GridSnapshot: MacOSMainActor {
                 return src >= 0 && src < rows ? old[src] : [:]
             }
         }
-        let dirty: UInt64 = sizeChanged ? UInt64.max
-            : (newInfo.shift != 0
-                ? Self.shiftDirty(0, shift: Int(newInfo.shift), rows: rows) | newInfo.dirty_rows
-                : newInfo.dirty_rows)
+        let dirty = recordPendingRowChanges(sizeChanged: sizeChanged, shift: Int(newInfo.shift),
+                                            dirtyRows: newInfo.dirty_rows, rows: rows)
         func isDirty(_ r: Int) -> Bool { dirty & (UInt64(1) << UInt64(min(r, 63))) != 0 }
         if dirty != 0 {
             for r in 0..<rows where isDirty(r) { rowClusters[r] = [:] }
@@ -1341,9 +1352,6 @@ final class GridSnapshot: MacOSMainActor {
         } else {
             images.removeAll()
         }
-
-        recordPendingRowChanges(sizeChanged: sizeChanged, shift: Int(newInfo.shift),
-                                dirtyRows: newInfo.dirty_rows, rows: rows)
 
         info = newInfo
         valid = true
@@ -1803,6 +1811,12 @@ struct RenderParams: MacOSMainActor {
     var cursorTrailUniforms: CursorShaderUniforms? = nil
 }
 
+#if THURM_RUST_RENDERER
+private extension thurm_command_shape {
+    nonisolated var rect: SIMD4<Float> { SIMD4(x, y, w, h) }
+}
+#endif
+
 /// Pure, platform-agnostic geometry & layout helpers for non-invasive command block rendering.
 /// Grid cell origins (`padX + col * fcw`) are never altered; gutter rails live inside left padding
 /// (or the leftmost 2-2.5px edge when `padX` is narrow) and right-aligned duration/exit pills
@@ -1829,6 +1843,12 @@ enum CommandBlockRenderLayout {
     }
 
     nonisolated static func gutterGeometry(padX: Int, cellWidth: Float, viewportWidth: Int) -> GutterGeometry {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let gutter = thurm_command_gutter_layout(Float(padX), Float(viewportWidth))
+            return GutterGeometry(railX: gutter.x, railWidth: gutter.width)
+        }
+        #endif
         let vw = max(0, Float(viewportWidth))
         let px = Float(padX)
         let railW: Float = padX >= 8 ? 2.5 : 2.0
@@ -1844,6 +1864,25 @@ enum CommandBlockRenderLayout {
         let rx1 = max(rx0, min(vw, rawRailX + railW))
 
         return GutterGeometry(railX: rx0, railWidth: rx1 - rx0)
+    }
+
+    nonisolated static func railPlacement(
+        gutter: GutterGeometry, rows: ClosedRange<Int>, top: Float, bottom: Float,
+        scrollY: Float, cellHeight: Float
+    ) -> (rect: SIMD4<Float>, radius: Float)? {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let bounds = thurm_command_gutter(x: gutter.railX, width: gutter.railWidth)
+            let rail = thurm_command_rail(bounds, top, bottom, scrollY, cellHeight, rows.lowerBound, rows.upperBound)
+            return rail.h > 0 ? (rail.rect, rail.radius) : nil
+        }
+        #endif
+        let rawTop = top + scrollY + Float(rows.lowerBound) * cellHeight + 1.0
+        let rawBot = top + scrollY + Float(rows.upperBound + 1) * cellHeight - 1.0
+        let y = max(top, rawTop)
+        let height = min(bottom, rawBot) - y
+        guard height > 0 else { return nil }
+        return (SIMD4(gutter.railX, y, gutter.railWidth, height), min(gutter.railWidth * 0.5, height * 0.5))
     }
 
     nonisolated static func shouldShowGutter(
@@ -1944,6 +1983,15 @@ enum CommandBlockRenderLayout {
               cellWidth > 0, cellHeight > 0, viewportWidth > 0 else {
             return nil
         }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let grid = thurm_command_grid(pad_x: padX, pad_y: padY, cell_w: cellWidth, cell_h: cellHeight,
+                                          scroll_y: scrollY, anchor_y: anchorY, width: viewportWidth, cols: cols)
+            let badge = thurm_command_badge(grid, promptRow, labelScalarCount, occupiedEndCol)
+            guard badge.w > 0 else { return nil }
+            return PillPlacement(rect: badge.rect, textX: badge.text_x, cornerRadius: badge.radius)
+        }
+        #endif
         let horizPad = max(4.0, (cellWidth * 0.55).rounded())
         let rightMargin = max(2.0, (cellWidth * 0.4).rounded())
         let pillW = Float(labelScalarCount) * cellWidth + horizPad * 2.0
@@ -1999,6 +2047,19 @@ enum CommandBlockRenderLayout {
               cellWidth > 0, cellHeight > 0, viewportWidth > 0 else {
             return nil
         }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let grid = thurm_command_grid(pad_x: padX, pad_y: padY, cell_w: cellWidth, cell_h: cellHeight,
+                                          scroll_y: scrollY, anchor_y: anchorY, width: viewportWidth, cols: cols)
+            let fold = thurm_command_strip(grid, summaryRow)
+            guard fold.strip.w > 0 else { return nil }
+            let label = fold.max_cols >= 4 ? foldSummaryLabel(hiddenLines: hiddenLines, maxCols: fold.max_cols) : ""
+            let pill = label.isEmpty ? nil : thurm_command_pill(grid, summaryRow, label.unicodeScalars.count)
+            return FoldSummaryLayout(stripRect: fold.strip.rect, stripRadius: fold.strip.radius,
+                                     pillRect: pill?.rect, textX: pill?.text_x ?? fold.strip.x,
+                                     pillRadius: pill?.radius ?? 0, label: label)
+        }
+        #endif
         let gridLeft = max(0.0, padX)
         let gridRight = min(viewportWidth, padX + Float(cols) * cellWidth)
         let gridW = gridRight - gridLeft
@@ -4480,7 +4541,7 @@ final class TerminalRenderer: MacOSMainActor {
         let activeEcho = resolvedLocalEcho(p, activeBand: activeBand)
         var activeEchoByCol: [Int: LocalEchoCell] = [:]
         if let echo = activeEcho, !echo.cells.isEmpty {
-            activeEchoByCol.reserveCapacity(echo.cells.count)
+            activeEchoByCol.reserveCapacity(min(echo.cells.count, cols))
             for entry in echo.cells where entry.col >= 0 && entry.col < cols {
                 activeEchoByCol[entry.col] = entry
             }
@@ -4710,36 +4771,56 @@ final class TerminalRenderer: MacOSMainActor {
                     if wantLocalEcho != nil && !activeEchoByCol.isEmpty {
                         var localCells = Array(rowCells)
                         var localClusters = clusters
-                        func makeEchoCell(scalar: UInt32, committedFlags: UInt16) -> thurm_cell {
-                            var cell = thurm_cell()
-                            cell.ch = scalar
-                            cell.fg = info.foreground
-                            cell.bg = info.background
-                            cell.ul = kNoColor
-                            cell.flags = CellFlag.defaultBackground | (committedFlags & CellFlag.selected)
-                            cell.link = 0
-                            return cell
-                        }
                         let sortedEntries = activeEchoByCol.values.sorted { $0.col < $1.col }
-                        for entry in sortedEntries {
-                            let c = entry.col
-                            if (localCells[c].flags & CellFlag.wide) != 0,
-                               c + 1 < cols,
-                               (localCells[c + 1].flags & CellFlag.wideSpacer) != 0 {
-                                localCells[c + 1] = makeEchoCell(scalar: 0x20, committedFlags: rowCells[c + 1].flags)
-                                localClusters.removeValue(forKey: c + 1)
+                        #if THURM_RUST_RENDERER
+                        var appliedEcho = false
+                        if RustRenderer.enabled && cols <= Int(UInt16.max) {
+                            let edits = sortedEntries.map {
+                                thurm_echo_edit(col: UInt32(clamping: $0.col), scalar: $0.scalar)
                             }
-                            if (localCells[c].flags & CellFlag.wideSpacer) != 0,
-                               c > 0,
-                               (localCells[c - 1].flags & CellFlag.wide) != 0 {
-                                localCells[c - 1] = makeEchoCell(scalar: 0x20, committedFlags: rowCells[c - 1].flags)
-                                localClusters.removeValue(forKey: c - 1)
+                            var clearCluster = [UInt8](repeating: 0, count: cols)
+                            appliedEcho = thurm_apply_echo(&localCells, &clearCluster, cols, edits, edits.count,
+                                                           info.foreground, info.background)
+                            if appliedEcho && !localClusters.isEmpty {
+                                for c in clearCluster.indices where clearCluster[c] != 0 {
+                                    localClusters.removeValue(forKey: c)
+                                }
                             }
-                            localClusters.removeValue(forKey: c)
-                            localCells[c] = makeEchoCell(
-                                scalar: entry.scalar == 0 ? 0x20 : entry.scalar,
-                                committedFlags: rowCells[c].flags
-                            )
+                        }
+                        #else
+                        let appliedEcho = false
+                        #endif
+                        if !appliedEcho {
+                            func makeEchoCell(scalar: UInt32, committedFlags: UInt16) -> thurm_cell {
+                                var cell = thurm_cell()
+                                cell.ch = scalar
+                                cell.fg = info.foreground
+                                cell.bg = info.background
+                                cell.ul = kNoColor
+                                cell.flags = CellFlag.defaultBackground | (committedFlags & CellFlag.selected)
+                                cell.link = 0
+                                return cell
+                            }
+                            for entry in sortedEntries {
+                                let c = entry.col
+                                if (localCells[c].flags & CellFlag.wide) != 0,
+                                   c + 1 < cols,
+                                   (localCells[c + 1].flags & CellFlag.wideSpacer) != 0 {
+                                    localCells[c + 1] = makeEchoCell(scalar: 0x20, committedFlags: rowCells[c + 1].flags)
+                                    localClusters.removeValue(forKey: c + 1)
+                                }
+                                if (localCells[c].flags & CellFlag.wideSpacer) != 0,
+                                   c > 0,
+                                   (localCells[c - 1].flags & CellFlag.wide) != 0 {
+                                    localCells[c - 1] = makeEchoCell(scalar: 0x20, committedFlags: rowCells[c - 1].flags)
+                                    localClusters.removeValue(forKey: c - 1)
+                                }
+                                localClusters.removeValue(forKey: c)
+                                localCells[c] = makeEchoCell(
+                                    scalar: entry.scalar == 0 ? 0x20 : entry.scalar,
+                                    committedFlags: rowCells[c].flags
+                                )
+                            }
                         }
                         result = localCells.withUnsafeBufferPointer { localBuf in
                             buildRowQuads(
@@ -5206,30 +5287,26 @@ final class TerminalRenderer: MacOSMainActor {
                 mode: p.commandBlocksGutter
             ),
                let visRange = CommandBlockRenderLayout.visibleRowRange(block: block, rows: rows, hasPeek: hasPeek),
-               gutter.railWidth > 0 {
-                let rawTop = padY + anchorY + p.scrollY + Float(visRange.lowerBound) * fch + 1.0
-                let rawBot = padY + anchorY + p.scrollY + Float(visRange.upperBound + 1) * fch - 1.0
-                let railTop = max(gridTopY, rawTop)
-                let railBot = min(gridBottomY, rawBot)
-                if railBot > railTop {
-                    let rw = gutter.railWidth
-                    let rh = railBot - railTop
-                    let rr = min(rw * 0.5, rh * 0.5)
-                    let railAlpha: Float
-                    if isHovered {
-                        railAlpha = 0.85 * alphaScale
-                    } else if isFailed || isRunning || isFolded {
-                        railAlpha = 0.65 * alphaScale
-                    } else {
-                        railAlpha = 0.24 * alphaScale
-                    }
-                    blockBackgrounds.append(QuadInstance(
-                        rect: SIMD4<Float>(gutter.railX, railTop, rw, rh),
-                        uv: SIMD4<Float>(rr, rr, rr, rr),
-                        color: rgba(accentRGB, railAlpha),
-                        kind: QuadKind.roundedRect
-                    ))
+               gutter.railWidth > 0,
+               let rail = CommandBlockRenderLayout.railPlacement(
+                   gutter: gutter, rows: visRange, top: gridTopY, bottom: gridBottomY,
+                   scrollY: p.scrollY, cellHeight: fch
+               ) {
+                let rr = rail.radius
+                let railAlpha: Float
+                if isHovered {
+                    railAlpha = 0.85 * alphaScale
+                } else if isFailed || isRunning || isFolded {
+                    railAlpha = 0.65 * alphaScale
+                } else {
+                    railAlpha = 0.24 * alphaScale
                 }
+                blockBackgrounds.append(QuadInstance(
+                    rect: rail.rect,
+                    uv: SIMD4<Float>(rr, rr, rr, rr),
+                    color: rgba(accentRGB, railAlpha),
+                    kind: QuadKind.roundedRect
+                ))
             }
 
             // 3. Right-aligned duration & exit badge on finished prompt row (non-overlapping).
@@ -5306,6 +5383,28 @@ final class TerminalRenderer: MacOSMainActor {
         let bottomEdgeY = padY + Float(rows) * fch
         let usePeek = p.scrollY > 0 && snapshot.peekCells.count == cols
 
+        #if THURM_RUST_RENDERER
+        func nativePadding(fill: UInt32? = nil) -> Bool {
+            guard RustRenderer.enabled else { return false }
+            let a = colors.adjustments
+            let params = thurm_padding(
+                width: vw, height: vh, cell_w: fcw, cell_h: fch, pad_x: padX, pad_y: padY,
+                anchor_y: anchorY, scroll_y: p.scrollY, foreground: info.foreground, background: info.background,
+                fill: fill ?? 0, cols: info.cols, rows: info.rows, dominant: fill != nil,
+                blend: a.blendBackgrounds, p3: a.displayP3)
+            // Two edge runs per row/column, plus two peek strips and four corners.
+            let limit = fill == nil ? 2 * (rows + cols) + 6 : 4
+            return withUnsafeTemporaryAllocation(of: QuadInstance.self, capacity: limit) { buffer in
+                let count = thurm_padding_quads(params, snapshot.cells, snapshot.cells.count,
+                                                snapshot.peekCells, usePeek ? cols : 0,
+                                                a.palette, a.palette.count, buffer.baseAddress, limit)
+                guard count >= 0, count <= limit else { return false }
+                paddingBackgrounds.append(contentsOf: buffer.prefix(count))
+                return true
+            }
+        }
+        #endif
+
         func appendClamped(_ x: Float, _ y: Float, _ w: Float, _ h: Float, color: UInt32) {
             let x0 = max(0, min(vw, x))
             let y0 = max(0, min(vh, y))
@@ -5344,6 +5443,9 @@ final class TerminalRenderer: MacOSMainActor {
             ) else {
                 return
             }
+            #if THURM_RUST_RENDERER
+            if nativePadding(fill: bg) { return }
+            #endif
             if anchorY <= 0, gridY0 > 0 {
                 appendClamped(0, 0, vw, gridY0, color: bg)
             }
@@ -5358,6 +5460,10 @@ final class TerminalRenderer: MacOSMainActor {
             }
             return
         }
+
+        #if THURM_RUST_RENDERER
+        if nativePadding() { return }
+        #endif
 
         func emitHorizontalBand(y: Float, height: Float, cells: [thurm_cell], offset: Int) {
             var runStart = -1
@@ -5539,6 +5645,23 @@ final class TerminalRenderer: MacOSMainActor {
         }
 
         let hasPeek = p.scrollY > 0 && snapshot.peekCells.count == cols
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled && pulseExtra.isEmpty {
+            let grid = thurm_selection_grid(cols: cols, rows: rows, width: fcw, height: fch,
+                                            pad_x: padX, pad_y: padY, scroll_y: p.scrollY, radius: radius)
+            var result = thurm_selection_result()
+            if thurm_selection_from_grid(grid, snapshot.cells, snapshot.cells.count,
+                                         snapshot.peekCells, hasPeek ? snapshot.peekCells.count : 0,
+                                         [color.x, color.y, color.z, color.w], &result) {
+                defer { thurm_selection_free(result.quads) }
+                Self.appendRustQuads(result.quads, to: &selectionQuads)
+                if result.has_bounds {
+                    activeSelectionBounds = SIMD4(result.x0, result.y0, result.x1, result.y1)
+                }
+                return
+            }
+        }
+        #endif
         var spans: [[(x0: Float, x1: Float)]] = []
         spans.reserveCapacity(rows + (hasPeek ? 1 : 0))
         if hasPeek {
@@ -6156,7 +6279,25 @@ final class TerminalRenderer: MacOSMainActor {
     /// drawn first, never one drawn this draw (`lastUsed == now`). Nil when it can't fit.
     nonisolated static func evictions(adding bytes: Int, resident: [(key: Int, bytes: Int, lastUsed: Double)],
                                       cap: Int, now: Double) -> [Int]? {
-        var total = resident.reduce(bytes) { $0 + $1.bytes }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled, resident.count <= Int(THURM_IMAGE_EVICTION_LIMIT) {
+            let items = resident.map {
+                thurm_image_resident(key: $0.key, bytes: $0.bytes, last_used: $0.lastUsed)
+            }
+            var keys = [Int](repeating: 0, count: items.count)
+            let count = thurm_render_image_evictions(bytes, items, items.count, cap, now, &keys)
+            guard count >= 0, count <= keys.count else { return nil }
+            keys.removeLast(keys.count - count)
+            return keys
+        }
+        #endif
+        guard bytes >= 0, bytes <= cap else { return nil }
+        var total = bytes
+        for item in resident {
+            let (sum, overflow) = total.addingReportingOverflow(item.bytes)
+            guard item.bytes >= 0, !overflow else { return nil }
+            total = sum
+        }
         var out: [Int] = []
         for r in resident.filter({ $0.lastUsed < now }).sorted(by: { $0.lastUsed < $1.lastUsed }) {
             if total <= cap { break }

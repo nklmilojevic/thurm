@@ -1,5 +1,81 @@
 //! Split each selected span where the visible top or bottom edge changes.
-use super::Quad;
+use super::{Cell, Quad};
+
+pub(super) const MAX_SPANS: usize = 262_144;
+
+#[repr(C)]
+pub(super) struct Grid {
+    cols: usize,
+    rows: usize,
+    width: f32,
+    height: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scroll_y: f32,
+    radius: f32,
+}
+
+impl Grid {
+    pub(super) fn build(
+        &self,
+        cells: &[Cell],
+        peek: &[Cell],
+        color: [f32; 4],
+    ) -> Option<(Vec<Quad>, Option<[f32; 4]>)> {
+        if !(1..=u16::MAX as usize).contains(&self.cols)
+            || !(1..=u16::MAX as usize).contains(&self.rows)
+            || self.cols * self.rows != cells.len()
+            || (!peek.is_empty() && peek.len() != self.cols)
+            || ![
+                self.width,
+                self.height,
+                self.pad_x,
+                self.pad_y,
+                self.scroll_y,
+                self.radius,
+            ]
+            .iter()
+            .all(|x| x.is_finite())
+            || self.width <= 0.
+            || self.height <= 0.
+        {
+            return None;
+        }
+
+        // Scanning in display order yields sorted spans, including the optional
+        // preceding row. Keep empty rows in the numbering to avoid false joins.
+        let mut spans = Vec::new();
+        let rows = peek
+            .chunks_exact(self.cols)
+            .chain(cells.chunks_exact(self.cols));
+        for (row, line) in rows.enumerate() {
+            let index = row as i32 - i32::from(!peek.is_empty());
+            let y = self.pad_y + index as f32 * self.height + self.scroll_y;
+            let mut start = None;
+            for (col, selected) in line
+                .iter()
+                .map(Cell::is_selected)
+                .chain([false])
+                .enumerate()
+            {
+                if selected {
+                    start.get_or_insert(col);
+                } else if let Some(first) = start.take() {
+                    if spans.len() >= MAX_SPANS {
+                        return None;
+                    }
+                    spans.push(Span {
+                        row: row as u32,
+                        x0: self.pad_x + first as f32 * self.width,
+                        x1: self.pad_x + col as f32 * self.width,
+                        y,
+                    });
+                }
+            }
+        }
+        Some(build_sorted(spans, self.height, self.radius, color))
+    }
+}
 
 const EPS: f32 = 1e-4;
 #[repr(C)]
@@ -35,19 +111,25 @@ pub(super) fn build(
     color: [f32; 4],
 ) -> (Vec<Quad>, Option<[f32; 4]>) {
     let mut sorted = spans.to_vec();
-    sorted.retain(|s| s.x1 > s.x0);
     sorted.sort_unstable_by(|a, b| a.row.cmp(&b.row).then(a.x0.total_cmp(&b.x0)));
-    let mut merged: Vec<Span> = Vec::new();
-    for s in sorted {
-        if let Some(last) = merged.last_mut()
-            && last.row == s.row
-            && s.x0 <= last.x1 + EPS
-        {
+    build_sorted(sorted, height, radius, color)
+}
+
+fn build_sorted(
+    mut merged: Vec<Span>,
+    height: f32,
+    radius: f32,
+    color: [f32; 4],
+) -> (Vec<Quad>, Option<[f32; 4]>) {
+    merged.retain(|s| s.x1 > s.x0);
+    merged.dedup_by(|s, last| {
+        if last.row == s.row && s.x0 <= last.x1 + EPS {
             last.x1 = last.x1.max(s.x1);
+            true
         } else {
-            merged.push(s)
+            false
         }
-    }
+    });
 
     let max_radius = radius.min(height * 0.5).max(0.);
     let mut quads = Vec::new();
@@ -173,6 +255,94 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quads::{SEARCH_FOCUS, SEARCH_MATCH, SELECTED};
+
+    fn grid() -> Grid {
+        Grid {
+            cols: 4,
+            rows: 2,
+            width: 8.,
+            height: 12.,
+            pad_x: 1.,
+            pad_y: 2.,
+            scroll_y: 3.5,
+            radius: 3.,
+        }
+    }
+
+    fn selected(flags: u16) -> Cell {
+        Cell {
+            flags: flags | SELECTED,
+            ..Cell::default()
+        }
+    }
+
+    #[test]
+    fn grid_matches_spans_with_search_holes_and_fractional_peek() {
+        let cells = [
+            selected(SEARCH_FOCUS),
+            selected(0),
+            selected(SEARCH_MATCH),
+            selected(0),
+            Cell::default(),
+            Cell::default(),
+            selected(0),
+            selected(0),
+        ];
+        let peek = std::array::from_fn::<_, 4, _>(|_| selected(0));
+        let spans = [
+            Span {
+                row: 0,
+                x0: 1.,
+                x1: 33.,
+                y: -6.5,
+            },
+            Span {
+                row: 1,
+                x0: 9.,
+                x1: 17.,
+                y: 5.5,
+            },
+            Span {
+                row: 1,
+                x0: 25.,
+                x1: 33.,
+                y: 5.5,
+            },
+            Span {
+                row: 2,
+                x0: 17.,
+                x1: 33.,
+                y: 17.5,
+            },
+        ];
+        let color = [0.2, 0.3, 0.4, 1.];
+        for (visible, expected) in [(&peek[..], &spans[..]), (&[][..], &spans[1..])] {
+            assert_eq!(
+                grid().build(&cells, visible, color).unwrap(),
+                build(expected, 12., 3., color)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_rows_break_joins_and_invalid_counts_request_fallback() {
+        let mut cells: [Cell; 8] = Default::default();
+        assert_eq!(grid().build(&cells, &[], [1.; 4]), Some((vec![], None)));
+        assert!(grid().build(&cells[..7], &[], [1.; 4]).is_none());
+        assert!(grid().build(&cells, &cells[..3], [1.; 4]).is_none());
+        assert!(
+            Grid { cols: 0, ..grid() }
+                .build(&[], &[], [1.; 4])
+                .is_none()
+        );
+        cells[4] = selected(0);
+        let (quads, bounds) = grid().build(&cells, &cells[4..], [1.; 4]).unwrap();
+        assert_eq!(bounds, Some([1., -6.5, 9., 29.5]));
+        assert_eq!(quads.len(), 2);
+        assert!(quads.iter().all(|q| q.pad0 == 15 && q.uv == [3.; 4]));
+    }
+
     #[test]
     fn joined_rows_split_edges_and_pack_corner_radii() {
         let spans = [

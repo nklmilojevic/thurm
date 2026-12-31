@@ -13,7 +13,7 @@ private typealias CaptureLayer = SchedulingTestMetalLayer
 private typealias CaptureLayer = SmoothReflowAndRendererPolishTests.OffscreenMetalLayer
 #endif
 
-private struct ReferenceFont: FontSettings {
+struct ReferenceFont: FontSettings {
     var fontFamily = "Menlo"
     let fontFallback: [String] = []
     let fontFamilyBold: String? = nil
@@ -99,8 +99,12 @@ final class RustRendererTests: XCTestCase {
         return (info, cells, clusters)
     }
 
+    private enum Overlay: String, CaseIterable {
+        case edges, dominant, echo, command
+    }
+
     private func render(_ renderer: TerminalRenderer, layer: CaptureLayer, shaper: FontShaper,
-                        cols: Int, tick: Int, full: Bool, scroll: Float = 0, effect: Int = 0) throws -> (MTLTexture, Double, Double) {
+                        cols: Int, tick: Int, full: Bool, scroll: Float = 0, effect: Int = 0, overlay: Overlay? = nil) throws -> (MTLTexture, Double, Double) {
         let width = cols * shaper.cellWidth + 8
         let height = rows * shaper.cellHeight + 8
         layer.drawableSize = CGSize(width: width, height: height)
@@ -112,6 +116,16 @@ final class RustRendererTests: XCTestCase {
             for col in 1..<30 { cells[7*cols + col].flags |= CellFlag.undercurl }
             info.cursor_row = 5
             if effect == 4 { layer.drawableSize = CGSize(width:width-63,height:height-41) }
+        }
+        if overlay == .edges || overlay == .dominant {
+            for i in cells.indices {
+                let row = i / cols, col = i % cols
+                if overlay == .dominant || col == 0 || col == cols - 1 || row == 0 || row == rows - 1 {
+                    cells[i].flags &= ~CellFlag.defaultBackground
+                    cells[i].bg = overlay == .dominant || col < cols / 2 ? 0x473151 : 0x175B67
+                }
+                if (5...7).contains(row) && (row...19).contains(col) { cells[i].flags |= CellFlag.selected }
+            }
         }
         renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
         var image = thurm_image_placement()
@@ -164,6 +178,26 @@ final class RustRendererTests: XCTestCase {
             params.cursorRectOverride = SIMD4(x, y, Float(shaper.cellWidth), Float(shaper.cellHeight))
             params.cursorTrailPipeline = nil
             params.cursorTrailUniforms = nil
+        }
+        switch overlay {
+        case .edges, .dominant:
+            params.paddingExtend = .always
+            params.paddingExtendStyle = overlay == .edges ? .edgeCells : .dominantBackground
+        case .echo:
+            // Replace a combining cluster and the trailing half of a wide glyph.
+            params.localEcho = LocalEchoOverlay(row: 1, cells: [
+                LocalEchoCell(col: 2, scalar: 0, underlined: false),
+                LocalEchoCell(col: 5, scalar: 88, underlined: true)
+            ], cursorCol: 6)
+        case .command:
+            params.commandBlocks = [
+                CommandBlockInfo(id: 1, phase: .finished, command: "build", exitCode: 1,
+                                 durationMs: 1800, folded: true, totalOutputLines: 42,
+                                 hiddenOutputLines: 41, viewportPromptRow: 2, viewportEndRow: 4)
+            ]
+            params.hoveredBlockId = 1
+        case nil:
+            break
         }
         var submitted: MTLCommandBuffer?
         params.onSubmit = { commands, _ in submitted = commands }
@@ -239,6 +273,28 @@ final class RustRendererTests: XCTestCase {
             let imageOffset = ((4 + shaper.cellHeight / 2) * texture.width + 4 + 31 * shaper.cellWidth) * 4
             XCTAssertGreaterThan(actual[imageOffset + 2], actual[imageOffset + 1], "Red image quadrant")
             record(actual, "frame-\(tick)")
+        }
+    }
+
+    func testOverlayPixels() throws {
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
+        let cached = renderer()
+        let (base, _, _) = try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 0, full: true)
+        let reference = read(base)
+        for overlay in Overlay.allCases {
+            let (texture, _, _) = try render(cached, layer: layer, shaper: shaper,
+                                              cols: 80, tick: 0, full: true, overlay: overlay)
+            let pixels = read(texture)
+            XCTAssertNotEqual(pixels, reference)
+            if overlay == .edges || overlay == .dominant {
+                XCTAssertFalse(cached.paddingBackgroundRectsForTesting.isEmpty)
+            }
+            if overlay == .command {
+                XCTAssertFalse(cached.commandBlockBackgroundQuadsForTesting.isEmpty)
+            }
+            record(pixels, overlay.rawValue)
         }
     }
 

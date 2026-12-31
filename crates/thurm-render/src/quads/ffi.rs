@@ -420,26 +420,63 @@ unsafe extern "C" fn thurm_selection_quads(
         return false;
     }
     // SAFETY: Caller lends count spans and four color channels.
-    let (Some(spans), Some(color)) = (unsafe { (input(spans, count, 262144), rgba.as_ref()) })
+    let (Some(spans), Some(color)) =
+        (unsafe { (input(spans, count, selection::MAX_SPANS), rgba.as_ref()) })
     else {
         return false;
     };
-    let (quads, bounds) = selection::build(spans, height, radius, *color);
-    let [x0, y0, x1, y1] = bounds.unwrap_or_default();
-    let count = quads.len();
-    let data = Box::into_raw(quads.into_boxed_slice()) as *mut Quad;
-    // SAFETY: Caller owns this allocation until thurm_selection_free.
-    unsafe {
-        out.write(Selection {
+    let built = selection::build(spans, height, radius, *color);
+    // SAFETY: Caller provides a writable result.
+    unsafe { out.write(Selection::new(built)) };
+    true
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn thurm_selection_from_grid(
+    grid: selection::Grid,
+    cells: *const Cell,
+    count: usize,
+    peek: *const Cell,
+    peek_count: usize,
+    rgba: *const [f32; 4],
+    out: *mut Selection,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: The caller lends both counted arrays and four color channels.
+    let (Some(cells), Some(peek), Some(color)) = (unsafe {
+        (
+            input(cells, count, 1 << 24),
+            input(peek, peek_count, u16::MAX as usize),
+            rgba.as_ref(),
+        )
+    }) else {
+        return false;
+    };
+    let Some(built) = grid.build(cells, peek, *color) else {
+        return false;
+    };
+    // SAFETY: Caller provides a writable result.
+    unsafe { out.write(Selection::new(built)) };
+    true
+}
+
+impl Selection {
+    fn new((quads, bounds): (Vec<Quad>, Option<[f32; 4]>)) -> Self {
+        let [x0, y0, x1, y1] = bounds.unwrap_or_default();
+        let count = quads.len();
+        let data = Box::into_raw(quads.into_boxed_slice()) as *mut Quad;
+        // Caller owns this allocation until thurm_selection_free.
+        Self {
             quads: Slice { data, count },
             x0,
             y0,
             x1,
             y1,
             has_bounds: bounds.is_some(),
-        })
-    };
-    true
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
