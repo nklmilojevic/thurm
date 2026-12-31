@@ -15,17 +15,116 @@ pub(super) struct Grid {
     radius: f32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct Band {
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+    offset_y: f32,
+}
+
+#[repr(C)]
+pub(super) struct Pulse {
+    row: isize,
+    start: isize,
+    end: isize,
+}
+
+#[derive(Default)]
+pub(super) struct Extras<'a> {
+    pub band: Band,
+    pub edge_rows: &'a [isize],
+    pub edge_cells: &'a [Cell],
+    pub pulse: &'a [Pulse],
+}
+
+pub(super) struct Layers {
+    pub main: Vec<Quad>,
+    pub shifted: Vec<Quad>,
+    pub bounds: Option<[f32; 4]>,
+}
+
+struct Layer<'a> {
+    grid: &'a Grid,
+    offset: f32,
+    spans: Vec<Span>,
+}
+
+impl Layer<'_> {
+    fn push(&mut self, row: isize, start: usize, end: usize) -> Option<()> {
+        if start >= end {
+            return Some(());
+        }
+        if self.spans.len() >= MAX_SPANS {
+            return None;
+        }
+        // Bias signed viewport indices so a negative edge or peek row
+        // stays adjacent to row zero without filling gaps with empty rows.
+        let key = i32::try_from(row).ok()? as u32 ^ (1 << 31);
+        self.spans.push(Span {
+            row: key,
+            x0: self.grid.pad_x + start as f32 * self.grid.width,
+            x1: self.grid.pad_x + end as f32 * self.grid.width,
+            y: self.grid.pad_y + row as f32 * self.grid.height + self.offset,
+        });
+        Some(())
+    }
+
+    fn scan(&mut self, row: isize, cells: &[Cell], left: usize, right: usize) -> Option<()> {
+        let mut start = None;
+        for (col, selected) in cells[left..right]
+            .iter()
+            .map(Cell::is_selected)
+            .chain([false])
+            .enumerate()
+        {
+            if selected {
+                start.get_or_insert(left + col);
+            } else if let Some(first) = start.take() {
+                self.push(row, first, left + col)?;
+            }
+        }
+        Some(())
+    }
+
+    fn finish(mut self, sort: bool, color: [f32; 4]) -> (Vec<Quad>, Option<[f32; 4]>) {
+        if sort {
+            sort_spans(&mut self.spans);
+        }
+        build_sorted(self.spans, self.grid.height, self.grid.radius, color)
+    }
+}
+
 impl Grid {
     pub(super) fn build(
         &self,
         cells: &[Cell],
         peek: &[Cell],
+        extra: Extras<'_>,
         color: [f32; 4],
-    ) -> Option<(Vec<Quad>, Option<[f32; 4]>)> {
+    ) -> Option<Layers> {
+        let Extras {
+            band,
+            edge_rows,
+            edge_cells,
+            pulse,
+        } = extra;
+        let active = band.bottom != 0;
         if !(1..=u16::MAX as usize).contains(&self.cols)
             || !(1..=u16::MAX as usize).contains(&self.rows)
             || self.cols * self.rows != cells.len()
             || (!peek.is_empty() && peek.len() != self.cols)
+            || edge_rows.len().checked_mul(self.cols)? != edge_cells.len()
+            || (!active && !edge_rows.is_empty())
+            || (active
+                && (band.top >= band.bottom
+                    || band.bottom > self.rows
+                    || band.left >= band.right
+                    || band.right > self.cols
+                    || self.scroll_y != 0.
+                    || !peek.is_empty()))
             || ![
                 self.width,
                 self.height,
@@ -33,6 +132,7 @@ impl Grid {
                 self.pad_y,
                 self.scroll_y,
                 self.radius,
+                band.offset_y,
             ]
             .iter()
             .all(|x| x.is_finite())
@@ -42,39 +142,77 @@ impl Grid {
             return None;
         }
 
-        // Scanning in display order yields sorted spans, including the optional
-        // preceding row. Keep empty rows in the numbering to avoid false joins.
-        let mut spans = Vec::new();
-        let rows = peek
-            .chunks_exact(self.cols)
-            .chain(cells.chunks_exact(self.cols));
-        for (row, line) in rows.enumerate() {
-            let index = row as i32 - i32::from(!peek.is_empty());
-            let y = self.pad_y + index as f32 * self.height + self.scroll_y;
-            let mut start = None;
-            for (col, selected) in line
-                .iter()
-                .map(Cell::is_selected)
-                .chain([false])
-                .enumerate()
-            {
-                if selected {
-                    start.get_or_insert(col);
-                } else if let Some(first) = start.take() {
-                    if spans.len() >= MAX_SPANS {
-                        return None;
-                    }
-                    spans.push(Span {
-                        row: row as u32,
-                        x0: self.pad_x + first as f32 * self.width,
-                        x1: self.pad_x + col as f32 * self.width,
-                        y,
-                    });
-                }
+        let mut main = Layer {
+            grid: self,
+            offset: self.scroll_y,
+            spans: Vec::new(),
+        };
+        let mut shifted = Layer {
+            grid: self,
+            offset: band.offset_y,
+            spans: Vec::new(),
+        };
+        if !peek.is_empty() {
+            main.scan(-1, peek, 0, self.cols)?;
+        }
+        // The last edge for an index replaces any earlier edge or live row.
+        let edges: std::collections::BTreeMap<_, _> = edge_rows
+            .iter()
+            .copied()
+            .zip(edge_cells.chunks_exact(self.cols))
+            .collect();
+        let in_band = band.top..band.bottom;
+        let partial = band.left != 0 || band.right != self.cols;
+        for (r, line) in cells.chunks_exact(self.cols).enumerate() {
+            let row = r as isize;
+            // Partial-width bands draw over an intact stationary grid.
+            if !in_band.contains(&r) || partial {
+                main.scan(row, line, 0, self.cols)?;
+            }
+            if in_band.contains(&r) && !edges.contains_key(&row) {
+                shifted.scan(row, line, band.left, band.right)?;
             }
         }
-        Some(build_sorted(spans, self.height, self.radius, color))
+        for (row, line) in edges {
+            shifted.scan(row, line, band.left, band.right)?;
+        }
+
+        for &Pulse { row, start, end } in pulse {
+            if row < 0 || row as usize >= self.rows {
+                continue;
+            }
+            let start = start.clamp(0, self.cols as isize) as usize;
+            let end = end.clamp(0, self.cols as isize) as usize;
+            if in_band.contains(&(row as usize)) {
+                shifted.push(row, start.max(band.left), end.min(band.right))?;
+                main.push(row, start, end.min(band.left))?;
+                main.push(row, start.max(band.right), end)?;
+            } else {
+                main.push(row, start, end)?;
+            }
+        }
+
+        let (main, a) = main.finish(!pulse.is_empty(), color);
+        let (shifted, b) = shifted.finish(!pulse.is_empty() || !edge_rows.is_empty(), color);
+        let bounds = match (a, b) {
+            (Some(a), Some(b)) => Some([
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]),
+            _ => a.or(b),
+        };
+        Some(Layers {
+            main,
+            shifted,
+            bounds,
+        })
     }
+}
+
+fn sort_spans(spans: &mut [Span]) {
+    spans.sort_unstable_by(|a, b| a.row.cmp(&b.row).then(a.x0.total_cmp(&b.x0)));
 }
 
 const EPS: f32 = 1e-4;
@@ -111,7 +249,7 @@ pub(super) fn build(
     color: [f32; 4],
 ) -> (Vec<Quad>, Option<[f32; 4]>) {
     let mut sorted = spans.to_vec();
-    sorted.sort_unstable_by(|a, b| a.row.cmp(&b.row).then(a.x0.total_cmp(&b.x0)));
+    sort_spans(&mut sorted);
     build_sorted(sorted, height, radius, color)
 }
 
@@ -257,6 +395,19 @@ mod tests {
     use super::*;
     use crate::quads::{SEARCH_FOCUS, SEARCH_MATCH, SELECTED};
 
+    impl Grid {
+        fn ordinary(
+            &self,
+            cells: &[Cell],
+            peek: &[Cell],
+            color: [f32; 4],
+        ) -> Option<(Vec<Quad>, Option<[f32; 4]>)> {
+            let layers = self.build(cells, peek, Extras::default(), color)?;
+            assert!(layers.shifted.is_empty());
+            Some((layers.main, layers.bounds))
+        }
+    }
+
     fn grid() -> Grid {
         Grid {
             cols: 4,
@@ -319,28 +470,170 @@ mod tests {
         let color = [0.2, 0.3, 0.4, 1.];
         for (visible, expected) in [(&peek[..], &spans[..]), (&[][..], &spans[1..])] {
             assert_eq!(
-                grid().build(&cells, visible, color).unwrap(),
+                grid().ordinary(&cells, visible, color).unwrap(),
                 build(expected, 12., 3., color)
             );
         }
     }
 
     #[test]
-    fn empty_rows_break_joins_and_invalid_counts_request_fallback() {
+    fn empty_rows_break_joins_and_invalid_counts_are_rejected() {
         let mut cells: [Cell; 8] = Default::default();
-        assert_eq!(grid().build(&cells, &[], [1.; 4]), Some((vec![], None)));
-        assert!(grid().build(&cells[..7], &[], [1.; 4]).is_none());
-        assert!(grid().build(&cells, &cells[..3], [1.; 4]).is_none());
+        assert_eq!(grid().ordinary(&cells, &[], [1.; 4]), Some((vec![], None)));
+        assert!(grid().ordinary(&cells[..7], &[], [1.; 4]).is_none());
+        assert!(grid().ordinary(&cells, &cells[..3], [1.; 4]).is_none());
         assert!(
             Grid { cols: 0, ..grid() }
-                .build(&[], &[], [1.; 4])
+                .ordinary(&[], &[], [1.; 4])
                 .is_none()
         );
         cells[4] = selected(0);
-        let (quads, bounds) = grid().build(&cells, &cells[4..], [1.; 4]).unwrap();
+        let (quads, bounds) = grid().ordinary(&cells, &cells[4..], [1.; 4]).unwrap();
         assert_eq!(bounds, Some([1., -6.5, 9., 29.5]));
         assert_eq!(quads.len(), 2);
         assert!(quads.iter().all(|q| q.pad0 == 15 && q.uv == [3.; 4]));
+    }
+
+    #[test]
+    fn partial_band_splits_pulses_and_keeps_the_live_selection_underneath() {
+        let grid = Grid {
+            scroll_y: 0.,
+            ..grid()
+        };
+        let mut cells: [Cell; 8] = Default::default();
+        cells[5] = selected(0);
+        let pulse = [
+            Pulse {
+                row: 0,
+                start: isize::MIN,
+                end: isize::MAX,
+            },
+            Pulse {
+                row: 0,
+                start: 2,
+                end: 1,
+            },
+            Pulse {
+                row: -1,
+                start: 0,
+                end: 4,
+            },
+            Pulse {
+                row: 2,
+                start: 0,
+                end: 4,
+            },
+        ];
+        let extra = Extras {
+            band: Band {
+                top: 0,
+                bottom: 2,
+                left: 1,
+                right: 3,
+                offset_y: 5.,
+            },
+            pulse: &pulse,
+            ..Extras::default()
+        };
+        let color = [0.25; 4];
+        let layers = grid.build(&cells, &[], extra, color).unwrap();
+        let main = [
+            Span {
+                row: 0,
+                x0: 1.,
+                x1: 9.,
+                y: 2.,
+            },
+            Span {
+                row: 0,
+                x0: 25.,
+                x1: 33.,
+                y: 2.,
+            },
+            Span {
+                row: 1,
+                x0: 9.,
+                x1: 17.,
+                y: 14.,
+            },
+        ];
+        let shifted = [
+            Span {
+                row: 0,
+                x0: 9.,
+                x1: 25.,
+                y: 7.,
+            },
+            Span {
+                row: 1,
+                x0: 9.,
+                x1: 17.,
+                y: 19.,
+            },
+        ];
+        assert_eq!(layers.main, build(&main, 12., 3., color).0);
+        assert_eq!(layers.shifted, build(&shifted, 12., 3., color).0);
+        assert_eq!(layers.bounds, Some([1., 2., 33., 31.]));
+    }
+
+    #[test]
+    fn full_band_replaces_live_rows_and_joins_negative_edges() {
+        let grid = Grid {
+            scroll_y: 0.,
+            ..grid()
+        };
+        let mut cells: [Cell; 8] = Default::default();
+        cells[3] = selected(0);
+        let mut edges: [Cell; 12] = Default::default();
+        edges[0] = selected(0);
+        edges[5] = selected(0);
+        edges[8] = selected(0);
+        let extra = Extras {
+            band: Band {
+                top: 0,
+                bottom: 2,
+                left: 0,
+                right: 4,
+                offset_y: 4.,
+            },
+            edge_rows: &[-1, 0, 0],
+            edge_cells: &edges,
+            pulse: &[Pulse {
+                row: 0,
+                start: 0,
+                end: 1,
+            }],
+        };
+        let layers = grid.build(&cells, &[], extra, [1.; 4]).unwrap();
+        assert!(layers.main.is_empty());
+        assert_eq!(layers.bounds, Some([1., -6., 9., 18.]));
+        assert_eq!(layers.shifted.len(), 2);
+        assert_eq!(layers.shifted[0].pad0, 7);
+        assert_eq!(layers.shifted[1].pad0, 11);
+    }
+
+    #[test]
+    fn malformed_edge_buffers_and_band_ranges_fail_before_indexing() {
+        let grid = Grid {
+            scroll_y: 0.,
+            ..grid()
+        };
+        let cells: [Cell; 8] = Default::default();
+        for (right, count) in [(5, 4), (0, 4), (4, 3)] {
+            let extra = Extras {
+                band: Band {
+                    top: 0,
+                    bottom: 2,
+                    left: 0,
+                    right,
+                    offset_y: 4.,
+                },
+                edge_rows: &[-1],
+                edge_cells: &cells[..count],
+                ..Extras::default()
+            };
+            assert!(grid.build(&cells, &[], extra, [1.; 4]).is_none());
+        }
     }
 
     #[test]

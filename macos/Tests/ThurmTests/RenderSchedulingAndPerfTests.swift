@@ -885,38 +885,44 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, 0)
     }
 
+    func testOversizedClusterDoesNotSchedulePermanentRetry() throws {
+        let ctx = try requireMetal()
+        let shaper = try XCTUnwrap(FontShaper(config: AppConfig(), fontSize: 13, scale: 1, device: ctx.device))
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let layer = SchedulingTestMetalLayer()
+        layer.device = ctx.device
+        layer.presentsWithTransaction = true
+        layer.drawableSize = CGSize(width: 96, height: 64)
+        let params = makeParams(shaper: shaper, viewportWidth: 96, viewportHeight: 64)
+        let cells = [makeCell(65), makeCell(66)]
+        let info = makeGridInfo(cols: 2, rows: 1, dirtyRows: UInt64.max)
+        renderer.snapshot.applyTestFrame(info: info, cells: cells,
+                                         rowClusters: [[0: String(repeating: "x", count: 1_048_577)]])
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        XCTAssertNil(renderer.retryAt)
+        ctx.waitForGPU()
+        let rendered = readPixels(from: try XCTUnwrap(layer.lastDrawable?.texture))
+        let fresh = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        fresh.snapshot.applyTestFrame(info: info, cells: cells)
+        XCTAssertTrue(fresh.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        XCTAssertEqual(rendered, readPixels(from: try XCTUnwrap(layer.lastDrawable?.texture)))
+    }
+
     func testRendererHadRetryFailureRecoveryAndAtlasWipeRetryReset() throws {
         let ctx = try requireMetal()
         let config = AppConfig()
-        let thicken: CGFloat? = config.fontThicken ? config.thickenStrength : nil
         let cols = 8
         let rows = 6
-
-        // Part A: hadRetryFailure draws partial row on Frame 1, clears invalid slot, and recovers on Frame 2.
-        let grayA = try XCTUnwrap(GlyphAtlas(device: ctx.device, pixelFormat: .r8Unorm, bytesPerPixel: 1))
-        var callCountA = 0
-        var failCallTwo = true
-        let cacheA = GlyphCache(
-            device: ctx.device,
-            thicken: thicken,
-            gray: grayA,
-            colorAtlasFactory: { GlyphAtlas(device: $0, pixelFormat: .bgra8Unorm, bytesPerPixel: 4) },
-            contextFactory: { data, w, h, bpr, space, info in
-                callCountA += 1
-                if failCallTwo && callCountA == 2 { return nil }
-                return CGContext(data: data, width: w, height: h, bitsPerComponent: 8,
-                                 bytesPerRow: bpr, space: space, bitmapInfo: info)
-            }
-        )
-        let shaperA = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1,
-                                               device: ctx.device, glyphCache: cacheA))
+        let shaperA = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1, device: ctx.device))
         let vpW = cols * shaperA.cellWidth + 8
         let vpH = rows * shaperA.cellHeight + 8
 
         var cellsA = [thurm_cell](repeating: makeCell(0x41), count: cols * rows)
-        cellsA[3 * cols + 2] = makeCell(0x42) // 'B' on row 3 triggers rasterization call #2
+        cellsA[3 * cols + 2] = makeCell(0x42)
 
         let rendererA = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        rendererA.prepareRowForTesting = { $0 != 3 }
         let layerA = SchedulingTestMetalLayer()
         layerA.device = ctx.device
         layerA.presentsWithTransaction = true
@@ -929,8 +935,8 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         XCTAssertNotNil(rendererA.retryAt)
         XCTAssertEqual(rendererA.lastRebuiltRowCount, rows)
 
-        // Allow contextFactory to succeed on Frame 2; only invalid row 3 should rebuild.
-        failCallTwo = false
+        // Only the failed row should rebuild.
+        rendererA.prepareRowForTesting = nil
         XCTAssertTrue(rendererA.draw(layer: layerA, params: paramsA))
         XCTAssertNil(rendererA.retryAt)
         XCTAssertEqual(rendererA.lastRebuiltRowCount, 1)
@@ -950,38 +956,8 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         )
 
         // Part B: Pass-1 transient failure followed by atlas wipe resets retryAt = nil before pass 2.
-        var allowGrow = false
-        let smallAtlas = try XCTUnwrap(GlyphAtlas(
-            device: ctx.device,
-            pixelFormat: .r8Unorm,
-            bytesPerPixel: 1,
-            size: 64,
-            textureFactory: { device, format, w, h in
-                if h > 64 && !allowGrow {
-                    allowGrow = true
-                    return nil
-                }
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
-                desc.usage = [.shaderRead]
-                return device.makeTexture(descriptor: desc)
-            },
-            gpuInFlightCheck: { false }
-        ))
-        var callCountB = 0
-        let cacheB = GlyphCache(
-            device: ctx.device,
-            thicken: thicken,
-            gray: smallAtlas,
-            colorAtlasFactory: { GlyphAtlas(device: $0, pixelFormat: .bgra8Unorm, bytesPerPixel: 4) },
-            contextFactory: { data, w, h, bpr, space, info in
-                callCountB += 1
-                if callCountB == 1 { return nil }
-                return CGContext(data: data, width: w, height: h, bitsPerComponent: 8,
-                                 bytesPerRow: bpr, space: space, bitmapInfo: info)
-            }
-        )
-        let shaperB = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1,
-                                               device: ctx.device, glyphCache: cacheB))
+        let shaperB = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1, device: ctx.device))
+        let native = try XCTUnwrap(shaperB.glyphs.rustRows)
         var cellsB = [thurm_cell](repeating: makeCell(32), count: cols * rows)
         cellsB[0] = makeCell(0x41) // row 0 triggers call #1 failure -> sets retryAt
         let distinctScalars: [UInt32] = Array(0x42...0x5A) + Array(0x61...0x70)
@@ -991,6 +967,16 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         }
 
         let rendererB = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        var firstPass = true
+        rendererB.prepareRowForTesting = { row in
+            guard firstPass else { return true }
+            if row == 0 { return false }
+            if row == 2 {
+                firstPass = false
+                XCTAssertTrue(thurm_rows_reset_gray(native.handle))
+            }
+            return true
+        }
         let layerB = SchedulingTestMetalLayer()
         layerB.device = ctx.device
         layerB.presentsWithTransaction = true

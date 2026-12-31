@@ -2,6 +2,7 @@
 mod colors;
 mod echo;
 mod ffi;
+mod labels;
 mod padding;
 mod selection;
 
@@ -89,6 +90,27 @@ struct Quad {
     pad2: u32,
 }
 const _: () = assert!(size_of::<Quad>() == 64 && size_of::<Cell>() == 20);
+
+impl Quad {
+    fn glyph(entry: GlyphEntry, x: f32, baseline: f32, color: [f32; 4]) -> Self {
+        Self {
+            rect: [
+                (x + entry.left).round(),
+                (baseline - entry.top).round(),
+                entry.w,
+                entry.h,
+            ],
+            uv: [entry.x, entry.y, entry.x + entry.w, entry.y + entry.h],
+            color: if entry.color {
+                [1., 1., 1., color[3]]
+            } else {
+                color
+            },
+            kind: if entry.color { 2 } else { 1 },
+            ..Self::default()
+        }
+    }
+}
 
 struct Atlas {
     cache: GlyphCache,
@@ -193,19 +215,14 @@ impl Rows {
             if e.w <= 0. || e.h <= 0. {
                 continue;
             }
-            let x = p.x + g.col as f32 * p.width as f32 + g.x.round() + e.left;
-            let y = p.y + p.baseline as f32 - g.y.round() - e.top;
-            b.glyphs.push(Quad {
-                rect: [x.round(), y.round(), e.w, e.h],
-                uv: [e.x, e.y, e.x + e.w, e.y + e.h],
-                color: if e.color {
-                    [1.; 4]
-                } else {
-                    rgba(colors.foreground(c))
-                },
-                kind: if e.color { 2 } else { 1 },
-                ..Quad::default()
-            });
+            let x = p.x + g.col as f32 * p.width as f32 + g.x.round();
+            let y = p.y + p.baseline as f32 - g.y.round();
+            let color = if e.color {
+                [1.; 4]
+            } else {
+                rgba(colors.foreground(c))
+            };
+            b.glyphs.push(Quad::glyph(e, x, y, color));
         }
         for (col, (c, s)) in cells.iter().zip(input).enumerate() {
             b.decorate(c, col as i32, s.cluster.is_some(), &colors);

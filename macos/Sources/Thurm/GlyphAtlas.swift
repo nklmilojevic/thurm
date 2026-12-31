@@ -1,7 +1,6 @@
 import CoreGraphics
 import CoreText
 import Metal
-#if THURM_RUST_RENDERER
 import CThurm
 
 final class RustRows {
@@ -26,8 +25,8 @@ final class RustRows {
         return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLTexture
     }
 }
-#endif
 
+#if DEBUG
 /// A texture atlas filled with a simple shelf packer. Glyph coordinates are stored in
 /// texel units and sampled with `coord::pixel`, so growing the atlas (which only adds rows at
 /// the bottom) never invalidates existing entries.
@@ -237,45 +236,69 @@ struct GlyphEntry: Sendable {
 
     static let empty = GlyphEntry(x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, color: false)
 }
+#endif
 
-/// Rasterizes glyphs with CoreGraphics into an R8 (coverage) atlas and a lazily allocated BGRA
-/// atlas for color (emoji) fonts.
+/// The live renderer always uses Rust rows. Tests may inject an isolated
+/// Swift atlas to exercise allocation failures.
 final class GlyphCache: MacOSMainActor {
-    typealias ContextFactory = (UnsafeMutableRawPointer?, Int, Int, Int, CGColorSpace, UInt32) -> CGContext?
+    let rustRows: RustRows?
 
-    private let device: MTLDevice
-    #if THURM_RUST_RENDERER
-    private(set) var rustRows: RustRows?
-    #endif
+    init?(device: MTLDevice, thicken: CGFloat?, fonts: [CTFont]) {
+        guard let rows = RustRows(device: device, fonts: fonts, thicken: thicken) else { return nil }
+        rustRows = rows
+        #if DEBUG
+        self.device = device
+        self.thicken = thicken
+        gray = nil
+        makeColorAtlas = { _ in nil }
+        makeContext = Self.defaultMakeContext
+        #endif
+    }
 
     var grayTexture: MTLTexture? {
-        #if THURM_RUST_RENDERER
-        if let texture = rustRows?.texture(color: false) { return texture }
+        #if DEBUG
+        if let gray { return gray.texture }
         #endif
-        return gray?.texture
+        return rustRows?.texture(color: false)
     }
 
     var colorTexture: MTLTexture? {
-        #if THURM_RUST_RENDERER
-        if let rustRows { return rustRows.texture(color: true) }
+        #if DEBUG
+        if let color { return color.texture }
         #endif
-        return color?.texture
+        return rustRows?.texture(color: true)
     }
 
     var grayTextureEpoch: Int {
-        #if THURM_RUST_RENDERER
-        if let rustRows { return Int(truncatingIfNeeded: thurm_rows_epoch(rustRows.handle, false)) }
+        #if DEBUG
+        if let gray { return gray.epoch }
         #endif
-        return gray?.epoch ?? 0
+        return rustRows.map { Int(truncatingIfNeeded: thurm_rows_epoch($0.handle, false)) } ?? 0
     }
 
     var colorTextureEpoch: Int {
-        #if THURM_RUST_RENDERER
-        if let rustRows { return Int(truncatingIfNeeded: thurm_rows_epoch(rustRows.handle, true)) }
+        #if DEBUG
+        if let color { return color.epoch }
         #endif
-        return color?.epoch ?? 0
+        return rustRows.map { Int(truncatingIfNeeded: thurm_rows_epoch($0.handle, true)) } ?? 0
     }
 
+    /// Fraction of font pixel size used as the outline stroke width on non-macOS Apple platforms
+    /// (iOS/iPadOS), where CoreGraphics ignores `setShouldSmoothFonts` on `alphaOnly` bitmaps.
+    ///
+    /// At `strength = 0.5` (`0.018 × em`), a 12 pt @ 3× glyph (36 px) gets a ~0.65 px stroke,
+    /// closely matching macOS CoreText's default full font smoothing coverage. Spans `0.8%` (`0`)
+    /// to `2.8%` (`1`) so thickening can be dialed lighter or heavier.
+    nonisolated static func strokeWidthFraction(forThicken strength: CGFloat) -> CGFloat {
+        let finite = strength.isNaN ? 0 : strength
+        let clamped = min(1, max(0, finite))
+        return 0.008 + 0.020 * clamped
+    }
+
+    #if DEBUG
+    typealias ContextFactory = (UnsafeMutableRawPointer?, Int, Int, Int, CGColorSpace, UInt32) -> CGContext?
+
+    private let device: MTLDevice
     private let gray: GlyphAtlas?
     /// Allocated on the first color glyph so emoji-free sessions avoid the BGRA atlas upfront.
     private(set) var color: GlyphAtlas?
@@ -290,18 +313,6 @@ final class GlyphCache: MacOSMainActor {
     private let makeColorAtlas: (MTLDevice) -> GlyphAtlas?
     private let makeContext: ContextFactory
 
-    /// Fraction of font pixel size used as the outline stroke width on non-macOS Apple platforms
-    /// (iOS/iPadOS), where CoreGraphics ignores `setShouldSmoothFonts` on `alphaOnly` bitmaps.
-    ///
-    /// At `strength = 0.5` (`0.018 × em`), a 12 pt @ 3× glyph (36 px) gets a ~0.65 px stroke,
-    /// closely matching macOS CoreText's default full font smoothing coverage. Spans `0.8%` (`0`)
-    /// to `2.8%` (`1`) so thickening can be dialed lighter or heavier.
-    nonisolated static func strokeWidthFraction(forThicken strength: CGFloat) -> CGFloat {
-        let finite = strength.isNaN ? 0 : strength
-        let clamped = min(1, max(0, finite))
-        return 0.008 + 0.020 * clamped
-    }
-
     /// Outline stroke width in device pixels for iOS geometric thickening (`0` when off).
     nonisolated static func strokeWidthPixels(for font: CTFont, thicken: CGFloat?) -> CGFloat {
         guard let thicken, !thicken.isNaN else { return 0 }
@@ -310,15 +321,7 @@ final class GlyphCache: MacOSMainActor {
         return pixelSize * strokeWidthFraction(forThicken: thicken)
     }
 
-    convenience init?(device: MTLDevice, thicken: CGFloat?, fonts: [CTFont]? = nil) {
-        #if THURM_RUST_RENDERER
-        if RustRenderer.enabled, let fonts,
-           let rows = RustRows(device: device, fonts: fonts, thicken: thicken) {
-            self.init(device: device, thicken: thicken, gray: nil, colorAtlasFactory: { _ in nil })
-            rustRows = rows
-            return
-        }
-        #endif
+    convenience init?(device: MTLDevice, thicken: CGFloat?) {
         guard let g = GlyphAtlas(device: device, pixelFormat: .r8Unorm, bytesPerPixel: 1) else {
             return nil
         }
@@ -336,6 +339,7 @@ final class GlyphCache: MacOSMainActor {
                   gray: GlyphAtlas?,
                   colorAtlasFactory: @escaping (MTLDevice) -> GlyphAtlas?,
                   contextFactory: @escaping ContextFactory = GlyphCache.defaultMakeContext) {
+        rustRows = nil
         self.device = device
         self.thicken = thicken
         self.gray = gray
@@ -380,8 +384,6 @@ final class GlyphCache: MacOSMainActor {
     /// nothing to draw, or too large to ever fit the atlas) comes back as a cached `.empty`,
     /// so callers don't keep redrawing for it.
     func lookup(for key: GlyphKey, font: CTFont, isColor: Bool, cell: CellBox? = nil) -> GlyphEntry? {
-        #if THURM_RUST_RENDERER
-        // Synthetic text and fallback rows must use the same textures as Rust rows.
         if let rustRows {
             defer { withExtendedLifetime(font) {} }
             var e = thurm_row_glyph()
@@ -391,7 +393,6 @@ final class GlyphCache: MacOSMainActor {
                                     UInt16(clamping: cell?.baseline ?? 0), &e) else { return nil }
             return GlyphEntry(x: e.x, y: e.y, w: e.w, h: e.h, left: e.left, top: e.top, color: e.color)
         }
-        #endif
         syncEpochs()
         if isColor {
             if let e = colorEntries[key] { return e }
@@ -513,4 +514,5 @@ final class GlyphCache: MacOSMainActor {
         return GlyphEntry(x: Float(origin.x), y: Float(origin.y), w: Float(w), h: Float(h),
                           left: Float(left), top: Float(bottom + h), color: isColor)
     }
+    #endif
 }

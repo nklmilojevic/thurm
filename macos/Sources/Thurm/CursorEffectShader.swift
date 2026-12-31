@@ -3,9 +3,7 @@ import Foundation
 import Metal
 import os
 import simd
-#if THURM_RUST_RENDERER
 import CThurm
-#endif
 
 /// Built-in Shadertoy-compatible cursor trail presets (`[cursor] shader`).
 enum CursorShaderPreset: String, CaseIterable, Sendable {
@@ -1295,32 +1293,8 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
                              library: MTLLibrary,
                              fragmentName: String,
                              label: String) throws -> MTLRenderPipelineState {
-        #if THURM_RUST_RENDERER
-        if RustRenderer.enabled {
-            return try ThurmMetalCompiler.pipeline(device: device, library: library,
-                                                   kind: THURM_PIPELINE_CURSOR, label: label,
-                                                   cursorFragment: fragmentName)
-        }
-        #endif
-        guard let vfn = library.makeFunction(name: "cursor_overlay_vertex") else {
-            throw CursorShaderError.compileFailed("cursor_overlay_vertex missing")
-        }
-        guard let ffn = library.makeFunction(name: fragmentName) else {
-            throw CursorShaderError.compileFailed("\(fragmentName) missing")
-        }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.label = label
-        desc.vertexFunction = vfn
-        desc.fragmentFunction = ffn
-        let att: MTLRenderPipelineColorAttachmentDescriptor = desc.colorAttachments[0]
-        att.pixelFormat = .bgra8Unorm
-        att.isBlendingEnabled = true
-        att.rgbBlendOperation = .add
-        att.alphaBlendOperation = .add
-        att.sourceRGBBlendFactor = .one
-        att.sourceAlphaBlendFactor = .one
-        att.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        return try device.makeRenderPipelineState(descriptor: desc)
+        return try ThurmMetalCompiler.pipeline(device: device, library: library,
+                                               kind: THURM_PIPELINE_CURSOR, label: label,
+                                               cursorFragment: fragmentName)
     }
 }

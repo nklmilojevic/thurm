@@ -138,6 +138,16 @@ impl Atlas {
         device.newTextureWithDescriptor(&desc)
     }
 
+    // Never overwrite texels that an earlier frame might still sample.
+    fn reset(&mut self, device: &Device) -> Option<()> {
+        let fresh = self.allocate(device, self.height)?;
+        self.texture = Some(fresh);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries.clear();
+        self.shelf = Shelf::START;
+        Some(())
+    }
+
     fn grow(&mut self, device: &Device, needed: usize) -> Option<()> {
         let height = needed.next_power_of_two();
         if height > MAX_HEIGHT {
@@ -189,11 +199,7 @@ impl Atlas {
                 if h + 2 > self.height {
                     return None;
                 }
-                // Never overwrite texels that an earlier frame might still sample.
-                let fresh = self.allocate(device, self.height)?;
-                self.texture = Some(fresh);
-                self.epoch = self.epoch.wrapping_add(1);
-                self.entries.clear();
+                self.reset(device)?;
                 shelf = Shelf::START;
             }
         } else if self.texture.is_none() {
@@ -264,6 +270,10 @@ impl GlyphCache {
         } else {
             self.gray.texture.as_deref()
         }
+    }
+
+    pub(crate) fn reset_gray(&mut self) -> bool {
+        self.gray.reset(&self.device).is_some()
     }
 
     /// Rebuild quads if the epoch changes during a frame.

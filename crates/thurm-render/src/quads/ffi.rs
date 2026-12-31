@@ -136,6 +136,12 @@ unsafe extern "C" fn thurm_rows_epoch(cache: *const Rows, color: bool) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn thurm_rows_reset_gray(cache: *mut Rows) -> bool {
+    // SAFETY: The caller has exclusive access between row builds.
+    unsafe { cache.as_mut() }.is_some_and(|v| v.atlas.cache.reset_gray())
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn thurm_rows_lookup(
     cache: *mut Rows,
     font: *const CTFont,
@@ -438,38 +444,61 @@ unsafe extern "C" fn thurm_selection_from_grid(
     count: usize,
     peek: *const Cell,
     peek_count: usize,
+    band: selection::Band,
+    edge_rows: *const isize,
+    edge_count: usize,
+    edge_cells: *const Cell,
+    edge_cell_count: usize,
+    pulse: *const selection::Pulse,
+    pulse_count: usize,
     rgba: *const [f32; 4],
     out: *mut Selection,
+    shifted: *mut Slice,
 ) -> bool {
-    if out.is_null() {
+    if out.is_null() || shifted.is_null() {
         return false;
     }
-    // SAFETY: The caller lends both counted arrays and four color channels.
-    let (Some(cells), Some(peek), Some(color)) = (unsafe {
+    // SAFETY: The caller lends all counted arrays and four color channels.
+    let (Some(cells), Some(peek), Some(edge_rows), Some(edge_cells), Some(pulse), Some(color)) = (unsafe {
         (
             input(cells, count, 1 << 24),
             input(peek, peek_count, u16::MAX as usize),
+            input(edge_rows, edge_count, u16::MAX as usize),
+            input(edge_cells, edge_cell_count, 1 << 24),
+            input(pulse, pulse_count, selection::MAX_SPANS),
             rgba.as_ref(),
         )
     }) else {
         return false;
     };
-    let Some(built) = grid.build(cells, peek, *color) else {
+    let extra = selection::Extras {
+        band,
+        edge_rows,
+        edge_cells,
+        pulse,
+    };
+    let Some(built) = grid.build(cells, peek, extra, *color) else {
         return false;
     };
-    // SAFETY: Caller provides a writable result.
-    unsafe { out.write(Selection::new(built)) };
+    // SAFETY: Caller provides two writable outputs and releases both slices.
+    unsafe {
+        out.write(Selection::new((built.main, built.bounds)));
+        shifted.write(owned_slice(built.shifted));
+    }
     true
+}
+
+fn owned_slice(quads: Vec<Quad>) -> Slice {
+    let count = quads.len();
+    let data = Box::into_raw(quads.into_boxed_slice()) as *mut Quad;
+    Slice { data, count }
 }
 
 impl Selection {
     fn new((quads, bounds): (Vec<Quad>, Option<[f32; 4]>)) -> Self {
         let [x0, y0, x1, y1] = bounds.unwrap_or_default();
-        let count = quads.len();
-        let data = Box::into_raw(quads.into_boxed_slice()) as *mut Quad;
-        // Caller owns this allocation until thurm_selection_free.
         Self {
-            quads: Slice { data, count },
+            quads: owned_slice(quads),
             x0,
             y0,
             x1,

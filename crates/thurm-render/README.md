@@ -1,10 +1,7 @@
 # Apple terminal renderer
 
-The macOS package and matching iOS host select Rust by default.
-Set `THURM_RENDERER=swift` **before launch** to use the
-reference renderer in the same binary. Restart to switch because cached
-texture coordinates belong to one atlas. Neither choice changes the daemon
-protocol or session storage.
+Both Apple apps require the native Rust renderer. For rollback install the
+previous application build. The daemon protocol and session storage are unchanged.
 
 ## Reproduce on macOS
 
@@ -17,18 +14,14 @@ macos/test-rust-renderer.sh
 MTL_DEBUG_LAYER=1 cargo test --locked -p thurm-render
 ```
 
-The script builds with `THURM_RUST_RENDERER=1` and compares offscreen
-pixel hashes from separate Swift and Rust processes. Keep the OS, GPU and
-fonts constant. A missing fixture set or a pixel difference fails the run.
-For a Swift-only rendering build, set `THURM_RUST_RENDERER=0` when
-building the macOS package. The terminal core still uses Rust.
+The script checks the Rust fixtures. Pass a saved Swift test log as its
+first argument to compare all frame hashes. Capture the reference with the
+previous build on the same OS, GPU and fonts. Missing or duplicate labels
+and pixel differences fail comparison.
 
 For iOS, rebuild the core framework with all the headers in this crate's
-include directory exposed by CThurm after thurm.h. The host sets THURM_RUST_RENDERER on both app and test targets.
-To compile just the Swift rendering path, pass `THURM_RENDER_FLAGS=` to
-xcodebuild in the matching project.
-Run RustRendererTests twice, setting THURM_RENDERER to swift and rust in
-the respective test actions. Compare hashes within each destination.
+include directory exposed by CThurm after thurm.h. Run RustRendererTests
+on each simulator and compare with a Swift capture from that simulator.
 
 ## Frame ownership
 
@@ -54,8 +47,9 @@ at most 1,024 quad slots (64 KiB) across all three vectors. Clearing the
 cache drops that spare. Rust computes cursor strips, dim and bell layers.
 Rust scans ordinary and peek-row selections, builds edge and dominant
 padding quads, and positions command rails, badges and fold summaries.
-Swift supplies the dominant color, formats labels and emits synthetic text.
-Band selections and copy pulses still use Swift to collect spans. Rust
+Swift supplies the dominant color and formatted labels. Rust shapes label
+glyphs, collects band selection and copy pulse spans, plans clipped draws
+and selects resize passes. Rust
 applies sorted local echo edits to a private copy of one row. Swift removes
 the affected grapheme clusters using the returned mask.
 
@@ -63,8 +57,8 @@ A busy three-buffer ring requests another frame. A cancelled acquisition must be
 Completion blocks capture only the shared slot flags.
 
 Rust combines pending shifts and dirty masks between draws. Swift retains
-texture ownership, pinning, admission reservations and cache invalidation.
-Rust orders eviction candidates, protecting textures used in the current
+texture ownership, pinning and cache invalidation.
+Rust plans admission and eviction against pending reservations, protecting textures used in the current
 draw. It uploads textures, downsamples bands and determines when the
 renderer needs another frame. A draw consumes pending work and collects new requests. An
 immediate redraw takes priority over an allocation retry. Repeated failures
@@ -82,13 +76,19 @@ with a stable screen. Set `THURM_RENDER_TEST_SOCKET` to that absolute socket
 path and `THURM_RENDER_TEST_PANE` to the pane ID. From macos, run
 
 ```sh
-for mode in rust swift rust; do
-    THURM_RENDERER="$mode" swift test --filter RendererReconnectTests/testLivePane
-done
+swift test --filter RendererReconnectTests/testLivePane
 ```
 
+Repeat with the previous Swift test bundle and again with this build.
 The three live frame hashes should match. This checks separate client
 connections to a surviving pane. It does not switch a running window in place.
+
+On a simulator the same test accepts a host daemon socket below
+`/private/tmp` in a private directory owned by the test user. Supply the
+socket and pane through the test plan environment. Use a fresh simulator
+and a disposable pane. Compare live hashes before and after reinstalling
+the client on that simulator. Test builds for physical iOS devices omit
+this local socket fixture.
 
 ## Release checks
 
@@ -96,7 +96,7 @@ Before distributing, exercise macOS live resize, input, accessibility,
 display changes and sleep/wake alongside sustained frame-time and memory
 checks. On physical iPhone and iPad cover rotation, external keyboards,
 backgrounding, memory pressure and surface recreation. Test rollback with
-a persistent daemon session on each platform. Keep the Swift path available
+a persistent daemon session on each platform. Retain the previous build for rollback
 if any frame differs, resources grow without bound or latency regresses.
 
 For a local timing sample, use an optimized test build and set
@@ -113,7 +113,7 @@ RustRendererTests/testPackingLatency with THURM_PACK_BENCH=1 and Metal
 validation off. The Rust process alternates direct and staged draws in six
 pairs per workload. Each trial times 100 frames after warmup. The test
 checks the actual packing mode and compares final pixels across the pair.
-Run the same test with THURM_RENDERER=swift for a reference process.
+Use an archived Swift build for the reference process.
 
 PACK records contain the trial, workload, mode, metric and p50/p95/p99 in
 milliseconds. The draw metric ends when the host draw call returns. It may

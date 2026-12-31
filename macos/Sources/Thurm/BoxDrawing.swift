@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 
 /// A solid rectangle inside a cell, in pixels relative to the cell's top-left corner.
@@ -302,3 +303,4 @@ enum BoxDrawing {
         }
     }
 }
+#endif

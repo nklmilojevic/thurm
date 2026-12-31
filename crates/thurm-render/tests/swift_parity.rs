@@ -51,6 +51,7 @@ func dumpCell(_ w: Int, _ h: Int, _ t: Int) {
         }
     }
     let mut swift = Command::new("swift")
+        .arg("-DDEBUG")
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

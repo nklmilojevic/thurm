@@ -162,23 +162,33 @@ pub fn evictions(
     now: f64,
     keys: &mut [isize],
 ) -> Option<usize> {
-    if adding < 0 || adding > cap || keys.len() < resident.len() {
+    select_evictions(adding, resident.len(), cap, now, keys, |i| resident[i])
+}
+
+fn select_evictions(
+    adding: isize,
+    count: usize,
+    cap: isize,
+    now: f64,
+    keys: &mut [isize],
+    resident: impl Fn(usize) -> Resident,
+) -> Option<usize> {
+    if adding < 0 || adding > cap || keys.len() < count {
         return None;
     }
     let mut total = adding;
     let mut protected = adding;
-    let mut eligible = 0;
-    for item in resident {
+    for i in 0..count {
+        let item = resident(i);
         if item.bytes < 0 {
             return None;
         }
         total = total.checked_add(item.bytes)?;
         if item.last_used < now {
-            eligible += 1;
-        } else {
-            // Current, future, and unordered timestamps all stay resident.
-            protected = protected.checked_add(item.bytes)?;
+            continue;
         }
+        // Current, future, and unordered timestamps all stay resident.
+        protected = protected.checked_add(item.bytes)?;
     }
     if protected > cap {
         return None;
@@ -186,26 +196,25 @@ pub fn evictions(
     if total <= cap {
         return Some(0);
     }
-    let indices = &mut keys[..eligible];
-    for (slot, (i, _)) in indices.iter_mut().zip(
-        resident
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.last_used < now),
-    ) {
-        *slot = i as isize;
+    let mut eligible = 0;
+    for i in 0..count {
+        if resident(i).last_used < now {
+            keys[eligible] = i as isize;
+            eligible += 1;
+        }
     }
+    let indices = &mut keys[..eligible];
     // Filtering excluded NaN. Break ties by source position, including
     // equal timestamps with different zero signs, as Swift's stable sort does.
     indices.sort_unstable_by(|&a, &b| {
-        resident[a as usize]
+        resident(a as usize)
             .last_used
-            .partial_cmp(&resident[b as usize].last_used)
+            .partial_cmp(&resident(b as usize).last_used)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.cmp(&b))
     });
     for (i, slot) in indices.iter_mut().enumerate() {
-        let item = resident[*slot as usize];
+        let item = resident(*slot as usize);
         *slot = item.key;
         total -= item.bytes;
         if total <= cap {
@@ -214,6 +223,8 @@ pub fn evictions(
     }
     None
 }
+
+const MAX_RESIDENTS: usize = 262_144;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn thurm_render_image_evictions(
@@ -227,7 +238,7 @@ unsafe extern "C" fn thurm_render_image_evictions(
     if count == 0 {
         return if adding >= 0 && adding <= cap { 0 } else { -1 };
     }
-    if count > 262_144
+    if count > MAX_RESIDENTS
         || resident.is_null()
         || !resident.is_aligned()
         || keys.is_null()
@@ -247,6 +258,107 @@ unsafe extern "C" fn thurm_render_image_evictions(
         )
     }
     .map_or(-1, |n| n as isize)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TextureEntry {
+    bytes: isize,
+    last_used: f64,
+    pending: bool,
+    pinned: bool,
+    matches: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+struct Reservation {
+    count: isize,
+    delta: isize,
+    pin_replacement: bool,
+}
+
+fn reserve(
+    bytes: isize,
+    reserved: isize,
+    entries: &[TextureEntry],
+    cap: isize,
+    now: f64,
+    indices: &mut [isize],
+) -> Option<Reservation> {
+    if bytes < 0 || reserved < 0 {
+        return None;
+    }
+    let adding = bytes.checked_add(reserved)?;
+    let mut replacing = None;
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.bytes < 0 {
+            return None;
+        }
+        if entry.matches && !entry.pending && !entry.pinned {
+            if replacing.is_some() {
+                return None;
+            }
+            replacing = Some(i);
+        }
+    }
+    let count = select_evictions(adding, entries.len(), cap, now, indices, |i| {
+        let entry = entries[i];
+        // A replacement retains its old texture until commit. Checked-out
+        // downscales and already pinned images stay protected at full cost.
+        let credit = replacing == Some(i);
+        Resident {
+            key: i as isize,
+            bytes: if credit { 0 } else { entry.bytes },
+            last_used: if credit || entry.pinned {
+                f64::INFINITY
+            } else {
+                entry.last_used
+            },
+        }
+    })?;
+    Some(Reservation {
+        count: count as isize,
+        delta: (bytes - replacing.map_or(0, |i| entries[i].bytes)).max(0),
+        pin_replacement: replacing.is_some(),
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn thurm_render_image_reserve(
+    bytes: isize,
+    reserved: isize,
+    entries: *const TextureEntry,
+    count: usize,
+    cap: isize,
+    now: f64,
+    indices: *mut isize,
+) -> Reservation {
+    let reject = Reservation {
+        count: -1,
+        delta: 0,
+        pin_replacement: false,
+    };
+    if count == 0 {
+        return reserve(bytes, reserved, &[], cap, now, &mut []).unwrap_or(reject);
+    }
+    if count > MAX_RESIDENTS
+        || entries.is_null()
+        || !entries.is_aligned()
+        || indices.is_null()
+        || !indices.is_aligned()
+    {
+        return reject;
+    }
+    // SAFETY: Swift lends disjoint initialized arrays for the duration of
+    // this call under its cache lock. The count limit bounds both slices.
+    let (entries, indices) = unsafe {
+        (
+            std::slice::from_raw_parts(entries, count),
+            std::slice::from_raw_parts_mut(indices, count),
+        )
+    };
+    reserve(bytes, reserved, entries, cap, now, indices).unwrap_or(reject)
 }
 
 #[cfg(test)]

@@ -182,3 +182,111 @@ fn eviction_rejects_overflow_and_invalid_inputs() {
     assert_eq!(keys, [-1]);
     assert_eq!(evictions(100, &[], 100, 10., &mut []), Some(0));
 }
+
+#[test]
+fn reservation_credits_only_unpinned_images_and_preserves_pending_indices() {
+    let old = TextureEntry {
+        bytes: 40,
+        last_used: 10.,
+        matches: true,
+        ..Default::default()
+    };
+    let pending = TextureEntry {
+        pending: true,
+        last_used: 1.,
+        ..old
+    };
+    let mut indices = [-1; 2];
+    let plan = reserve(60, 5, &[old, pending], 100, 10., &mut indices).unwrap();
+    assert_eq!(
+        plan,
+        Reservation {
+            count: 1,
+            delta: 20,
+            pin_replacement: true
+        }
+    );
+    assert_eq!(indices[0], 1);
+    assert_eq!(
+        reserve(10, 0, &[old], 40, 10., &mut indices).unwrap().delta,
+        0
+    );
+    let pinned = TextureEntry {
+        pinned: true,
+        last_used: 1.,
+        ..old
+    };
+    assert!(reserve(61, 0, &[pinned], 100, 10., &mut indices).is_none());
+    let plan = reserve(60, 0, &[pinned], 100, 10., &mut indices).unwrap();
+    assert_eq!(
+        plan,
+        Reservation {
+            count: 0,
+            delta: 60,
+            pin_replacement: false
+        }
+    );
+}
+
+#[test]
+fn checked_out_job_is_protected_even_when_older_than_eviction_candidates() {
+    let job = TextureEntry {
+        bytes: 30,
+        last_used: 1.,
+        pending: true,
+        pinned: true,
+        matches: true,
+    };
+    let image = TextureEntry {
+        bytes: 40,
+        last_used: 2.,
+        ..Default::default()
+    };
+    let entries = [job, image];
+    let mut indices = [-1; 2];
+    assert!(reserve(60, 11, &entries, 100, 10., &mut indices).is_none());
+    // SAFETY: Arrays are disjoint and both contain two initialized entries.
+    let plan = unsafe {
+        thurm_render_image_reserve(60, 10, entries.as_ptr(), 2, 100, 10., indices.as_mut_ptr())
+    };
+    assert_eq!(
+        plan,
+        Reservation {
+            count: 1,
+            delta: 60,
+            pin_replacement: false
+        }
+    );
+    assert_eq!(indices[0], 1);
+}
+
+#[test]
+fn reservations_reject_overflow_invalid_credit_and_invalid_arrays() {
+    let old = TextureEntry {
+        bytes: 1,
+        matches: true,
+        ..Default::default()
+    };
+    let mut indices = [-1; 2];
+    assert!(reserve(1, isize::MAX, &[], isize::MAX, 1., &mut indices).is_none());
+    assert!(reserve(1, -1, &[], 10, 1., &mut indices).is_none());
+    assert!(reserve(1, 0, &[old, old], 10, 1., &mut indices).is_none());
+    assert!(
+        reserve(
+            1,
+            0,
+            &[TextureEntry { bytes: -1, ..old }],
+            10,
+            1.,
+            &mut indices
+        )
+        .is_none()
+    );
+    for count in [0, 1, usize::MAX] {
+        // SAFETY: Null pointers signal absent storage and must never be read.
+        let plan = unsafe {
+            thurm_render_image_reserve(1, 0, std::ptr::null(), count, 10, 1., std::ptr::null_mut())
+        };
+        assert_eq!(plan.count, if count == 0 { 0 } else { -1 });
+    }
+}

@@ -47,3 +47,5 @@ bool thurm_frame_wants(thurm_frame_schedule state, double now);
 #include "selection.h"
 #include "padding.h"
 #include "commands.h"
+#include "labels.h"
+#include "frame.h"

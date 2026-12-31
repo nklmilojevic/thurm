@@ -29,6 +29,7 @@ extension FontSettings {
     var fontStyle: String? { nil }
 }
 
+#if DEBUG
 /// One positioned glyph of a shaped row.
 struct ShapedGlyph: Equatable, Sendable {
     /// Grid column of the glyph's cluster.
@@ -159,9 +160,10 @@ internal struct ShapeRowCache: Sendable {
         currentBytes = 0
     }
 }
+#endif
 
-/// Fonts, cell metrics, shaping (CoreText, with ligatures and fallback) and the glyph atlas for
-/// one backing scale factor. All metrics are in device pixels.
+/// Resolves style fonts and pixel metrics for one backing scale. Rust owns
+/// the shaped rows and glyph atlases for this fixed set of faces.
 final class FontShaper: MacOSMainActor {
     // MARK: Shared instances (one per backing scale)
 
@@ -212,15 +214,15 @@ final class FontShaper: MacOSMainActor {
 
     /// Drops this shaper's shaped-row and box-drawing caches.
     func purgeCaches() {
-        #if THURM_RUST_RENDERER
         if let rows = glyphs.rustRows { thurm_rows_clear(rows.handle) }
-        #endif
+        #if DEBUG
         rowCache.purge()
         scratchKey.removeAll(keepingCapacity: false)
         scratchUnits.removeAll(keepingCapacity: false)
         scratchMap.removeAll(keepingCapacity: false)
         scratchBlankAfter.removeAll(keepingCapacity: false)
         boxCache.removeAll(keepingCapacity: false)
+        #endif
     }
 
     /// Family of the bundled icon font (Resources/fonts/SymbolsNerdFontMono-Regular.ttf).
@@ -255,6 +257,7 @@ final class FontShaper: MacOSMainActor {
     let strikeOffset: Int
     let glyphs: GlyphCache
 
+    #if DEBUG
     private var fontList: [CTFont] = []
     private var fontIndex: [String: Int] = [:]
     /// Pointer-identity cache for retained `CTFont` instances in `fontList`.
@@ -294,6 +297,7 @@ final class FontShaper: MacOSMainActor {
     }
     private var boxCache: [UInt32: [BoxRect]] = [:]
     private let fontAttributeKey = NSAttributedString.Key(rawValue: kCTFontAttributeName as String)
+    #endif
 
     init?(config: any FontSettings, fontSize: CGFloat, scale: CGFloat, device: MTLDevice,
           glyphCache: GlyphCache? = nil) {
@@ -315,8 +319,10 @@ final class FontShaper: MacOSMainActor {
         let italic = face(config.fontFamilyItalic, .traitItalic)
         let boldItalic = face(config.fontFamilyBoldItalic ?? config.fontFamilyBold, [.traitBold, .traitItalic])
         styleFonts = [regular, bold, italic, boldItalic]
+        #if DEBUG
         ligaturesDisabled = FontShaper.areLigaturesDisabled(config.fontFeatures)
         asciiFastPathDisabledByFeatures = FontShaper.hasUnsafeEnabledFeature(config.fontFeatures)
+        #endif
 
         // Cell metrics from the primary font.
         let ascent = CTFontGetAscent(regular)
@@ -349,7 +355,9 @@ final class FontShaper: MacOSMainActor {
             return nil
         }
         glyphs = cache
+        #if DEBUG
         buildASCIIFastTables()
+        #endif
     }
 
     // MARK: Font construction
@@ -553,7 +561,8 @@ final class FontShaper: MacOSMainActor {
         return named(best.0, size: size, extra: extra)?.0
     }
 
-    // MARK: Font registry
+    #if DEBUG
+    // MARK: Reference shaper for parity tests
 
     /// OpenType feature tags verified to perform only context-free single-glyph substitutions on
     /// ASCII so isolated-scalar lookup matches CoreText. Any other enabled feature (`val != 0`,
@@ -782,7 +791,7 @@ final class FontShaper: MacOSMainActor {
     /// Shapes one grid row. Cached by content, so unchanged rows are not reshaped.
     func shapeRow(_ cells: UnsafeBufferPointer<thurm_cell>, clusters: [Int: String]) -> [ShapedGlyph] {
         let cols = cells.count
-        // Keep concealed text out of Core Text and the cache, including on Swift fallback.
+        // Keep concealed text out of Core Text and the cache.
         let clusters = clusters.isEmpty ? clusters : clusters.filter {
             cells.indices.contains($0.key) && cells[$0.key].flags & CellFlag.hidden == 0
         }
@@ -1078,4 +1087,5 @@ final class FontShaper: MacOSMainActor {
             }
         }
     }
+    #endif
 }

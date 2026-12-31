@@ -1,4 +1,4 @@
-#if THURM_RUST_RENDERER && os(macOS)
+#if os(macOS) || targetEnvironment(simulator)
 import CryptoKit
 import CThurm
 import Darwin
@@ -25,7 +25,12 @@ final class RendererReconnectTests: XCTestCase {
         let pane = try XCTUnwrap(UInt64(id))
         let socket = URL(fileURLWithPath: path).resolvingSymlinksInPath()
         let dir = socket.deletingLastPathComponent()
+        #if targetEnvironment(simulator)
+        // The host launches the disposable daemon. Its socket path must fit sun_path.
+        let tmp = URL(fileURLWithPath: "/private/tmp", isDirectory: true).resolvingSymlinksInPath()
+        #else
         let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        #endif
         var parent = stat()
         var file = stat()
         guard path.hasPrefix("/"),
@@ -88,7 +93,11 @@ final class RendererReconnectTests: XCTestCase {
         guard width <= 8192, height <= 8192, width * height <= 16_777_216 else {
             return XCTFail("Test viewport exceeds capture limits")
         }
+        #if os(macOS)
         let layer = SchedulingTestMetalLayer()
+        #else
+        let layer = SmoothReflowAndRendererPolishTests.OffscreenMetalLayer()
+        #endif
         layer.device = device
         layer.presentsWithTransaction = true
         layer.drawableSize = CGSize(width: width, height: height)
@@ -111,7 +120,7 @@ final class RendererReconnectTests: XCTestCase {
             texture.getBytes($0.baseAddress!, bytesPerRow: texture.width * 4,
                              from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
         }
-        print("FRAME", RustRenderer.enabled ? "rust" : "swift", "live", SHA256.hash(data: pixels))
+        print("FRAME", "rust", "live", SHA256.hash(data: pixels))
     }
 }
 #endif

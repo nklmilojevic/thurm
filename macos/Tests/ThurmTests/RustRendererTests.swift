@@ -1,4 +1,3 @@
-#if THURM_RUST_RENDERER
 import CoreText
 import CryptoKit
 import CThurm
@@ -36,7 +35,7 @@ final class RustRendererTests: XCTestCase {
     private var drawSeconds = 0.0
 
     private func record(_ data: Data, _ label: String) {
-        print("FRAME", RustRenderer.enabled ? "rust" : "swift", label, SHA256.hash(data: data))
+        print("FRAME", "rust", label, SHA256.hash(data: data))
     }
 
     private func renderer() -> TerminalRenderer {
@@ -238,7 +237,7 @@ final class RustRendererTests: XCTestCase {
         for effect in 1...4 {
             func capture() throws -> Data {
                 let shaper = try XCTUnwrap(FontShaper(config:ReferenceFont(),fontSize:14,scale:1,device:device))
-                if RustRenderer.enabled { XCTAssertNotNil(shaper.glyphs.rustRows) }
+                XCTAssertNotNil(shaper.glyphs.rustRows)
                 let (texture,_,_) = try render(renderer(),layer:layer,shaper:shaper,cols:80,tick:1,full:true,effect:effect)
                 if effect == 4 { XCTAssertEqual(texture.width,80*shaper.cellWidth+8-63) }
                 return read(texture)
@@ -265,7 +264,7 @@ final class RustRendererTests: XCTestCase {
             let actual = read(texture)
             let reference = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14,
                                                        scale: tick < 4 ? 1 : 2, device: device))
-            if RustRenderer.enabled { XCTAssertNotNil(reference.glyphs.rustRows) }
+            XCTAssertNotNil(reference.glyphs.rustRows)
             let (fresh, _, _) = try render(renderer(), layer: layer, shaper: reference,
                                           cols: cols, tick: tick, full: true, scroll: scroll)
             XCTAssertEqual(actual, read(fresh), "Frame \(tick)")
@@ -331,7 +330,7 @@ final class RustRendererTests: XCTestCase {
             let (texture, _, _) = try render(cached, layer: layer, shaper: shaper, cols: 80,
                                              tick: tick, full: tick == 0 || tick == 3, effect: effect)
             let bytes = read(texture)
-            if RustRenderer.enabled && effect == 5 { XCTAssertGreaterThan(cached.lastDirectQuadCount, 0) }
+            if effect == 5 { XCTAssertGreaterThan(cached.lastDirectQuadCount, 0) }
             let (fresh, _, _) = try render(renderer(), layer: layer, shaper: shaper, cols: 80,
                                           tick: tick, full: true, effect: effect)
             XCTAssertEqual(bytes, read(fresh))
@@ -349,7 +348,7 @@ final class RustRendererTests: XCTestCase {
             let (texture, _, _) = try render(cached, layer: layer, shaper: shaper, cols: 80,
                                              tick: tick, full: tick == 0, scroll: scroll, effect: effect)
             let bytes = read(texture)
-            if RustRenderer.enabled { XCTAssertGreaterThan(cached.lastDirectQuadCount, 0) }
+            XCTAssertGreaterThan(cached.lastDirectQuadCount, 0)
             let (fresh, _, _) = try render(renderer(), layer: layer, shaper: shaper, cols: 80,
                                           tick: tick, full: true, scroll: scroll, effect: effect)
             XCTAssertEqual(bytes, read(fresh), "Scroll and cursor frame \(tick)")
@@ -375,7 +374,7 @@ final class RustRendererTests: XCTestCase {
         let cached = renderer()
         let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
         workload = "2"
-        let mode = RustRenderer.enabled ? "rust" : "swift"
+        let mode = "rust"
         var overBudget = 0
         let started = CACurrentMediaTime()
         let cpu = clock()
@@ -414,7 +413,7 @@ final class RustRendererTests: XCTestCase {
             for index in 0..<3 {
                 workload = String((trial + index) % 3)
                 var reference: Data?
-                for direct in RustRenderer.enabled ? [trial.isMultiple(of: 2), !trial.isMultiple(of: 2)] : [false] {
+                for direct in [trial.isMultiple(of: 2), !trial.isMultiple(of: 2)] {
                     let cached = renderer()
                     cached.disableDirectPackingForTesting = !direct
                     let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
@@ -438,7 +437,7 @@ final class RustRendererTests: XCTestCase {
                             }
                         }
                     }
-                    let mode = direct ? "direct" : (RustRenderer.enabled ? "staged" : "swift")
+                    let mode = direct ? "direct" : "staged"
                     for (metric, times) in [("draw", draw), ("wall", wall), ("gpu", gpu)] {
                         let samples = times.sorted()
                         print("PACK", trial, workload, mode, metric, samples[49], samples[94], samples[98])
@@ -476,7 +475,7 @@ final class RustRendererTests: XCTestCase {
                     let last = read(texture)
                     XCTAssertNotEqual(first, last)
                     let reference = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
-                    if RustRenderer.enabled { XCTAssertNotNil(reference.glyphs.rustRows) }
+                    XCTAssertNotNil(reference.glyphs.rustRows)
                     let (fresh, _, _) = try render(renderer(), layer: layer, shaper: reference,
                                                   cols: 80, tick: tick, full: true)
                     XCTAssertEqual(last, read(fresh))
@@ -490,4 +489,3 @@ final class RustRendererTests: XCTestCase {
         }
     }
 }
-#endif

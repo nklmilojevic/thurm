@@ -32,6 +32,8 @@ void thurm_rows_clear(thurm_rows *cache);
 void thurm_rows_free(thurm_rows *cache);
 /* Textures and untaken slices are borrowed until the next mutation or free. */
 const void *thurm_rows_texture(const thurm_rows *cache, bool color);
+// Replaces the gray texture and increments its epoch on success. Rebuild cached rows.
+bool thurm_rows_reset_gray(thurm_rows *cache);
 uint64_t thurm_rows_epoch(const thurm_rows *cache, bool color);
 bool thurm_rows_lookup(thurm_rows *cache, const void *font, uint16_t glyph, bool color,
                        uint8_t span, uint16_t width, uint16_t height, uint16_t baseline,
