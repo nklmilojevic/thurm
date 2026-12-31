@@ -1,0 +1,266 @@
+#if THURM_RUST_RENDERER
+import CoreText
+import CryptoKit
+import CThurm
+import Metal
+import QuartzCore
+import XCTest
+@testable import Thurm
+
+#if os(macOS)
+private typealias CaptureLayer = SchedulingTestMetalLayer
+#else
+private typealias CaptureLayer = SmoothReflowAndRendererPolishTests.OffscreenMetalLayer
+#endif
+
+private struct ReferenceFont: FontSettings {
+    var fontFamily = "Menlo"
+    let fontFallback: [String] = []
+    let fontFamilyBold: String? = nil
+    let fontFamilyItalic: String? = nil
+    let fontFamilyBoldItalic: String? = nil
+    let lineHeight: CGFloat = 1
+    let letterSpacing: CGFloat = 0
+    var fontThicken = false
+    let thickenStrength: CGFloat = 0.5
+    let nerdFontSymbols = false
+    let fontFeatures = ["+liga", "+calt"]
+}
+
+@MainActor
+final class RustRendererTests: XCTestCase {
+    private let rows = 24
+    private let cycle = ProcessInfo.processInfo.environment["DENSE"] == "2"
+    private let dense = ["1","2"].contains(ProcessInfo.processInfo.environment["DENSE"] ?? "")
+
+    private func record(_ data: Data, _ label: String) {
+        print("FRAME", RustRenderer.enabled ? "rust" : "swift", label, SHA256.hash(data: data))
+    }
+
+    private func renderer() -> TerminalRenderer {
+        let pixels: [UInt8] = [255, 32, 64, 255, 32, 255, 64, 255,
+                               64, 32, 255, 255, 255, 255, 32, 255]
+        return TerminalRenderer(imageCache: ImageTextureCache(cap: 1 << 20),
+            imageProvider: ImageProvider(serial: { _, _ in 1 }, withPixels: { _, _, body in
+                pixels.withUnsafeBufferPointer { body(2, 2, $0.baseAddress) }
+            }))
+    }
+
+    private func frame(cols: Int, tick: Int, full: Bool) -> (thurm_grid_info, [thurm_cell], [[Int: String]]) {
+        let value = cycle ? tick % 3 : tick
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.generation = UInt64(tick + 1)
+        info.dirty_rows = full ? .max : 1 << (rows - 1)
+        info.modes = TermMode.showCursor
+        info.cursor_row = UInt16(rows - 1)
+        info.cursor_col = 18
+        info.cursor_color = 0xF5E0DC
+        info.cursor_text_color = 0x1E1E2E
+        info.foreground = 0xCDD6F4
+        info.background = 0x1E1E2E
+        info.selection_fg = info.background
+        info.selection_bg = 0x89B4FA
+        var blank = thurm_cell()
+        blank.ch = 32
+        blank.fg = info.foreground
+        blank.bg = info.background
+        blank.ul = kNoColor
+        blank.flags = CellFlag.defaultBackground
+        var cells = Array(repeating: blank, count: rows * cols)
+        var clusters = Array(repeating: [Int: String](), count: rows)
+        for row in 0..<rows {
+            let line: String
+            switch row {
+            case 0: line = "╭── Thurm ──┬── build ──╮"
+            case 1: line = "│ e\u{301} 中文 🦀 │ fi -> != │"
+            case 2: line = "╰───────────┴───────────╯"
+            case rows - 1: line = "$ progress: \(10000 + value)%"
+            default: line = "  \(dense ? 10000 + value*24 + row : row)   fn update(frame: &Grid) -> Result<(), Error> { Ok(()) }"
+            }
+            var col = 0
+            for character in line {
+                let wide = "中文🦀".contains(character)
+                guard col + (wide ? 2 : 1) <= cols else { break }
+                let i = row * cols + col
+                cells[i].ch = character.unicodeScalars.first!.value
+                if character.unicodeScalars.count > 1 { clusters[row][col] = String(character) }
+                if row == 4 && (6..<21).contains(col) { cells[i].flags |= CellFlag.selected }
+                if wide {
+                    cells[i].flags |= CellFlag.wide
+                    cells[i + 1].flags |= CellFlag.wideSpacer
+                }
+                col += wide ? 2 : 1
+            }
+        }
+        return (info, cells, clusters)
+    }
+
+    private func render(_ renderer: TerminalRenderer, layer: CaptureLayer, shaper: FontShaper,
+                        cols: Int, tick: Int, full: Bool, scroll: Float = 0, effect: Int = 0) throws -> (MTLTexture, Double, Double) {
+        let width = cols * shaper.cellWidth + 8
+        let height = rows * shaper.cellHeight + 8
+        layer.drawableSize = CGSize(width: width, height: height)
+        let frameData = frame(cols: cols, tick: tick, full: full)
+        var (info,cells) = (frameData.0,frameData.1)
+        let clusters = frameData.2
+        if effect != 0 {
+            for col in 1..<30 { cells[6*cols + col].flags |= CellFlag.underline }
+            for col in 1..<30 { cells[7*cols + col].flags |= CellFlag.undercurl }
+            info.cursor_row = 5
+            if effect == 4 { layer.drawableSize = CGSize(width:width-63,height:height-41) }
+        }
+        renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
+        var image = thurm_image_placement()
+        image.image = 1
+        image.placement = 1
+        image.col = 30
+        image.cols = 5
+        image.rows = 3
+        renderer.snapshot.setImages([image])
+        var params = RenderParams(pane: .local(1), shaper: shaper, padX: 4, padY: 4,
+            viewportWidth: width, viewportHeight: height, focused: true, cursorOn: true,
+            cursorThickness: 2, dim: 0, dimFill: 0, flash: 0, opacity: 1,
+            themeBackground: info.background, themeForeground: info.foreground,
+            hoverLink: 0, hoverSpan: nil, scrollY: scroll)
+        if effect != 0 {
+            params.opacity = 0.62
+            params.dim = 0.18
+            params.flash = 0.22
+            params.copyPulseProgress = 0.24
+            params.copyPulseIntensity = 0.85
+            params.bandScroll = BandScrollParams(topRow:3,bottomRow:rows,leftCol:1,rightCol:cols,offsetY:3)
+            if effect > 1 {
+                let pipeline = try XCTUnwrap(CursorShaderPipelineCache.shared?.pipeline(for:.preset(.comet)))
+                params.cursorTrailPipeline = pipeline
+                var u = CursorShaderUniforms()
+                u.iResolution = SIMD3(Float(width + (effect == 3 ? 2 : 0)),Float(height),1)
+                u.iCurrentCursor = SIMD4(300,180,14,24)
+                u.iPreviousCursor = SIMD4(40,70,14,24)
+                u.iCurrentCursorColor = SIMD4(1,0.6,0.3,1)
+                u.iPreviousCursorColor = SIMD4(0.1,0.6,1,1)
+                u.iTime = 0.08
+                u.iTimeDelta = 0.016
+                u.iFrame = 5
+                params.cursorTrailUniforms = u
+            }
+        }
+        var submitted: MTLCommandBuffer?
+        params.onSubmit = { commands, _ in submitted = commands }
+        let start = CACurrentMediaTime()
+        let drawn = renderer.draw(layer: layer, params: params)
+        guard drawn, let commands = submitted else { throw CaptureError.missingFrame }
+        commands.waitUntilCompleted()
+        let elapsed = CACurrentMediaTime() - start
+        XCTAssertEqual(commands.status, .completed, "\(String(describing: commands.error))")
+        let texture = try XCTUnwrap(layer.lastDrawable?.texture)
+        return (texture, elapsed, commands.gpuEndTime - commands.gpuStartTime)
+    }
+
+    private enum CaptureError: Error { case missingFrame }
+
+    private func read(_ texture: MTLTexture) -> Data {
+        var data = Data(count: texture.width * texture.height * 4)
+        data.withUnsafeMutableBytes {
+            texture.getBytes($0.baseAddress!, bytesPerRow: texture.width * 4,
+                             from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
+        }
+        return data
+    }
+
+    private func makeLayer() throws -> CaptureLayer {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal unavailable")
+        let layer = CaptureLayer()
+        layer.device = try XCTUnwrap(MetalContext.shared?.device)
+        layer.presentsWithTransaction = true
+        return layer
+    }
+
+    func testLayerPass() throws {
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        var baseline = Data()
+        for effect in 1...4 {
+            func capture() throws -> Data {
+                let shaper = try XCTUnwrap(FontShaper(config:ReferenceFont(),fontSize:14,scale:1,device:device))
+                if RustRenderer.enabled { XCTAssertNotNil(shaper.glyphs.rustRows) }
+                let (texture,_,_) = try render(renderer(),layer:layer,shaper:shaper,cols:80,tick:1,full:true,effect:effect)
+                if effect == 4 { XCTAssertEqual(texture.width,80*shaper.cellWidth+8-63) }
+                return read(texture)
+            }
+            let actual = try capture()
+            record(actual, "effects-\(effect)")
+            if effect == 1 { baseline = actual }
+            if effect == 2 { XCTAssertNotEqual(actual,baseline,"Comet must change pixels") }
+            if effect == 3 { XCTAssertEqual(actual,baseline,"Stale resolution must suppress trail") }
+        }
+    }
+
+    func testReferenceFrames() throws {
+        let layer = try makeLayer()
+        let cached = renderer()
+        let device = try XCTUnwrap(layer.device)
+        let standard = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
+        let retina = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
+        for (tick, cols) in [80, 80, 61, 95, 80, 80].enumerated() {
+            let shaper = tick < 4 ? standard : retina
+            let scroll: Float = tick == 5 ? 2.5 : 0
+            let (texture, _, _) = try render(cached, layer: layer, shaper: shaper,
+                                             cols: cols, tick: tick, full: tick != 1, scroll: scroll)
+            let actual = read(texture)
+            let reference = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14,
+                                                       scale: tick < 4 ? 1 : 2, device: device))
+            if RustRenderer.enabled { XCTAssertNotNil(reference.glyphs.rustRows) }
+            let (fresh, _, _) = try render(renderer(), layer: layer, shaper: reference,
+                                          cols: cols, tick: tick, full: true, scroll: scroll)
+            XCTAssertEqual(actual, read(fresh), "Frame \(tick)")
+            XCTAssertGreaterThan(Set(actual).count, 16)
+            let imageOffset = ((4 + shaper.cellHeight / 2) * texture.width + 4 + 31 * shaper.cellWidth) * 4
+            XCTAssertGreaterThan(actual[imageOffset + 2], actual[imageOffset + 1], "Red image quadrant")
+            record(actual, "frame-\(tick)")
+        }
+    }
+
+    // Opt in with THURM_RENDER_BENCH=1 in a release build. Measures a serialized
+    // draw through GPU completion, excluding fixture generation and pixel readback.
+    func testDrawLatency() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["THURM_RENDER_BENCH"] == "1")
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
+        let cached = renderer()
+        var wall = [Double]()
+        var gpu = [Double]()
+        var first = Data()
+        for tick in 0...110 {
+            try autoreleasepool {
+                let (texture, elapsed, gpuTime) = try render(cached, layer: layer, shaper: shaper,
+                                                             cols: 80, tick: tick, full: dense || tick == 0)
+                if tick == 0 {
+                    first = read(texture)
+                    print("First draw ms", elapsed * 1000, device.name, texture.width, texture.height)
+                } else if tick > 10 {
+                    XCTAssertGreaterThan(cached.lastRebuiltRowCount, dense ? 19 : 0)
+                    wall.append(elapsed * 1000)
+                    gpu.append(gpuTime * 1000)
+                }
+                if tick == 110 {
+                    let last = read(texture)
+                    XCTAssertNotEqual(first, last)
+                    let reference = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
+                    if RustRenderer.enabled { XCTAssertNotNil(reference.glyphs.rustRows) }
+                    let (fresh, _, _) = try render(renderer(), layer: layer, shaper: reference,
+                                                  cols: 80, tick: tick, full: true)
+                    XCTAssertEqual(last, read(fresh))
+                }
+            }
+        }
+        for (metric, values) in [("draw", wall), ("gpu", gpu)] {
+            let samples = values.sorted()
+            print("Baseline", metric, "ms n", samples.count, "p50", samples[49],
+                  "p95", samples[94], "p99", samples[98])
+        }
+    }
+}
+#endif

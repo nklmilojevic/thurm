@@ -3,6 +3,18 @@ import Metal
 import QuartzCore
 import CThurm
 
+#if THURM_RUST_RENDERER
+private final class RustQuadRing {
+    let handle = thurm_ring_new()
+    deinit { thurm_ring_free(handle) }
+}
+
+enum RustRenderer {
+    // Choose once for the entire process. Switching live would invalidate cached atlas coordinates.
+    static let enabled = ProcessInfo.processInfo.environment["THURM_RENDERER"] != "swift"
+}
+#endif
+
 // MARK: - GPU instance format
 
 /// One instanced quad. Must match `struct Quad` in the shader (64 bytes).
@@ -237,7 +249,7 @@ struct RowReflowStrip: Equatable, Sendable {
     var isMatched: Bool
 }
 
-/// Deterministic, pure-Swift planner that matches rows across previous and new snapshots
+/// Deterministic planner that matches rows across previous and new snapshots
 /// and computes sliding/fading horizontal strips for smooth resize transitions.
 enum RowReflowPlanner {
     static func shouldAnimate(oldModes: UInt32,
@@ -330,6 +342,18 @@ enum RowReflowPlanner {
         let m = old.count
         let n = new.count
         guard m > 0, n > 0 else { return Array(repeating: nil, count: n) }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            func signature(_ row: RowSignature) -> thurm_reflow_signature {
+                thurm_reflow_signature(full_hash: row.fullHash, prefix_hash: row.prefixHash,
+                                       blank: row.isBlank ? 1 : 0, prefix_valid: row.prefixLen >= 8 ? 1 : 0)
+            }
+            var indices = [Int](repeating: -1, count: n)
+            if thurm_reflow_match(old.map(signature), m, new.map(signature), n, oldCols != newCols, &indices, n) {
+                return indices.map { $0 < 0 ? nil : $0 }
+            }
+        }
+        #endif
 
         @inline(__always)
         func score(_ oi: Int, _ ni: Int) -> Int64 {
@@ -434,6 +458,23 @@ enum RowReflowPlanner {
                      viewportHeight: Float,
                      progress: Float) -> [RowReflowStrip] {
         guard !newRows.isEmpty, newCellHeight > 0, viewportHeight > 0 else { return [] }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let layout = thurm_reflow_layout(old_height: oldCellHeight, new_height: newCellHeight,
+                                             old_pad: oldPadY, new_pad: newPadY,
+                                             viewport: viewportHeight, progress: progress)
+            let indices = newRows.indices.map { $0 < matched.count ? (matched[$0] ?? -1) : -1 }
+            let capacity = newRows.count + 2
+            var strips = [thurm_reflow_strip](repeating: thurm_reflow_strip(), count: capacity)
+            let count = thurm_reflow_plan(indices, indices.count, layout, &strips, capacity)
+            if count >= 0 {
+                return strips.prefix(count).map {
+                    RowReflowStrip(sourceTop: $0.source_top, destTop: $0.dest_top, height: $0.height,
+                                   opacity: $0.opacity, isMatched: $0.matched != 0)
+                }
+            }
+        }
+        #endif
         let t = min(1, max(0, progress))
         let revealOpacity = t * t * (3 - 2 * t)
         var unmatchedStrips: [RowReflowStrip] = []
@@ -828,6 +869,37 @@ fragment float4 resize_transition_fragment(ResizeVOut in [[stage_in]],
 
 // MARK: - Shared Metal state
 
+enum ThurmMetalCompiler {
+    static func library(device: MTLDevice, source: String) throws -> MTLLibrary {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            var failure: UnsafeMutableRawPointer?
+            guard let library = thurm_metal_library(device, source, &failure) else {
+                throw error(failure, "Could not compile Metal library")
+            }
+            return library
+        }
+        #endif
+        return try device.makeLibrary(source: source, options: nil)
+    }
+
+    #if THURM_RUST_RENDERER
+    private static func error(_ failure: UnsafeMutableRawPointer?, _ message: String) -> NSError {
+        if let failure { return Unmanaged<NSError>.fromOpaque(failure).takeRetainedValue() }
+        return NSError(domain: "ThurmMetal", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    static func pipeline(device: MTLDevice, library: MTLLibrary, kind: UInt32,
+                         label: String, cursorFragment: String? = nil) throws -> MTLRenderPipelineState {
+        var failure: UnsafeMutableRawPointer?
+        guard let pipeline = thurm_metal_pipeline(device, library, kind, label, cursorFragment, &failure) else {
+            throw error(failure, "Could not build \(label)")
+        }
+        return pipeline
+    }
+    #endif
+}
+
 final class MetalContext: @unchecked Sendable {
     static let shared: MetalContext? = MetalContext()
 
@@ -892,6 +964,12 @@ final class MetalContext: @unchecked Sendable {
     private static func makeQuadPipeline(device: MTLDevice, library: MTLLibrary,
                                          label: String, pulseEnabled: Bool,
                                          cover: Bool) throws -> MTLRenderPipelineState {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let kind = cover ? THURM_PIPELINE_COVER : (pulseEnabled ? THURM_PIPELINE_PULSE : THURM_PIPELINE_QUAD)
+            return try ThurmMetalCompiler.pipeline(device: device, library: library, kind: kind, label: label)
+        }
+        #endif
         let constants = MTLFunctionConstantValues()
         var pulse = pulseEnabled
         constants.setConstantValue(&pulse, type: .bool, index: 0)
@@ -927,6 +1005,12 @@ final class MetalContext: @unchecked Sendable {
                                            vertexName: String, fragmentName: String,
                                            crossFadeDestination: Bool,
                                            label: String) throws -> MTLRenderPipelineState {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let kind = crossFadeDestination ? THURM_PIPELINE_TRANSITION : THURM_PIPELINE_STRIP
+            return try ThurmMetalCompiler.pipeline(device: device, library: library, kind: kind, label: label)
+        }
+        #endif
         guard let vfn = library.makeFunction(name: vertexName),
               let ffn = library.makeFunction(name: fragmentName) else {
             throw NSError(domain: "ThurmMetal", code: 2,
@@ -994,8 +1078,17 @@ final class MetalContext: @unchecked Sendable {
             self.commitLock.unlock()
         }
         commitLock.lock()
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            thurm_commit(commands)
+        } else {
+            commands.enqueue()
+            commands.commit()
+        }
+        #else
         commands.enqueue()
         commands.commit()
+        #endif
         if countsAsFrame {
             _commitCount &+= 1
         }
@@ -1023,7 +1116,7 @@ final class MetalContext: @unchecked Sendable {
         self.device = device
         self.queue = queue
         do {
-            let library = try device.makeLibrary(source: shaderSource, options: nil)
+            let library = try ThurmMetalCompiler.library(device: device, source: shaderSource)
             self.library = library
             pipeline = try Self.makeQuadPipeline(device: device, library: library,
                                                  label: "Thurm quads",
@@ -2538,6 +2631,9 @@ final class TerminalRenderer: MacOSMainActor {
     private var quadBuffers: [MTLBuffer?] = Array(repeating: nil, count: bufferCount)
     private var quadBufferIndex = 0
     private let inFlight = DispatchSemaphore(value: bufferCount)
+    #if THURM_RUST_RENDERER
+    private let rustRing = RustRenderer.enabled ? RustQuadRing() : nil
+    #endif
     private var allQuads: [QuadInstance] = []
     private var segments: [DrawSegment] = []
     /// Another frame right away: an image's pixels haven't arrived, or a downscale goes on.
@@ -2980,9 +3076,9 @@ final class TerminalRenderer: MacOSMainActor {
     }
 
     private func buildQuadsWithAtlasRetry(_ p: RenderParams, device: MTLDevice) {
-        let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0)
+        let epochs = (p.shaper.glyphs.grayTextureEpoch, p.shaper.glyphs.colorTextureEpoch)
         buildQuads(p, device: device)
-        if epochs != (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0) {
+        if epochs != (p.shaper.glyphs.grayTextureEpoch, p.shaper.glyphs.colorTextureEpoch) {
             retryAt = nil
             buildQuads(p, device: device)
         }
@@ -2997,16 +3093,6 @@ final class TerminalRenderer: MacOSMainActor {
                                  ctx: MetalContext,
                                  useRingBuffer: Bool,
                                  acquiredRingPermit: inout Bool) -> Bool {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = targetTexture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(clear.x * clear.w),
-                                                            green: Double(clear.y * clear.w),
-                                                            blue: Double(clear.z * clear.w),
-                                                            alpha: Double(clear.w))
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
-
         // Assemble all quads into one buffer, in paint order.
         allQuads.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
@@ -3043,10 +3129,6 @@ final class TerminalRenderer: MacOSMainActor {
         let overlayStart = segments.count
         append(overlay, clip: .full)
 
-        encoder.setRenderPipelineState(ctx.pipeline)
-        encoder.setViewport(MTLViewport(originX: 0, originY: 0,
-                                        width: Double(targetWidth), height: Double(targetHeight),
-                                        znear: 0, zfar: 1))
         let rects = Self.scissorRects(viewportWidth: p.viewportWidth,
                                       viewportHeight: p.viewportHeight,
                                       drawableWidth: targetWidth,
@@ -3091,12 +3173,6 @@ final class TerminalRenderer: MacOSMainActor {
             displayP3: p.colors.displayP3 ? 1 : 0,
             linearBlending: p.linearBlending ? 1 : 0
         )
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 1)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(p.shaper.glyphs.gray.texture, index: 0)
-        encoder.setFragmentTexture(p.shaper.glyphs.color?.texture ?? ctx.emptyTexture, index: 1)
-        encoder.setFragmentTexture(ctx.emptyTexture, index: 2)
-
         let stride = MemoryLayout<QuadInstance>.stride
         let quadBuffer: MTLBuffer?
         if !allQuads.isEmpty {
@@ -3112,12 +3188,72 @@ final class TerminalRenderer: MacOSMainActor {
                 allQuads.withUnsafeBytes { raw in
                     if let base = raw.baseAddress { quadBuffer.contents().copyMemory(from: base, byteCount: raw.count) }
                 }
-                encoder.setVertexBuffer(quadBuffer, offset: 0, index: 0)
             }
         } else {
             quadBuffer = nil
         }
 
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            guard allQuads.isEmpty || quadBuffer != nil else { return false }
+            guard stride == 64, MemoryLayout<ShaderUniforms>.stride == 80,
+                  MemoryLayout<CursorShaderUniforms>.stride == 128,
+                  segments.count <= 65_536 else { return false }
+            func ptr(_ obj: AnyObject?) -> UnsafeRawPointer? {
+                obj.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
+            }
+            func clip(_ r: MTLScissorRect) -> thurm_pass_clip {
+                thurm_pass_clip(x: r.x, y: r.y, w: r.width, h: r.height)
+            }
+            let gray = p.shaper.glyphs.grayTexture
+            let color = p.shaper.glyphs.colorTexture ?? ctx.emptyTexture
+            let trail = useRingBuffer && p.cursorTrailUniforms != nil ? p.cursorTrailPipeline : nil
+            var input = thurm_pass_input(
+                commands: ptr(commands), target: ptr(targetTexture), buffer: ptr(quadBuffer),
+                gray: ptr(gray), color: ptr(color), empty: ptr(ctx.emptyTexture),
+                normal: ptr(ctx.pipeline), selection: ptr(selectionPipeline),
+                cover: ptr(ctx.coverPipeline), trail: ptr(trail),
+                r: clear.x, g: clear.y, b: clear.z, a: clear.w,
+                full: clip(rects.full), grid: clip(rects.clip), band: clip(bandRect))
+            var draws = [thurm_pass_segment]()
+            draws.reserveCapacity(segments.count)
+            for (index, segment) in segments.enumerated() {
+                let mode: UInt32 = segment.clip == .full ? 0 : (segment.clip == .grid ? 1 : 2)
+                let kind: UInt32 = index >= overlayStart ? 2 : (segment.isSelection ? 1 : 0)
+                draws.append(thurm_pass_segment(start: segment.start, count: segment.count,
+                                                texture: ptr(segment.texture), clip: mode, kind: kind))
+            }
+            var band = uniforms
+            if hasBandCursorSwitch { band.cursorRect = bandCursorRect }
+            var cursor = p.cursorTrailUniforms ?? CursorShaderUniforms()
+            return withExtendedLifetime((commands, targetTexture, quadBuffer, gray, color, ctx,
+                                         selectionPipeline, trail, segments)) {
+                thurm_encode_pass(&input, draws, draws.count, &uniforms, &band, &cursor)
+            }
+        }
+        #endif
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = targetTexture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(clear.x * clear.w),
+                                                            green: Double(clear.y * clear.w),
+                                                            blue: Double(clear.z * clear.w),
+                                                            alpha: Double(clear.w))
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
+
+        encoder.setRenderPipelineState(ctx.pipeline)
+        encoder.setViewport(MTLViewport(originX: 0, originY: 0,
+                                        width: Double(targetWidth), height: Double(targetHeight),
+                                        znear: 0, zfar: 1))
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(p.shaper.glyphs.grayTexture, index: 0)
+        encoder.setFragmentTexture(p.shaper.glyphs.colorTexture ?? ctx.emptyTexture, index: 1)
+        encoder.setFragmentTexture(ctx.emptyTexture, index: 2)
+
+        if let quadBuffer { encoder.setVertexBuffer(quadBuffer, offset: 0, index: 0) }
         var activePipeline: MTLRenderPipelineState? = ctx.pipeline
         var uniformsInBand = false
         func encodeSegments(_ range: Range<Int>) {
@@ -3207,6 +3343,20 @@ final class TerminalRenderer: MacOSMainActor {
                                            fallbackClear: SIMD4<Float>,
                                            commands: MTLCommandBuffer,
                                            ctx: MetalContext) -> Bool {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let rows = strips.map {
+                thurm_metal_strip(source_top: $0.sourceTop, dest_top: $0.destTop,
+                                  height: $0.height, opacity: $0.opacity)
+            }
+            return rows.withUnsafeBufferPointer { batch in
+                thurm_metal_resize(commands, targetTexture, sceneTex, prevTex,
+                                   ctx.rowStripPipeline, ctx.resizeTransitionPipeline,
+                                   batch.baseAddress, batch.count, prevOffset.x, prevOffset.y, progress,
+                                   fallbackClear.x, fallbackClear.y, fallbackClear.z, fallbackClear.w)
+            }
+        }
+        #endif
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = targetTexture
         pass.colorAttachments[0].loadAction = .clear
@@ -3351,9 +3501,7 @@ final class TerminalRenderer: MacOSMainActor {
         }
         var acquiredRingPermit = false
         defer {
-            if acquiredRingPermit {
-                inFlight.signal()
-            }
+            if acquiredRingPermit { finishQuadBuffer(nil) }
         }
 
         // Shared by both `buildQuads` passes below: the bound is per draw.
@@ -3379,8 +3527,7 @@ final class TerminalRenderer: MacOSMainActor {
                                   useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit)
             else { return false }
             if acquiredRingPermit {
-                let sem = self.inFlight
-                commands.addCompletedHandler { _ in sem.signal() }
+                finishQuadBuffer(commands)
                 acquiredRingPermit = false
             }
             p.onSubmit?(commands, drawable)
@@ -3472,8 +3619,7 @@ final class TerminalRenderer: MacOSMainActor {
                                   useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit)
             else { return false }
             if acquiredRingPermit {
-                let sem = self.inFlight
-                commands.addCompletedHandler { _ in sem.signal() }
+                finishQuadBuffer(commands)
                 acquiredRingPermit = false
             }
             p.onSubmit?(commands, drawable)
@@ -3536,8 +3682,7 @@ final class TerminalRenderer: MacOSMainActor {
             return false
         }
         if acquiredRingPermit {
-            let sem = self.inFlight
-            commands.addCompletedHandler { _ in sem.signal() }
+            finishQuadBuffer(commands)
             acquiredRingPermit = false
         }
         p.onSubmit?(commands, drawable)
@@ -3562,6 +3707,15 @@ final class TerminalRenderer: MacOSMainActor {
                                   drawable: any CAMetalDrawable,
                                   layer: CAMetalLayer,
                                   ctx: MetalContext) {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let transaction = layer.presentsWithTransaction
+            if transaction { ctx.commit(commands) }
+            thurm_present(commands, drawable, transaction)
+            if !transaction { ctx.commit(commands) }
+            return
+        }
+        #endif
         if layer.presentsWithTransaction {
             // AppKit's layout and backdrop updates must land with this image. Apple's
             // transaction presentation contract requires presenting the drawable directly
@@ -3575,9 +3729,39 @@ final class TerminalRenderer: MacOSMainActor {
         }
     }
 
+    private func finishQuadBuffer(_ commands: MTLCommandBuffer?) {
+        #if THURM_RUST_RENDERER
+        if let rustRing {
+            thurm_ring_finish(rustRing.handle, commands.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) })
+            return
+        }
+        #endif
+        let sem = inFlight
+        if let commands {
+            commands.addCompletedHandler { _ in sem.signal() }
+        } else {
+            sem.signal()
+        }
+    }
+
     /// The next quad buffer, at least `length` bytes. Waits while the GPU still reads every
     /// buffer; on success the caller signals `inFlight` when its command buffer completes.
     private func nextQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
+        #if THURM_RUST_RENDERER
+        if let rustRing {
+            var busy = false
+            let raw = thurm_ring_acquire(rustRing.handle, Unmanaged.passUnretained(device).toOpaque(), length, &busy)
+            guard let raw else {
+                if busy { immediateFrame = true } else { retryLater(nowProvider()) }
+                return nil
+            }
+            guard let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else {
+                thurm_ring_finish(rustRing.handle, nil)
+                return nil
+            }
+            return buffer
+        }
+        #endif
         inFlight.wait()
         quadBufferIndex = (quadBufferIndex + 1) % Self.bufferCount
         if let buffer = quadBuffers[quadBufferIndex], buffer.length >= length { return buffer }
@@ -3689,6 +3873,16 @@ final class TerminalRenderer: MacOSMainActor {
         (0x2500...0x259F).contains(ch) || (0x1FB00...0x1FBFF).contains(ch) || (0xE0B0...0xE0D7).contains(ch)
     }
 
+    #if THURM_RUST_RENDERER
+    nonisolated private static func appendRustQuads(_ slice: thurm_quad_slice,
+                                                    to output: inout [QuadInstance]) {
+        guard slice.count > 0, let data = slice.data else { return }
+        precondition(MemoryLayout<QuadInstance>.stride == 64)
+        let bytes = UnsafeRawBufferPointer(start: data, count: slice.count * 64)
+        output.append(contentsOf: bytes.bindMemory(to: QuadInstance.self))
+    }
+    #endif
+
     private func buildRowQuads(row r: Int,
                                rowCells: UnsafeBufferPointer<thurm_cell>,
                                clusters: [Int: String],
@@ -3705,6 +3899,44 @@ final class TerminalRenderer: MacOSMainActor {
                                into rowBackgrounds: inout [QuadInstance],
                                into rowGlyphs: inout [QuadInstance],
                                into rowDecorations: inout [QuadInstance]) -> (hasLink: Bool, hasSelection: Bool, hadRetryFailure: Bool) {
+        #if THURM_RUST_RENDERER
+        if let rows = shaper.glyphs.rustRows, cols == rowCells.count {
+            let a = colors.adjustments
+            let hover = hoverSpan.flatMap { $0.row == r ? $0 : nil }
+            var params = thurm_row_params(
+                width: UInt16(clamping: shaper.cellWidth), height: UInt16(clamping: shaper.cellHeight),
+                baseline: UInt16(clamping: shaper.baseline), thickness: UInt16(clamping: shaper.lineThickness),
+                underline: Int32(clamping: shaper.underlineOffset), strike: Int32(clamping: shaper.strikeOffset),
+                x: padX, y: y, cursor: Int32(clamping: blockCursor && cursorRow == r ? cursorCol : -1),
+                hover_start: Int32(clamping: hover?.start ?? -1), hover_end: Int32(clamping: hover?.end ?? -1),
+                hover_link: hoverLink, foreground: info.foreground, background: info.background,
+                selected_fg: info.selection_fg, cursor_text: info.cursor_text_color,
+                contrast: a.minimumContrast, blend: a.blendBackgrounds, map_text: a.mapText, p3: a.displayP3)
+            var bytes: [UInt8] = []
+            var spans: [thurm_row_cluster] = []
+            var clustersFit = true
+            for (col, text) in clusters where rowCells.indices.contains(col)
+                && rowCells[col].flags & CellFlag.hidden == 0 {
+                guard text.utf8.count <= 1_048_576 - bytes.count else {
+                    clustersFit = false
+                    break
+                }
+                spans.append(thurm_row_cluster(col: UInt32(clamping: col), offset: UInt32(bytes.count),
+                                               length: UInt32(text.utf8.count)))
+                bytes.append(contentsOf: text.utf8)
+            }
+            var result = thurm_row_result()
+            if clustersFit && thurm_rows_build(rows.handle, &params, rowCells.baseAddress, cols,
+                                               spans, spans.count, bytes, bytes.count,
+                                               a.palette, a.palette.count, &result) {
+                Self.appendRustQuads(result.backgrounds, to: &rowBackgrounds)
+                Self.appendRustQuads(result.glyphs, to: &rowGlyphs)
+                Self.appendRustQuads(result.decorations, to: &rowDecorations)
+                if result.retry { retryLater(nowProvider()) }
+                return (result.has_link, result.has_selection, result.retry)
+            }
+        }
+        #endif
         let cw = shaper.cellWidth
         let ch = shaper.cellHeight
         let fcw = Float(cw)
@@ -3940,8 +4172,8 @@ final class TerminalRenderer: MacOSMainActor {
             cols: cols,
             rows: rows,
             shaperID: ObjectIdentifier(shaper),
-            grayEpoch: shaper.glyphs.gray.epoch,
-            colorEpoch: shaper.glyphs.color?.epoch ?? 0,
+            grayEpoch: shaper.glyphs.grayTextureEpoch,
+            colorEpoch: shaper.glyphs.colorTextureEpoch,
             padX: p.padX,
             colors: p.colors,
             fg: info.foreground,
@@ -4961,6 +5193,25 @@ final class TerminalRenderer: MacOSMainActor {
                                            cellHeight: Float,
                                            radius: Float,
                                            color: SIMD4<Float>) -> (quads: [QuadInstance], bounds: SIMD4<Float>?) {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            var spans: [thurm_selection_span] = []
+            for (row, items) in spansPerRow.enumerated() where !items.isEmpty {
+                let y = rowY(row)
+                for item in items {
+                    spans.append(thurm_selection_span(row: UInt32(clamping: row), x0: item.x0, x1: item.x1, y: y))
+                }
+            }
+            var result = thurm_selection_result()
+            if thurm_selection_quads(spans, spans.count, cellHeight, radius,
+                                     [color.x, color.y, color.z, color.w], &result) {
+                defer { thurm_selection_free(result.quads) }
+                var output: [QuadInstance] = []
+                appendRustQuads(result.quads, to: &output)
+                return (output, result.has_bounds ? SIMD4(result.x0, result.y0, result.x1, result.y1) : nil)
+            }
+        }
+        #endif
         var quads: [QuadInstance] = []
         var bounds: SIMD4<Float>? = nil
         let eps: Float = 1e-4
@@ -5236,26 +5487,16 @@ final class TerminalRenderer: MacOSMainActor {
                 return .invalid
             }
 
-            guard let (dstW, dstH) = Self.downscaleTarget(width: Int(width), height: Int(height),
-                                                          maxDim: maxImageDim,
-                                                          maxBytes: maxSingleImageBytes)
-            else {
+            let srcW = Int(width), srcH = Int(height)
+            guard let (dstW, dstH) = imageTarget(width: srcW, height: srcH) else { return .invalid }
+            guard dstW != srcW || dstH != srcH else {
                 // Direct upload: drop any moot downscale of an earlier oversized version first.
                 imageCache.dropPendingDownscale(owner: ownerID, image: image)
                 let earlier = imageCache.touchAndGetImage(owner: ownerID, image: image, now: now)
-                let bytes = Int(width) * Int(height) * 4
-                guard let admission = admitImageTexture(bytes: bytes, replacing: image, now: now) else {
+                guard let (made, admission) = allocateImageTexture(device: device, width: srcW, height: srcH,
+                                                                   replacing: image, pixels: src, now: now) else {
                     return .retryLater(earlier)
                 }
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: Int(width),
-                                                                    height: Int(height), mipmapped: false)
-                desc.usage = [.shaderRead]
-                guard let made = device.makeTexture(descriptor: desc) else {
-                    imageCache.cancelAdmission(admission)
-                    return .retryLater(earlier)
-                }
-                made.replace(region: MTLRegionMake2D(0, 0, Int(width), Int(height)), mipmapLevel: 0,
-                             withBytes: src, bytesPerRow: Int(width) * 4)
                 let entry = ImageTextureCache.CachedImage(serial: serial, texture: made,
                                                           origWidth: width, origHeight: height,
                                                           lastUsed: now)
@@ -5285,14 +5526,8 @@ final class TerminalRenderer: MacOSMainActor {
                 guard downsampleBudgetLeft > 0 else { return waiting }
                 // Over the texture memory cap even after evicting what this draw doesn't show:
                 // tried again after a backoff (images shown less recently age out meanwhile).
-                guard let admission = admitImageTexture(bytes: dstW * dstH * 4, replacing: nil, now: now) else {
-                    return .retryLater(stale)
-                }
-                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: dstW,
-                                                                    height: dstH, mipmapped: false)
-                desc.usage = [.shaderRead]
-                guard let made = device.makeTexture(descriptor: desc) else {
-                    imageCache.cancelAdmission(admission)
+                guard let (made, admission) = allocateImageTexture(device: device, width: dstW, height: dstH,
+                                                                   replacing: nil, pixels: nil, now: now) else {
                     return .retryLater(stale)
                 }
                 job = ImageTextureCache.PendingDownscale(startSerial: serial, mixed: false,
@@ -5301,27 +5536,13 @@ final class TerminalRenderer: MacOSMainActor {
                 newAdmission = admission
             }
             job.lastUsed = now
-            let horizontal = Self.horizontalVisits(srcWidth: Int(width), dstWidth: dstW)
-            let bandRows = max(1, min(dstH, TerminalRenderer.downsampleBandBytes / (dstW * 4)))
-            var band: [UInt8] = []
-            while job.nextRow < dstH {
-                let (rows, cost) = Self.rowsWithin(budget: downsampleBudgetLeft, from: job.nextRow,
-                                                   maxRows: min(bandRows, dstH - job.nextRow),
-                                                   srcHeight: Int(height), dstHeight: dstH,
-                                                   horizontalVisits: horizontal)
-                guard rows > 0 else { break }
-                if band.isEmpty { band = [UInt8](repeating: 0, count: bandRows * dstW * 4) }
-                let y0 = job.nextRow
-                band.withUnsafeMutableBufferPointer { dst in
-                    guard let dstBase = dst.baseAddress else { return }
-                    TerminalRenderer.downsample(src, width: Int(width), height: Int(height),
-                                                toWidth: dstW, height: dstH, rows: y0..<(y0 + rows),
-                                                into: dstBase)
-                    job.texture.replace(region: MTLRegionMake2D(0, y0, dstW, rows), mipmapLevel: 0,
-                                        withBytes: dstBase, bytesPerRow: dstW * 4)
+            guard advanceDownscale(&job, source: src, dstW: dstW, dstH: dstH) else {
+                if let admission = newAdmission {
+                    imageCache.cancelAdmission(admission)
+                } else {
+                    imageCache.savePendingDownscale(job, for: image, owner: ownerID, epoch: checkedOutEpoch)
                 }
-                job.nextRow += rows
-                downsampleBudgetLeft -= cost
+                return .retryLater(stale)
             }
             guard job.nextRow >= dstH else {
                 if let admission = newAdmission {
@@ -5352,6 +5573,93 @@ final class TerminalRenderer: MacOSMainActor {
             }
             return .ready(entry)
         } ?? .missing
+    }
+
+    private func imageTarget(width: Int, height: Int) -> (Int, Int)? {
+        guard maxImageDim > 0, maxSingleImageBytes >= 4 else { return nil }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let size = thurm_render_image_target(width, height, maxImageDim, maxSingleImageBytes)
+            guard size.width > 0, size.height > 0 else { return nil }
+            return (size.width, size.height)
+        }
+        #endif
+        return Self.downscaleTarget(width: width, height: height, maxDim: maxImageDim,
+                                    maxBytes: maxSingleImageBytes) ?? (width, height)
+    }
+
+    /// Both backends reserve the full texture before allocating. A nil source means
+    /// a pending downscale, which must stay unpublished until the last band lands.
+    private func allocateImageTexture(device: MTLDevice, width: Int, height: Int,
+                                      replacing: UInt32?, pixels: UnsafePointer<UInt8>?,
+                                      now: CFTimeInterval) -> (MTLTexture, ImageTextureCache.Admission)? {
+        let bytes = width * height * 4
+        guard let admission = admitImageTexture(bytes: bytes, replacing: replacing, now: now) else {
+            return nil
+        }
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let raw = withExtendedLifetime(device) {
+                thurm_render_image_new(Unmanaged.passUnretained(device as AnyObject).toOpaque(),
+                                       width, height, bytes, pixels)
+            }
+            guard let raw, let texture = Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? MTLTexture else {
+                imageCache.cancelAdmission(admission)
+                return nil
+            }
+            return (texture, admission)
+        }
+        #endif
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
+                                                            height: height, mipmapped: false)
+        desc.usage = [.shaderRead]
+        guard let texture = device.makeTexture(descriptor: desc) else {
+            imageCache.cancelAdmission(admission)
+            return nil
+        }
+        if let pixels {
+            texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                            withBytes: pixels, bytesPerRow: width * 4)
+        }
+        return (texture, admission)
+    }
+
+    private func advanceDownscale(_ job: inout ImageTextureCache.PendingDownscale,
+                                  source src: UnsafePointer<UInt8>, dstW: Int, dstH: Int) -> Bool {
+        let width = Int(job.srcWidth), height = Int(job.srcHeight)
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let texture = job.texture
+            return withExtendedLifetime(texture) {
+                thurm_render_image_downsample(Unmanaged.passUnretained(texture as AnyObject).toOpaque(),
+                                              src, width * height * 4, width, height,
+                                              &job.nextRow, &downsampleBudgetLeft)
+            }
+        }
+        #endif
+        let horizontal = Self.horizontalVisits(srcWidth: width, dstWidth: dstW)
+        let bandRows = max(1, min(dstH, TerminalRenderer.downsampleBandBytes / (dstW * 4)))
+        var band: [UInt8] = []
+        while job.nextRow < dstH {
+            let (rows, cost) = Self.rowsWithin(budget: downsampleBudgetLeft, from: job.nextRow,
+                                               maxRows: min(bandRows, dstH - job.nextRow),
+                                               srcHeight: height, dstHeight: dstH,
+                                               horizontalVisits: horizontal)
+            guard rows > 0 else { break }
+            if band.isEmpty { band = [UInt8](repeating: 0, count: bandRows * dstW * 4) }
+            let y0 = job.nextRow
+            band.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                TerminalRenderer.downsample(src, width: width, height: height,
+                                            toWidth: dstW, height: dstH, rows: y0..<(y0 + rows),
+                                            into: dstBase)
+                job.texture.replace(region: MTLRegionMake2D(0, y0, dstW, rows), mipmapLevel: 0,
+                                    withBytes: dstBase, bytesPerRow: dstW * 4)
+            }
+            job.nextRow += rows
+            downsampleBudgetLeft -= cost
+        }
+        return true
     }
 
     /// Forget cached image textures (e.g. after reconnecting).

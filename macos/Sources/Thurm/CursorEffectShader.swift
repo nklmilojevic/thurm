@@ -3,6 +3,9 @@ import Foundation
 import Metal
 import os
 import simd
+#if THURM_RUST_RENDERER
+import CThurm
+#endif
 
 /// Built-in Shadertoy-compatible cursor trail presets (`[cursor] shader`).
 enum CursorShaderPreset: String, CaseIterable, Sendable {
@@ -1179,7 +1182,7 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
         if let existingLib {
             lib = existingLib
         } else {
-            guard let built = try? device.makeLibrary(source: CursorPresetShaders.metalSource, options: nil) else {
+            guard let built = try? ThurmMetalCompiler.library(device: device, source: CursorPresetShaders.metalSource) else {
                 return nil
             }
             lock.lock()
@@ -1252,7 +1255,7 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
             built = nil
         case .success(let metalSource):
             do {
-                let lib = try device.makeLibrary(source: metalSource, options: nil)
+                let lib = try ThurmMetalCompiler.library(device: device, source: metalSource)
                 built = try Self.makePipeline(
                     device: device,
                     library: lib,
@@ -1292,6 +1295,13 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
                              library: MTLLibrary,
                              fragmentName: String,
                              label: String) throws -> MTLRenderPipelineState {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            return try ThurmMetalCompiler.pipeline(device: device, library: library,
+                                                   kind: THURM_PIPELINE_CURSOR, label: label,
+                                                   cursorFragment: fragmentName)
+        }
+        #endif
         guard let vfn = library.makeFunction(name: "cursor_overlay_vertex") else {
             throw CursorShaderError.compileFailed("cursor_overlay_vertex missing")
         }

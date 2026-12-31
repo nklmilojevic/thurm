@@ -6,7 +6,7 @@ import QuartzCore
 import XCTest
 @testable import Thurm
 
-private final class SchedulingTestDrawable: NSObject, CAMetalDrawable {
+final class SchedulingTestDrawable: NSObject, CAMetalDrawable {
     let texture: MTLTexture
     unowned let layer: CAMetalLayer
     var presentedTime: CFTimeInterval = 0
@@ -48,7 +48,7 @@ private final class SchedulingTestDrawable: NSObject, CAMetalDrawable {
     }
 }
 
-private final class SchedulingTestMetalLayer: CAMetalLayer {
+final class SchedulingTestMetalLayer: CAMetalLayer {
     private let lock = OSAllocatedUnfairLock(initialState: (nextCount: 0, presentCount: 0))
     var nextDrawableCount: Int { lock.withLock { $0.nextCount } }
     var presentCount: Int { lock.withLock { $0.presentCount } }
@@ -999,7 +999,7 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         let infoB = makeGridInfo(cols: cols, rows: rows, generation: 1, dirtyRows: UInt64.max)
         rendererB.snapshot.applyTestFrame(info: infoB, cells: cellsB)
         XCTAssertTrue(rendererB.draw(layer: layerB, params: makeParams(shaper: shaperB, viewportWidth: vpW, viewportHeight: vpH)))
-        XCTAssertEqual(shaperB.glyphs.gray.epoch, 1, "expected atlas wipe during pass 1")
+        XCTAssertEqual(shaperB.glyphs.grayTextureEpoch, 1, "expected atlas wipe during pass 1")
         XCTAssertNil(rendererB.retryAt, "pass-2 success after atlas wipe must clear pass-1 retryAt")
 
         let freshRendererB = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))

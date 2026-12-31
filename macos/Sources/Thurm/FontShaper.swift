@@ -195,9 +195,9 @@ final class FontShaper: MacOSMainActor {
     static func cachedAtlasSummaries() -> [(scale: CGFloat, gray: String, color: String?)] {
         instances.keys.sorted().compactMap { scale in
             guard let shaper = instances[scale] else { return nil }
-            let g = shaper.glyphs.gray
-            let gray = "\(g.width)×\(g.height) (epoch \(g.epoch))"
-            let color = shaper.glyphs.color.map { "\($0.width)×\($0.height) (epoch \($0.epoch))" }
+            guard let g = shaper.glyphs.grayTexture else { return nil }
+            let gray = "\(g.width)×\(g.height) (epoch \(shaper.glyphs.grayTextureEpoch))"
+            let color = shaper.glyphs.colorTexture.map { "\($0.width)×\($0.height) (epoch \(shaper.glyphs.colorTextureEpoch))" }
             return (scale: scale, gray: gray, color: color)
         }
     }
@@ -212,6 +212,9 @@ final class FontShaper: MacOSMainActor {
 
     /// Drops this shaper's shaped-row and box-drawing caches.
     func purgeCaches() {
+        #if THURM_RUST_RENDERER
+        if let rows = glyphs.rustRows { thurm_rows_clear(rows.handle) }
+        #endif
         rowCache.purge()
         scratchKey.removeAll(keepingCapacity: false)
         scratchUnits.removeAll(keepingCapacity: false)
@@ -294,15 +297,6 @@ final class FontShaper: MacOSMainActor {
 
     init?(config: any FontSettings, fontSize: CGFloat, scale: CGFloat, device: MTLDevice,
           glyphCache: GlyphCache? = nil) {
-        let resolvedCache: GlyphCache?
-        if let glyphCache {
-            resolvedCache = glyphCache
-        } else {
-            resolvedCache = GlyphCache(device: device,
-                                       thicken: config.fontThicken ? config.thickenStrength : nil)
-        }
-        guard let cache = resolvedCache else { return nil }
-        self.glyphs = cache
         self.scale = scale
         let pixelSize = max(4, fontSize) * scale
 
@@ -350,6 +344,11 @@ final class FontShaper: MacOSMainActor {
         underlineOffset = ulOffset
         strikeOffset = max(1, Int((CTFontGetXHeight(regular) / 2).rounded()))
 
+        let strength = config.fontThicken ? config.thickenStrength : nil
+        guard let cache = glyphCache ?? GlyphCache(device: device, thicken: strength, fonts: styleFonts) else {
+            return nil
+        }
+        glyphs = cache
         buildASCIIFastTables()
     }
 
@@ -783,6 +782,10 @@ final class FontShaper: MacOSMainActor {
     /// Shapes one grid row. Cached by content, so unchanged rows are not reshaped.
     func shapeRow(_ cells: UnsafeBufferPointer<thurm_cell>, clusters: [Int: String]) -> [ShapedGlyph] {
         let cols = cells.count
+        // Keep concealed text out of Core Text and the cache, including on Swift fallback.
+        let clusters = clusters.isEmpty ? clusters : clusters.filter {
+            cells.indices.contains($0.key) && cells[$0.key].flags & CellFlag.hidden == 0
+        }
         scratchKey.removeAll(keepingCapacity: true)
         if scratchKey.capacity < cols { scratchKey.reserveCapacity(cols) }
         var drawableCount = 0

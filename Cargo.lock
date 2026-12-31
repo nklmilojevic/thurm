@@ -2892,6 +2892,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.3",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]
@@ -4697,6 +4698,7 @@ dependencies = [
  "thurm-iroh",
  "thurm-proto",
  "thurm-remote",
+ "thurm-render",
  "thurm-ssh",
  "thurm-tailnet-client",
  "thurm-term",
@@ -4842,6 +4844,7 @@ dependencies = [
 name = "thurm-render"
 version = "0.42.2"
 dependencies = [
+ "block2",
  "objc2",
  "objc2-core-foundation",
  "objc2-core-graphics",

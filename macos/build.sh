@@ -97,7 +97,7 @@ log "Thurm $VERSION ($BUILD_NUMBER), build $THURM_BUILD, channel $CHANNEL"
 # ---------------------------------------------------------------------------------------
 HEADER_SRC="$ROOT/crates/thurm-ffi/include/thurm.h"
 HEADER_STAMP="$RUST_OUT/$STATICLIB.header-sha256"
-HEADER_SHA="$(shasum -a 256 "$HEADER_SRC" | awk '{print $1}')"
+HEADER_SHA="$(cat "$HEADER_SRC" "$ROOT"/crates/thurm-render/include/*.h | shasum -a 256 | awk '{print $1}')"
 
 if [[ -z "${SKIP_RUST:-}" ]]; then
     if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx "$RUST_TARGET"; then
@@ -118,7 +118,7 @@ if [[ -n "${SKIP_RUST:-}" ]]; then
     [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB (thurm.h checksum); rebuild without SKIP_RUST"
     RECORDED_SHA="$(cat "$HEADER_STAMP")"
     if [[ "$RECORDED_SHA" != "$HEADER_SHA" ]]; then
-        die "stale $RUST_OUT/$STATICLIB: crates/thurm-ffi/include/thurm.h changed since the last Rust build; rebuild without SKIP_RUST"
+        die "stale $RUST_OUT/$STATICLIB: CThurm headers changed since the last Rust build; rebuild without SKIP_RUST"
     fi
 fi
 

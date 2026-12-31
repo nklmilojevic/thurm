@@ -1,0 +1,148 @@
+//! Bounded, incremental filtering of straight-alpha RGBA8 Kitty images.
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod metal;
+
+const MAX_SIDE: usize = 16_384;
+const BAND_BYTES: usize = 1 << 20;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Size {
+    width: usize,
+    height: usize,
+}
+
+impl Size {
+    pub fn new(width: usize, height: usize) -> Option<Self> {
+        ((1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height))
+            .then_some(Self { width, height })
+    }
+
+    pub fn dimensions(self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    pub fn bytes(self) -> usize {
+        self.width * self.height * 4
+    }
+
+    /// Fit the image to both limits. A one-pixel-wide or tall strip can
+    /// exceed the byte cap after clamping the shorter side to one pixel.
+    pub fn target(self, max_dim: usize, max_bytes: usize) -> Option<Self> {
+        if max_dim == 0 || max_bytes < 4 {
+            return None;
+        }
+        let longest = self.width.max(self.height);
+        if longest <= max_dim && self.bytes() <= max_bytes {
+            return Some(self);
+        }
+        let scale =
+            (max_dim as f64 / longest as f64).min((max_bytes as f64 / self.bytes() as f64).sqrt());
+        let fit = |n| ((n as f64 * scale) as usize).clamp(1, max_dim);
+        let mut width = fit(self.width);
+        let mut height = fit(self.height);
+        if width * height > max_bytes / 4 {
+            if width >= height {
+                width = max_bytes / 4 / height;
+            } else {
+                height = max_bytes / 4 / width;
+            }
+        }
+        Self::new(width, height)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub next_row: usize,
+    pub remaining: usize,
+}
+
+/// The source pixels touched by one output coordinate, including both
+/// partially covered edges. Count shared edge pixels again on each visit.
+fn footprint(i: usize, src: usize, dst: usize) -> std::ops::Range<usize> {
+    (i * src / dst)..((i + 1) * src).div_ceil(dst)
+}
+
+fn overlap(i: usize, src: usize, j: usize, dst: usize) -> u64 {
+    (((i + 1) * src).min((j + 1) * dst) - (i * src).max(j * dst)) as u64
+}
+
+fn filter_row(src: &[u8], from: Size, to: Size, y: usize, out: &mut [u8]) {
+    let area = (from.width * from.height) as u64;
+    let rows = footprint(y, from.height, to.height);
+    for (x, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let cols = footprint(x, from.width, to.width);
+        let mut rgb = [0_u64; 3];
+        let mut alpha = 0_u64;
+        for sy in rows.clone() {
+            let wy = overlap(y, from.height, sy, to.height);
+            let offset = sy * from.width;
+            let strip = &src[(offset + cols.start) * 4..(offset + cols.end) * 4];
+            for (sx, p) in cols.clone().zip(strip.as_chunks::<4>().0) {
+                let weight = overlap(x, from.width, sx, to.width) * wy * u64::from(p[3]);
+                alpha += weight;
+                for c in 0..3 {
+                    rgb[c] += weight * u64::from(p[c]);
+                }
+            }
+        }
+        // The sum of area weights is src.width * src.height. Even after
+        // multiplying by both alpha and color this fits in 44 bits.
+        // Fully transparent samples also have zero weighted color.
+        for c in 0..3 {
+            pixel[c] = ((rgb[c] + alpha / 2) / alpha.max(1)) as u8;
+        }
+        pixel[3] = ((alpha + area / 2) / area) as u8;
+    }
+}
+
+/// Filter as many complete rows as the source-pixel budget allows.
+/// Each upload receives the first destination row and tightly packed pixels.
+/// Validation and scratch allocation finish before the first upload.
+pub fn downsample(
+    src: &[u8],
+    from: Size,
+    to: Size,
+    mut progress: Progress,
+    mut upload: impl FnMut(usize, &[u8]),
+) -> Option<Progress> {
+    if src.len() != from.bytes()
+        || to.width > from.width
+        || to.height > from.height
+        || progress.next_row > to.height
+    {
+        return None;
+    }
+    let visits: usize = (0..to.width)
+        .map(|x| footprint(x, from.width, to.width).len())
+        .sum();
+    let first = progress.next_row;
+    while progress.next_row < to.height {
+        let cost = visits * footprint(progress.next_row, from.height, to.height).len();
+        if cost > progress.remaining {
+            break;
+        }
+        progress.remaining -= cost;
+        progress.next_row += 1;
+    }
+    let stride = to.width * 4;
+    let rows = (progress.next_row - first).min(BAND_BYTES / stride);
+    if rows == 0 {
+        return Some(progress);
+    }
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(rows * stride).ok()?;
+    scratch.resize(rows * stride, 0);
+    for start in (first..progress.next_row).step_by(rows) {
+        let len = rows.min(progress.next_row - start) * stride;
+        for (i, row) in scratch[..len].chunks_exact_mut(stride).enumerate() {
+            filter_row(src, from, to, start + i, row);
+        }
+        upload(start, &scratch[..len]);
+    }
+    Some(progress)
+}
+
+#[cfg(test)]
+mod tests;

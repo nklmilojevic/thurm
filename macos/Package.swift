@@ -18,6 +18,9 @@ let sdkVersionFlags: [String] = Context.environment["THURM_SDK_VERSION"].map {
     ["-Xlinker", "-platform_version", "-Xlinker", "macos", "-Xlinker", "14.0", "-Xlinker", $0]
 } ?? []
 
+let rendererSettings: [SwiftSetting] = Context.environment["THURM_RUST_RENDERER"] == "1"
+    ? [.define("THURM_RUST_RENDERER")] : []
+
 let package = Package(
     name: "Thurm",
     platforms: [.macOS(.v14)],
@@ -39,7 +42,7 @@ let package = Package(
             name: "Thurm",
             dependencies: ["CThurm", "Sparkle"],
             path: "Sources/Thurm",
-            swiftSettings: [
+            swiftSettings: rendererSettings + [
                 .enableExperimentalFeature("StrictConcurrency"),
             ],
             linkerSettings: [
@@ -71,7 +74,7 @@ let package = Package(
             resources: [
                 .copy("Resources/Thurm.sdef"),
             ],
-            swiftSettings: [
+            swiftSettings: rendererSettings + [
                 .enableExperimentalFeature("StrictConcurrency"),
             ]
         ),

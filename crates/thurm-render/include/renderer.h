@@ -1,0 +1,30 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+// Included by CThurm after thurm.h. All resources are borrowed for the call.
+// Segments use quad offsets and the host keeps them live until GPU completion.
+typedef struct { size_t x,y,w,h; } thurm_pass_clip;
+typedef struct { size_t start,count; const void *texture; uint32_t clip,kind; } thurm_pass_segment;
+typedef struct {
+    const void *commands,*target,*buffer,*gray,*color,*empty,*normal,*selection,*cover,*trail;
+    float r,g,b,a;
+    thurm_pass_clip full,grid,band;
+} thurm_pass_input;
+bool thurm_encode_pass(const thurm_pass_input *,const thurm_pass_segment *,size_t,const void *,const void *,const void *);
+
+#ifdef __OBJC__
+@protocol MTLCommandBuffer, MTLDrawable;
+void thurm_commit(id<MTLCommandBuffer> commands);
+void thurm_present(id<MTLCommandBuffer> commands, id<MTLDrawable> drawable, bool transaction);
+#endif
+#include "pipelines.h"
+#include "images.h"
+#include "rows.h"
+
+typedef struct thurm_ring thurm_ring;
+thurm_ring *thurm_ring_new(void);
+void thurm_ring_free(thurm_ring *ring);
+const void *thurm_ring_acquire(thurm_ring *ring, const void *device, size_t bytes, bool *busy);
+void thurm_ring_finish(thurm_ring *ring, const void *commands);
+#include "reflow.h"
