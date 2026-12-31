@@ -126,6 +126,36 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result["summary"]["dollar"]["primary"]["p95"]["interval"], [-0.25, 0.5])
         self.assertFalse(result["regressions"])
 
+    def test_archive_check_rejects_identical_contents_before_timing_only_when_requested(self):
+        launches = []
+
+        def prepare(repo, dest, log):
+            def launch(order):
+                launches.append(order)
+                return fixture(order)
+            return launch, {"fixture": "same", "archive": bench.sha256(repo / "core.a")}
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            for name in ("old", "new"):
+                (root / name).mkdir()
+                (root / name / "core.a").write_bytes(b"old")
+
+            def run(output, *flags):
+                args = bench.parser("Test").parse_args(
+                    [str(root / name) for name in ("old", "new", output)] + list(flags)
+                )
+                bench.run(args, prepare, 40, ["start", "end"])
+
+            with self.assertRaisesRegex(ValueError, "same Rust archive"):
+                run("duplicate", "--require-archive-change")
+            self.assertFalse(launches)
+            run("shared")
+            self.assertEqual(len(launches), 24)
+            (root / "new" / "core.a").write_bytes(b"new")
+            run("distinct", "--require-archive-change")
+            self.assertEqual(len(launches), 48)
+
     def test_optional_failure_still_saves_all_evidence(self):
         def prepare(repo, dest, log):
             duration = 1.25 if dest.name == "candidate" else 1.0

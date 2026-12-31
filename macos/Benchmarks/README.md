@@ -9,6 +9,11 @@ python3 -B macos/Benchmarks/compare.py ../baseline/thurm . ../typing-results
 python3 -B -m unittest discover -s macos/Benchmarks
 ```
 
+When comparing a Rust-only change, add `--require-archive-change`. The runner checks
+the SHA-256 digests before timing and stops if both builds used the same archive,
+even through different paths. Omit this flag when testing Swift changes with a shared
+Rust library.
+
 The script stages the same XCTest fixture with each checkout and compiles both in Release
 with testability enabled. The fixture uses the bundled JetBrains Mono with default features.
 Turning on custom features can bypass the glyph lookup path this check exercises.

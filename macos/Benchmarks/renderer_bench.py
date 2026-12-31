@@ -142,6 +142,8 @@ def parser(description):
     args.add_argument("output", type=Path, help="New directory for build logs and results.json")
     args.add_argument("--pairs", type=int, choices=RANK, default=12,
                       help="Matched launch pairs (default 12). Choose 24 to check smaller changes.")
+    args.add_argument("--require-archive-change", action="store_true",
+                      help="Reject identical Rust libraries before timing a Rust-only change")
     args.add_argument("--fail-on-regression", action="store_true",
                       help="Exit 1 for a positive lower bound on a primary p95 change")
     return args
@@ -164,6 +166,8 @@ def run(args, prepare, count, endpoints, *, include_setup=False):
             runners[side], hosts[side] = prepare(checkout, Path(tmp).resolve() / side, log)
         if hosts["baseline"]["fixture"] != hosts["candidate"]["fixture"]:
             raise ValueError("Fixture changed during the build")
+        if args.require_archive_change and hosts["baseline"]["archive"] == hosts["candidate"]["archive"]:
+            raise ValueError("Both builds used the same Rust archive. Check the library paths and rebuild.")
         result = compare(runners, count, include_setup=include_setup, pairs=args.pairs)
     result.update(hosts=hosts, endpoints=endpoints)
     (args.output / "results.json").write_text(json.dumps(result, allow_nan=False) + "\n")
