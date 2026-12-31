@@ -1034,6 +1034,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     @objc private func windowScreenChanged(_ note: Notification) {
         windowNotificationCount += 1
         updateFrameRate()
+        // A same-scale display change can leave the grid and backing size unchanged.
+        invalidatePresentedFrame()
     }
 
     // MARK: Focus
