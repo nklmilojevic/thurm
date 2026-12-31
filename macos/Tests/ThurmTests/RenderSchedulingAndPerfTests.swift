@@ -407,6 +407,106 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         XCTAssertTrue(state.isDirty)
     }
 
+    // MARK: - Backpressure and drawable recovery
+
+    func testBusyRingDefersDrawBeforeRequestingDrawableAndRecovers() throws {
+        let ctx = try requireMetal()
+        let shaper = try XCTUnwrap(FontShaper.shared(scale: 1))
+        let renderer = TerminalRenderer()
+        let layer = SchedulingTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 96, height: 64)
+        layer.presentsWithTransaction = false
+        var params = makeParams(shaper: shaper, viewportWidth: 96, viewportHeight: 64)
+        renderer.snapshot.applyTestFrame(info: makeGridInfo(cols: 2, rows: 1), cells: [makeCell(65), makeCell(66)])
+
+        // Hold the three submitted frames on the GPU. Release even if a draw unexpectedly waits.
+        let gate = try XCTUnwrap(ctx.device.makeSharedEvent())
+        let rescue = DispatchWorkItem { gate.signaledValue = 1 }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: rescue)
+        defer {
+            rescue.cancel()
+            gate.signaledValue = 1
+        }
+        let completed = DispatchGroup()
+        params.onSubmit = { commands, _ in
+            commands.encodeWaitForEvent(gate, value: 1)
+            completed.enter()
+            commands.addCompletedHandler { _ in completed.leave() }
+        }
+        for _ in 0..<3 {
+            XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        }
+        XCTAssertEqual(layer.nextDrawableCount, 3)
+
+        // A resize arriving under pressure must survive until it can render both grids.
+        renderer.snapshot.applyTestFrame(info: makeGridInfo(cols: 3, rows: 1, generation: 2),
+                                         cells: [makeCell(65), makeCell(66), makeCell(67)])
+        layer.drawableSize.width = 128
+        params.viewportWidth = 128
+        params.smoothResizeProgress = 0.25
+        XCTAssertFalse(renderer.draw(layer: layer, params: params))
+        XCTAssertEqual(gate.signaledValue, 0, "drawing waited for the GPU")
+        gate.signaledValue = 1
+        let requests = layer.nextDrawableCount
+        XCTAssertEqual(requests, 3, "a busy ring must skip nextDrawable()")
+        XCTAssertTrue(renderer.wantsAnotherFrame)
+        XCTAssertNil(renderer.retryAt)
+
+        guard completed.wait(timeout: .now() + 5) == .success else {
+            return XCTFail("gated frames did not complete")
+        }
+        params.onSubmit = nil
+        layer.available = false
+        for _ in 0..<4 {
+            XCTAssertFalse(renderer.draw(layer: layer, params: params))
+            XCTAssertFalse(renderer.hasActiveResizeTexturesForTesting)
+        }
+        layer.available = true
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        XCTAssertTrue(renderer.hasActiveResizeTexturesForTesting)
+        XCTAssertEqual(layer.nextDrawableCount, requests + 1)
+        XCTAssertFalse(renderer.wantsAnotherFrame)
+    }
+
+    func testTransactionDrawDefersWhenPreviousCommandsAreUnscheduled() throws {
+        let ctx = try requireMetal()
+        let shaper = try XCTUnwrap(FontShaper.shared(scale: 1))
+        let renderer = TerminalRenderer()
+        let layer = SchedulingTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 96, height: 64)
+        layer.presentsWithTransaction = true
+        let params = makeParams(shaper: shaper, viewportWidth: 96, viewportHeight: 64)
+        renderer.snapshot.applyTestFrame(info: makeGridInfo(cols: 2, rows: 1), cells: [makeCell(65), makeCell(66)])
+
+        // Leave a gap at the head of the queue. No driver can schedule the
+        // following buffer until that gap closes. Release it even on regression.
+        let head = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let earlier = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let release = DispatchSemaphore(value: 0)
+        let completed = DispatchSemaphore(value: 0)
+        earlier.addCompletedHandler { _ in completed.signal() }
+        head.enqueue()
+        DispatchQueue.global().async {
+            _ = release.wait(timeout: .now() + 3)
+            head.commit()
+        }
+        ctx.commit(earlier, countsAsFrame: false)
+        XCTAssertFalse(renderer.draw(layer: layer, params: params))
+        XCTAssertEqual(head.status, .enqueued, "the UI waited for the queue")
+        XCTAssertEqual(layer.nextDrawableCount, 0)
+        XCTAssertTrue(renderer.wantsAnotherFrame)
+        release.signal()
+        guard completed.wait(timeout: .now() + 5) == .success else {
+            return XCTFail("the shared queue did not drain")
+        }
+        XCTAssertEqual(earlier.status, .completed)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        XCTAssertEqual(layer.presentCount, 1)
+        XCTAssertFalse(renderer.wantsAnotherFrame)
+    }
+
     // MARK: - 4. retryAt pauses DisplayLink and schedules one-shot Timer
 
     func testRetryBackoffPausesDisplayLinkAndSchedulesOneShotTimer() throws {

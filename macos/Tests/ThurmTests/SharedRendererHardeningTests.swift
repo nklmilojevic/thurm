@@ -529,6 +529,9 @@ final class SharedRendererHardeningTests: XCTestCase {
         XCTAssertEqual(cache.imageCount, 1)
         XCTAssertEqual(cache.residentBytes, 16 * 16 * 4)
 
+        // Finish the three in-flight frames before testing the replacement bands.
+        // A saturated ring defers the next attempt without consuming a band.
+        ctx.waitForGPU()
         // Next frames cleanly downscale serial 2 until .ready (wantsAnotherFrame == false).
         var steps = 0
         while renderer.wantsAnotherFrame && steps < 10 {

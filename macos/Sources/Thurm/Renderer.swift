@@ -845,6 +845,13 @@ final class MetalContext: @unchecked Sendable {
         return _lastCommitted
     }
 
+    /// All panes use one serial queue. Waiting for a transaction-backed frame to be
+    /// scheduled would also wait for any unscheduled submission ahead of it.
+    var hasUnscheduledWork: Bool {
+        guard let status = lastCommitted?.status else { return false }
+        return status == .committed || status == .enqueued
+    }
+
     /// Monotonically incremented on every committed frame (used by tests to verify presentation).
     var commitCount: UInt64 {
         commitLock.lock()
@@ -2993,8 +3000,7 @@ final class TerminalRenderer: MacOSMainActor {
                                  clear: SIMD4<Float>,
                                  commands: MTLCommandBuffer,
                                  ctx: MetalContext,
-                                 useRingBuffer: Bool,
-                                 acquiredRingPermit: inout Bool) -> Bool {
+                                 useRingBuffer: Bool) -> Bool {
         // Assemble all quads into one buffer, in paint order.
         allQuads.removeAll(keepingCapacity: true)
         let activeBand = resolvedBandScroll(p)
@@ -3095,13 +3101,12 @@ final class TerminalRenderer: MacOSMainActor {
         guard quadCount <= Int.max / stride else { return false }
         let quadBuffer: MTLBuffer?
         if quadCount > 0 {
+            let length = quadCount * stride
             if useRingBuffer {
-                quadBuffer = nextQuadBuffer(device: ctx.device, length: quadCount * stride)
-                if quadBuffer != nil {
-                    acquiredRingPermit = true
-                }
+                quadBuffer = reservedQuadBuffer(device: ctx.device, length: length)
             } else {
-                quadBuffer = ctx.device.makeBuffer(length: max(64, quadCount * stride), options: [.storageModeShared])
+                guard length <= ctx.device.maxBufferLength else { return false }
+                quadBuffer = ctx.device.makeBuffer(length: length, options: [.storageModeShared])
             }
             if let quadBuffer {
                 let dest = quadBuffer.contents()
@@ -3233,9 +3238,16 @@ final class TerminalRenderer: MacOSMainActor {
         guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
         beginFrame()
         defer { finishFrame() }
-        var acquiredRingPermit = false
+        // Defer before consuming the resize snapshot or requesting a drawable. A
+        // different pane can stall transaction presentation even with a free slot.
+        guard !(layer.presentsWithTransaction && ctx.hasUnscheduledWork),
+              thurm_ring_begin(rustRing.handle) else {
+            schedule.immediate = true
+            return false
+        }
+        var submitted = false
         defer {
-            if acquiredRingPermit { finishQuadBuffer(nil) }
+            if !submitted { thurm_ring_finish(rustRing.handle, nil) }
         }
 
         // Shared by both `buildQuads` passes below: the bound is per draw.
@@ -3305,10 +3317,9 @@ final class TerminalRenderer: MacOSMainActor {
                 let prevClear = prevParams.backgroundInLayer
                     ? SIMD4<Float>.zero
                     : rgba(oldBg, prevParams.opacity)
-                var unusedPermit = false
                 let okPrev = encodeQuadsPass(into: prevTex, targetWidth: prevTex.width, targetHeight: prevTex.height,
                                              params: prevParams, clear: prevClear, commands: commands,
-                                             ctx: ctx, useRingBuffer: false, acquiredRingPermit: &unusedPermit)
+                                             ctx: ctx, useRingBuffer: false)
                 snapshot.swapResizeData(&prevGrid)
                 cachedConfig = nil
                 snapshot.markFullRebuildForResize()
@@ -3346,7 +3357,7 @@ final class TerminalRenderer: MacOSMainActor {
         let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
         guard encodeQuadsPass(into: target, targetWidth: target.width, targetHeight: target.height,
                               params: p, clear: clear, commands: commands, ctx: ctx,
-                              useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit) else {
+                              useRingBuffer: true) else {
             return false
         }
         if let composite {
@@ -3398,10 +3409,8 @@ final class TerminalRenderer: MacOSMainActor {
                 return false
             }
         }
-        if acquiredRingPermit {
-            finishQuadBuffer(commands)
-            acquiredRingPermit = false
-        }
+        thurm_ring_finish(rustRing.handle, Unmanaged.passUnretained(commands).toOpaque())
+        submitted = true
         p.onSubmit?(commands, drawable)
         presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
         saveLastDrawParams(p)
@@ -3430,20 +3439,10 @@ final class TerminalRenderer: MacOSMainActor {
         if !transaction { ctx.commit(commands) }
     }
 
-    private func finishQuadBuffer(_ commands: MTLCommandBuffer?) {
-        thurm_ring_finish(rustRing.handle, commands.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) })
-    }
-
-    /// Return immediately if all in-flight slots are occupied.
-    private func nextQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
-        var busy = false
-        let raw = thurm_ring_acquire(rustRing.handle, Unmanaged.passUnretained(device).toOpaque(), length, &busy)
-        guard let raw else {
-            if busy { schedule.immediate = true } else { retryLater(nowProvider()) }
-            return nil
-        }
-        guard let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else {
-            thurm_ring_finish(rustRing.handle, nil)
+    private func reservedQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
+        guard let raw = thurm_ring_buffer(rustRing.handle, Unmanaged.passUnretained(device).toOpaque(), length),
+              let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else {
+            retryLater(nowProvider())
             return nil
         }
         return buffer

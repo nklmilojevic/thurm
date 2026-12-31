@@ -50,10 +50,16 @@ padding quads, and positions command rails, badges and fold summaries.
 Swift supplies the dominant color and formatted labels. Rust shapes label
 glyphs, collects band selection and copy pulse spans, plans clipped draws
 and selects resize passes. Rust applies sorted local echo edits to a private
-copy of one row. Swift removes the affected grapheme clusters using the returned mask.
+copy of one row. Swift removes the affected grapheme clusters using the
+returned mask.
 
-A busy three-buffer ring requests another frame. A cancelled acquisition must be finished with a null command buffer.
-Completion blocks capture only the shared slot flags.
+Before consuming a pending resize or asking for a drawable, call
+`thurm_ring_begin`. If all three slots are busy, request the next frame and
+return. For a frame with quads, call `thurm_ring_buffer` once. Each successful
+begin requires one `thurm_ring_finish`. Pass the uncommitted command buffer
+even for a clear-only pass. Pass null on every abandoned frame, including a
+failed allocation or missing drawable. A completion block holds only the
+slot flags, so freeing the renderer cannot invalidate the block.
 
 Rust combines pending shifts and dirty masks between draws. Swift retains
 texture ownership, pinning and cache invalidation.
@@ -91,14 +97,34 @@ arrays of the stated length, and keep mutable output disjoint from all inputs.
 checks segment ranges and clamps clips to the actual target before encoding.
 Use resources from a single Metal device and finish encoding before committing.
 
+### Allocation limits
+
+Each terminal owns at most three reusable quad buffers. Each buffer and the
+previous-grid buffer used during a resize must fit the device's
+`maxBufferLength`. A resize target can use up to 64 MiB. The Kitty cache
+reserves pending bytes against its shared 128 MiB budget on iOS or 256 MiB
+budget on macOS. A single image can take up to half that budget.
+
+Each glyph atlas holds up to 65,536 entries in a 1,024-pixel-wide texture.
+Its height tops out at 4,096 pixels on iOS and 8,192 on macOS. The shaped-row
+cache retains two generations. Each holds up to 4,096 rows and accounts
+for up to 6 MiB of key and glyph data. These are individual resource limits.
+A command buffer may keep replaced resources alive until completion.
+
 ### What can wait
 
-A normal iOS draw queues presentation before commit. A transaction-backed
-Mac draw commits first and waits for scheduling before presenting inside the
-current Core Animation transaction. Scheduling and GPU completion are
-different events. The layer can also delay a drawable request. When iOS
-enters the background, the host pauses drawing and drains the last committed
-buffer before suspension. Returning to the foreground requests a new frame.
+An ordinary iOS draw queues presentation before commit. A Mac draw defers
+if an earlier submission on the shared queue still needs scheduling. Once
+admitted, the Mac draw commits and waits for its own command buffer to be
+scheduled before presenting in the current Core Animation transaction.
+This follows Apple's [transaction presentation sequence](https://developer.apple.com/documentation/quartzcore/cametallayer/presentswithtransaction).
+Scheduling and GPU completion are different events.
+
+A draw can still stall during scheduling or while Core Animation supplies
+[a drawable](https://developer.apple.com/documentation/quartzcore/cametallayer/allowsnextdrawabletimeout).
+The frame ring never waits for a slot. When iOS enters the background, the
+host pauses drawing and drains the last committed buffer before suspension.
+Returning to the foreground requests a new frame.
 
 ## Reconnect a test pane on macOS
 

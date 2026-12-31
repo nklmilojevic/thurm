@@ -3,7 +3,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 // Included by CThurm after thurm.h. All resources are borrowed for the call.
-// Segments use quad offsets and the host keeps them live until GPU completion.
+// Segment offsets count quads. Keep their descriptors live during encoding.
+// Use retaining command buffers so encoded resources outlive GPU execution.
 typedef struct { size_t x,y,w,h; } thurm_pass_clip;
 typedef struct { size_t start,count; const void *texture; uint32_t clip,kind; } thurm_pass_segment;
 typedef struct {
@@ -25,7 +26,14 @@ void thurm_present(id<MTLCommandBuffer> commands, id<MTLDrawable> drawable, bool
 typedef struct thurm_ring thurm_ring;
 thurm_ring *thurm_ring_new(void);
 void thurm_ring_free(thurm_ring *ring);
-const void *thurm_ring_acquire(thurm_ring *ring, const void *device, size_t bytes, bool *busy);
+// The render thread reserves a slot before requesting a drawable. If busy,
+// skip the frame and retry on the next tick. Only a successful begin needs finish.
+bool thurm_ring_begin(thurm_ring *ring);
+// Request at most once per reservation. The buffer is borrowed for CPU writes
+// until finish. Use the same live Metal device for the lifetime of the ring.
+const void *thurm_ring_buffer(thurm_ring *ring, const void *device, size_t bytes);
+// Before commit, pass the uncommitted command buffer even for a clear-only
+// frame. Pass NULL to cancel on any failure, including allocation failure.
 void thurm_ring_finish(thurm_ring *ring, const void *commands);
 #include "reflow.h"
 

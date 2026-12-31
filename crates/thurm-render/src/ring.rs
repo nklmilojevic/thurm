@@ -67,41 +67,42 @@ pub unsafe extern "C" fn thurm_ring_free(ring: *mut Ring) {
 }
 
 /// # Safety
-/// The render thread owns the ring and borrows a live, fixed Metal device.
-/// A returned buffer is borrowed until finish and must only be written before submission.
+/// Only the render thread may access the live ring. Finish every successful
+/// reservation, even when the frame never acquires a drawable or buffer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn thurm_ring_acquire(
+pub unsafe extern "C" fn thurm_ring_begin(ring: *mut Ring) -> bool {
+    // SAFETY: The render thread exclusively owns the ring.
+    unsafe { ring.as_mut() }.is_some_and(|ring| ring.reserve().is_some())
+}
+
+/// # Safety
+/// The render thread owns the ring and borrows a live, fixed Metal device.
+/// Request at most one buffer per reservation and write only before finish.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_ring_buffer(
     ring: *mut Ring,
     device: *const ProtocolObject<dyn MTLDevice>,
     length: usize,
-    busy: *mut bool,
 ) -> *const Buffer {
-    // SAFETY: All inputs are live for the call. Only this thread mutates slots.
-    let (Some(ring), Some(device), Some(busy)) = (
-        unsafe { ring.as_mut() },
-        unsafe { device.as_ref() },
-        unsafe { busy.as_mut() },
-    ) else {
+    // SAFETY: Both inputs are live for the call. Only this thread mutates slots.
+    let (Some(ring), Some(device)) = (unsafe { ring.as_mut() }, unsafe { device.as_ref() }) else {
         return ptr::null();
     };
-    *busy = false;
+    let Some(i) = ring.pending else {
+        return ptr::null();
+    };
     let limit = device.maxBufferLength();
     if length == 0 || length > limit {
         return ptr::null();
     }
-    let Some(i) = ring.reserve() else {
-        *busy = true;
-        return ptr::null();
-    };
     if !ring.buffers[i]
         .as_ref()
         .is_some_and(|b| b.length() >= length)
     {
-        let size = length.saturating_add(length / 2).max(65536).min(limit);
+        let size = length.saturating_add(length / 2).max(65_536).min(limit);
         let Some(buffer) =
             device.newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared)
         else {
-            ring.finish(None);
             return ptr::null();
         };
         ring.buffers[i] = Some(buffer);
@@ -112,8 +113,8 @@ pub unsafe extern "C" fn thurm_ring_acquire(
 }
 
 /// # Safety
-/// Finish each successful acquire once. Supply the uncommitted command buffer
-/// that reads this slot, or null only when abandoning the entire frame.
+/// Finish each successful begin once. Supply a live, uncommitted command
+/// buffer for every submitted frame, or null when abandoning the frame.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_ring_finish(
     ring: *mut Ring,
@@ -146,6 +147,35 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn buffer_requires_a_reservation_and_cancellation_releases_it() {
+        use objc2_metal::MTLCreateSystemDefaultDevice;
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let mut ring = Ring::default();
+        // SAFETY: The live device and ring are used only by this thread.
+        unsafe {
+            assert!(thurm_ring_buffer(&mut ring, &*device, 64).is_null());
+            for length in [0, usize::MAX] {
+                assert!(thurm_ring_begin(&mut ring));
+                assert!(thurm_ring_buffer(&mut ring, &*device, length).is_null());
+                assert!(!thurm_ring_begin(&mut ring));
+                thurm_ring_finish(&mut ring, ptr::null());
+            }
+            assert!(thurm_ring_begin(&mut ring));
+            let buffer = thurm_ring_buffer(&mut ring, &*device, 64);
+            assert!(!buffer.is_null());
+            thurm_ring_finish(&mut ring, ptr::null());
+            assert!(thurm_ring_buffer(&mut ring, &*device, 64).is_null());
+            assert!(thurm_ring_begin(&mut ring));
+            assert_eq!(thurm_ring_buffer(&mut ring, &*device, 64), buffer);
+            thurm_ring_finish(&mut ring, ptr::null());
+        }
+        assert_eq!(ring.busy.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn queued_callbacks_survive_renderer_teardown() {
         use objc2_metal::{MTLCommandBufferStatus, MTLCommandQueue, MTLCreateSystemDefaultDevice};
         let Some(device) = MTLCreateSystemDefaultDevice() else {
@@ -155,18 +185,21 @@ mod tests {
         let mut ring = Ring::default();
         let flags = ring.busy.clone();
         let mut pending = Vec::new();
-        let mut busy = false;
-        for _ in 0..SLOTS {
-            // SAFETY: The ring, device and output flag live through each call.
-            let buffer = unsafe { thurm_ring_acquire(&mut ring, &*device, 64, &mut busy) };
-            assert!(!buffer.is_null() && !busy);
+        for i in 0..SLOTS {
             let commands = queue.commandBuffer().unwrap();
-            ring.finish(Some(&commands));
+            // SAFETY: Ring, device and uncommitted commands live through each call.
+            unsafe {
+                assert!(thurm_ring_begin(&mut ring));
+                // Clear-only frames hold a slot without allocating a quad buffer.
+                if i != 0 {
+                    assert!(!thurm_ring_buffer(&mut ring, &*device, 64).is_null());
+                }
+                thurm_ring_finish(&mut ring, &*commands);
+            }
             pending.push(commands);
         }
-        // SAFETY: Same as above. No command has completed yet.
-        assert!(unsafe { thurm_ring_acquire(&mut ring, &*device, 64, &mut busy) }.is_null());
-        assert!(busy);
+        // SAFETY: Same exclusive owner. No command has completed yet.
+        assert!(!unsafe { thurm_ring_begin(&mut ring) });
         drop(ring);
         for commands in pending.into_iter().rev() {
             let mask = flags.load(Ordering::Acquire);
