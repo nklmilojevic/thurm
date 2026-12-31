@@ -1,4 +1,4 @@
-use super::{Cell, Glyph, HIDDEN, MAX_UNITS, ShapeError, WIDE_SPACER, shape_row};
+use super::{Cell, Glyph, HIDDEN, MAX_UNITS, ShapeError, WIDE_SPACER, ascii::Ascii, shape_runs};
 use objc2_core_foundation::{CFRetained, Type};
 use objc2_core_text::CTFont;
 use std::collections::HashMap;
@@ -11,6 +11,7 @@ const MAX_BYTES: usize = 6 << 20;
 /// Build a new cache when any of those change. Hits borrow the glyphs directly.
 pub struct RowCache {
     fonts: [CFRetained<CTFont>; 4],
+    ascii: Ascii,
     current: Generation,
     previous: Generation,
     scratch: Key,
@@ -75,6 +76,7 @@ impl RowCache {
     /// Supply regular, bold, italic and bold italic fonts in that order.
     pub fn new(fonts: [&CTFont; 4]) -> Self {
         Self {
+            ascii: Ascii::default(),
             fonts: fonts.map(Type::retain),
             current: Generation::default(),
             previous: Generation::default(),
@@ -108,7 +110,11 @@ impl RowCache {
         {
             (key, mem::take(&mut self.previous.rows[idx]))
         } else {
-            let glyphs = shape_row(cells, self.fonts.each_ref().map(|f| &**f))?;
+            let glyphs = shape_runs(
+                cells,
+                self.fonts.each_ref().map(|f| &**f),
+                Some(&mut self.ascii),
+            )?;
             if !cacheable || self.scratch.bytes(&glyphs) > MAX_BYTES {
                 self.uncached = glyphs;
                 return Ok(&self.uncached);
@@ -130,14 +136,21 @@ impl RowCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shaping::{WIDE, shape_row};
     use objc2_core_foundation::CFString;
 
     fn cache() -> RowCache {
-        // SAFETY: The name lives through the call and null selects the identity matrix.
-        let font = unsafe {
-            CTFont::with_name(&CFString::from_str("Menlo-Regular"), 15.0, std::ptr::null())
-        };
-        RowCache::new([&font; 4])
+        let fonts = [
+            "Menlo-Regular",
+            "Menlo-Bold",
+            "Menlo-Italic",
+            "Menlo-BoldItalic",
+        ]
+        .map(|name| {
+            // SAFETY: The name lives through the call and null selects the identity matrix.
+            unsafe { CTFont::with_name(&CFString::from_str(name), 15.0, std::ptr::null()) }
+        });
+        RowCache::new(fonts.each_ref().map(|f| &**f))
     }
 
     fn cell(ch: char) -> Cell<'static> {
@@ -145,6 +158,172 @@ mod tests {
             ch: ch as u32,
             flags: 0,
             cluster: None,
+        }
+    }
+
+    #[track_caller]
+    fn check_row(cache: &mut RowCache, cells: &[Cell<'_>], hits: usize) {
+        let expected = shape_row(cells, cache.fonts.each_ref().map(|f| &**f)).unwrap();
+        let before = cache.ascii.hits;
+        let actual = cache.shape(cells).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(
+                (a.col, a.x, a.y, a.glyph, a.color, a.span, &a.font),
+                (b.col, b.x, b.y, b.glyph, b.color, b.span, &b.font)
+            );
+        }
+        assert_eq!(cache.ascii.hits - before, hits);
+    }
+
+    #[test]
+    fn typed_ascii_misses_use_table_and_match_core_text() {
+        let mut cache = cache();
+        let mut row = [Cell {
+            flags: 1 << 13,
+            ..cell(' ')
+        }; 50];
+        for i in 0..row.len() {
+            row[i].ch = u32::from(b'a' + (i % 26) as u8);
+            check_row(&mut cache, &row, 1);
+        }
+        check_row(&mut cache, &row, 0); // Cached row.
+        for text in ["  Hello, world!   ", "a+b /usr/bin 42", "a b c"] {
+            let row = text.chars().map(cell).collect::<Vec<_>>();
+            check_row(&mut cache, &row, 1);
+        }
+    }
+
+    #[test]
+    fn typing_after_a_styled_prompt_uses_each_run_font() {
+        let mut cache = cache();
+        let mut row = [Cell {
+            flags: 1 << 13,
+            ..cell(' ')
+        }; 50];
+        for (col, ch) in "dev main$ ".bytes().enumerate() {
+            row[col].ch = u32::from(ch);
+            row[col].flags |= match col {
+                0..=3 => 1,
+                4..=7 => 2,
+                _ => 0,
+            };
+        }
+        for i in 10..row.len() {
+            row[i].ch = u32::from(b'a' + ((i - 10) % 26) as u8);
+            check_row(&mut cache, &row, 1);
+            // The bold and italic prompt runs and regular keys stay on their
+            // tables. Only the bold italic symbol needs Core Text.
+            row[8].ch = '❯' as u32;
+            row[8].flags |= 3;
+            check_row(&mut cache, &row, 3);
+            row[8].ch = '$' as u32;
+            row[8].flags &= !3;
+        }
+        row[4].flags |= 3 | (1 << 2) | (1 << 11) | (1 << 14);
+        check_row(&mut cache, &row, 1);
+        // Adjacent punctuation can only form a ligature within one run.
+        let mut arrow = [
+            cell('-'),
+            Cell {
+                flags: 1,
+                ..cell('>')
+            },
+        ];
+        check_row(&mut cache, &arrow, 1);
+        arrow[0].flags = 1 | (1 << 11);
+        check_row(&mut cache, &arrow, 0);
+    }
+
+    #[test]
+    fn mixed_runs_preserve_cell_origins_and_never_split_unsafe_runs() {
+        let mut cache = cache();
+        let mut row = " A xaby Z".chars().map(cell).collect::<Vec<_>>();
+        // Leading blanks have no run. Other blanks follow the preceding
+        // visible style, even when they carry different style bits.
+        for (cell, flags) in row.iter_mut().zip([3, 1, 0, 2, 2, 2, 2, 3, 0]) {
+            cell.flags = flags;
+        }
+        for (ch, flags, cluster) in [
+            ('🦀' as u32, WIDE, None),
+            ('─' as u32, 0, None),
+            (0xd800, 0, Some("invalid")),
+            ('a' as u32, HIDDEN, Some("hidden")),
+            ('a' as u32, 0, Some("a\u{301}")),
+            ('a' as u32, 0, Some("ae")),
+            ('a' as u32, 0, Some("")),
+            ('-' as u32, 0, None),
+        ] {
+            row[4] = Cell {
+                ch,
+                flags: flags | 2,
+                cluster,
+            };
+            row[5] = Cell {
+                flags: if flags == WIDE { WIDE_SPACER } else { 2 },
+                ..cell('>')
+            };
+            check_row(&mut cache, &row, 2);
+        }
+        row[4] = Cell {
+            flags: 2,
+            ..cell('a')
+        };
+        row[5] = Cell {
+            flags: WIDE_SPACER,
+            ..cell(' ')
+        };
+        check_row(&mut cache, &row, 2);
+    }
+
+    #[test]
+    fn unsupported_rows_use_core_text() {
+        let mut cache = cache();
+        for text in [
+            "a->b", "!=", "www", "0xF", "1X2", "a:b", "A`", "x中", "a\x7f",
+        ] {
+            let row = text.chars().map(cell).collect::<Vec<_>>();
+            check_row(&mut cache, &row, 0);
+        }
+        for flags in [1 << 8, WIDE_SPACER, HIDDEN] {
+            check_row(&mut cache, &[cell('a'), Cell { flags, ..cell('b') }], 0);
+        }
+        check_row(
+            &mut cache,
+            &[Cell {
+                cluster: Some("a\u{301}"),
+                ..cell('a')
+            }],
+            0,
+        );
+    }
+
+    #[test]
+    fn unverified_face_and_custom_features_use_core_text() {
+        use objc2_core_foundation::CFNumber;
+        let cache = cache();
+        // SAFETY: The descriptor and feature numbers live through each copy.
+        // Type 1, selector 2 explicitly enables common ligatures on Menlo.
+        let (other, configured) = unsafe {
+            let other = CTFont::with_name(&CFString::from_str("Helvetica"), 15.0, std::ptr::null());
+            let descriptor = cache.fonts[0]
+                .font_descriptor()
+                .copy_with_feature(&CFNumber::new_i32(1), &CFNumber::new_i32(2));
+            (
+                other,
+                CTFont::with_font_descriptor(&descriptor, 15.0, std::ptr::null()),
+            )
+        };
+        for font in [other, configured] {
+            let regular = &cache.fonts[0];
+            let mut mixed = RowCache::new([regular, &font, regular, regular]);
+            check_row(&mut mixed, &[cell('a')], 1);
+            let bold = |ch| Cell {
+                flags: 1,
+                ..cell(ch)
+            };
+            check_row(&mut mixed, &[bold('f'), bold('i')], 0);
+            check_row(&mut mixed, &[cell('a'), bold('f'), bold('i'), cell('z')], 2);
         }
     }
 

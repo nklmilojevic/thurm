@@ -32,6 +32,13 @@ The input cells, UTF-8 clusters, metrics and colors are borrowed for one
 call. Keep the row handle on one render thread. Rust shapes and rasterizes
 text, manages atlas epochs and builds immutable batches of quads.
 
+When typing changes a row, the shaper can look up printable ASCII in a
+table for the active font and style. It checks each face against Core Text
+on first use. Only Menlo and JetBrains Mono with default features qualify.
+If a row contains a symbol or possible ligature, the shaper still checks
+each complete style run separately. Core Text handles every unsupported
+run. Recreate the row cache when fonts, size or feature settings change.
+
 On a cacheable row, thurm_rows_take transfers the three vectors to an
 independent batch. Its slice pointers stay live until thurm_batch_free.
 Shifting a cached row retains the owner. The host keeps the owners alive

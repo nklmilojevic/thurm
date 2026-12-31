@@ -1,6 +1,7 @@
 //! Shape a terminal row with Core Text. The caller resolves the four style
 //! fonts, including their OpenType features and fallback cascades.
 
+mod ascii;
 mod cache;
 pub use cache::RowCache;
 
@@ -12,6 +13,7 @@ use objc2_core_text::{CTFont, CTFontSymbolicTraits, CTLine, CTRun, kCTFontAttrib
 use std::ptr::NonNull;
 
 // Match thurm_cell in thurm.h. Bold and italic select the low two bits.
+const WIDE: u16 = 1 << 8;
 const WIDE_SPACER: u16 = 1 << 9;
 const HIDDEN: u16 = 1 << 10;
 // Bound both Core Text input and expanded glyph buffers independently of
@@ -72,13 +74,39 @@ pub enum ShapeError {
 /// Shape one row using regular, bold, italic and bold italic fonts, in that order.
 /// A wide character occupies its leading cell. Its spacer contributes no text.
 pub fn shape_row(cells: &[Cell<'_>], fonts: [&CTFont; 4]) -> Result<Vec<Glyph>, ShapeError> {
+    shape_runs(cells, fonts, None)
+}
+
+fn shape_runs(
+    cells: &[Cell<'_>],
+    fonts: [&CTFont; 4],
+    mut ascii: Option<&mut ascii::Ascii>,
+) -> Result<Vec<Glyph>, ShapeError> {
     if cells.len() > u16::MAX as usize {
         return Err(ShapeError::RowTooLong);
     }
     let mut out = Vec::new();
+    if let Some(tables) = ascii.as_deref_mut()
+        && tables.append(cells, 0, fonts, &mut out)
+    {
+        return Ok(out);
+    }
     let mut units = Vec::with_capacity(cells.len());
     let mut columns = Vec::with_capacity(cells.len());
     let mut starts = vec![None; cells.len()];
+    let mut begin = 0;
+    let mut flush = |style: usize, end: usize, units: &[u16], columns: &[usize]| {
+        // Retry only complete, independent style runs. Include skipped cells
+        // in the slice so a spacer or empty cluster cannot bypass validation.
+        let start = std::mem::replace(&mut begin, end);
+        if end - start < cells.len()
+            && let Some(tables) = ascii.as_deref_mut()
+            && tables.append(&cells[start..end], start, fonts, &mut out)
+        {
+            return Ok(());
+        }
+        shape_run(units, columns, fonts[style], cells, &mut starts, &mut out)
+    };
     let mut style = None;
     let mut remaining = MAX_UNITS;
     for (col, cell) in cells.iter().enumerate() {
@@ -97,7 +125,7 @@ pub fn shape_row(cells: &[Cell<'_>], fonts: [&CTFont; 4]) -> Result<Vec<Glyph>, 
             if let Some(prev) = style
                 && prev != next
             {
-                shape_run(&units, &columns, fonts[prev], cells, &mut starts, &mut out)?;
+                flush(prev, col, &units, &columns)?;
                 units.clear();
                 columns.clear();
             }
@@ -110,7 +138,7 @@ pub fn shape_row(cells: &[Cell<'_>], fonts: [&CTFont; 4]) -> Result<Vec<Glyph>, 
         }
     }
     if let Some(style) = style {
-        shape_run(&units, &columns, fonts[style], cells, &mut starts, &mut out)?;
+        flush(style, cells.len(), &units, &columns)?;
     }
     Ok(out)
 }
