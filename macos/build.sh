@@ -95,9 +95,17 @@ log "Thurm $VERSION ($BUILD_NUMBER), build $THURM_BUILD, channel $CHANNEL"
 # ---------------------------------------------------------------------------------------
 # 1. Rust (arm64).
 # ---------------------------------------------------------------------------------------
-HEADER_SRC="$ROOT/crates/thurm-ffi/include/thurm.h"
 HEADER_STAMP="$RUST_OUT/$STATICLIB.header-sha256"
-HEADER_SHA="$(cat "$HEADER_SRC" "$ROOT"/crates/thurm-render/include/*.h | shasum -a 256 | awk '{print $1}')"
+# CThurm imports renderer.h directly. The glob alone would miss its removal.
+[[ -f "$ROOT/crates/thurm-render/include/renderer.h" ]] || die "missing crates/thurm-render/include/renderer.h"
+# Hash relative names with their individual digests so header additions and removals count.
+INPUT_SHA="$(
+    export LC_ALL=C
+    cd "$ROOT" && shasum -a 256 \
+        crates/thurm-ffi/include/thurm.h crates/thurm-render/include/*.h \
+        crates/thurm-render/src/pipelines/terminal.metal \
+        crates/thurm-render/src/pipelines/cursor.metal | shasum -a 256 | awk '{print $1}'
+)"
 
 if [[ -z "${SKIP_RUST:-}" ]]; then
     if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx "$RUST_TARGET"; then
@@ -105,7 +113,7 @@ if [[ -z "${SKIP_RUST:-}" ]]; then
     fi
     log "cargo build --release ($RUST_TARGET)"
     (cd "$ROOT" && cargo build --release --target-dir "$ROOT/target" -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
-    printf '%s\n' "$HEADER_SHA" > "$HEADER_STAMP"
+    printf '%s\n' "$INPUT_SHA" > "$HEADER_STAMP"
 else
     log "SKIP_RUST set; using existing artifacts in $RUST_OUT"
 fi
@@ -115,10 +123,10 @@ for f in "$STATICLIB" "${BINARIES[@]}"; do
 done
 
 if [[ -n "${SKIP_RUST:-}" ]]; then
-    [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB (thurm.h checksum); rebuild without SKIP_RUST"
+    [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB; rebuild without SKIP_RUST"
     RECORDED_SHA="$(cat "$HEADER_STAMP")"
-    if [[ "$RECORDED_SHA" != "$HEADER_SHA" ]]; then
-        die "stale $RUST_OUT/$STATICLIB: CThurm headers changed since the last Rust build; rebuild without SKIP_RUST"
+    if [[ "$RECORDED_SHA" != "$INPUT_SHA" ]]; then
+        die "stale $RUST_OUT/$STATICLIB: CThurm headers or embedded Metal shaders changed; rebuild without SKIP_RUST"
     fi
 fi
 
