@@ -383,12 +383,17 @@ unsafe extern "C" fn thurm_pack_rows(
     for row in rows {
         // SAFETY: Validated above, and immutable across both passes.
         let batch = unsafe { &*row.batch };
+        let y = row.y;
         for (offset, layer) in offsets.iter_mut().zip(batch.layers()) {
-            for mut quad in layer.iter().copied() {
-                quad.rect[1] += row.y;
-                // SAFETY: The caller lends exclusive aligned storage. The
-                // preflight proved every index fits. Gaps may be uninitialized.
-                unsafe { dest.add(*offset).write(quad) };
+            for quad in layer {
+                // Copy the aligned quad intact, then patch only its Y coordinate.
+                // SAFETY: Preflight bounds each write in exclusive, aligned
+                // storage disjoint from the batch. The copy initializes the slot.
+                unsafe {
+                    let out = dest.add(*offset);
+                    out.copy_from_nonoverlapping(quad, 1);
+                    (*out).rect[1] = quad.rect[1] + y;
+                }
                 *offset += 1;
             }
         }
@@ -631,6 +636,72 @@ mod tests {
             ]
         );
         assert_eq!(batch.glyphs[0], marker(1, 2.));
+    }
+
+    #[test]
+    fn pack_preserves_quad_bits_across_varied_layers() {
+        fn bits(q: Quad) -> [[u32; 4]; 4] {
+            [
+                q.rect.map(f32::to_bits),
+                q.uv.map(f32::to_bits),
+                q.color.map(f32::to_bits),
+                [q.kind, q.pad0, q.pad1, q.pad2],
+            ]
+        }
+        let layer = |count: u32| {
+            (0..count)
+                .map(|i| Quad {
+                    rect: [-0., -(i as f32), 8., 16.],
+                    uv: [i as f32, -0., f32::from_bits(0x7fc0_1234), 1.],
+                    color: [0.25, 0.5, -0., 1.],
+                    kind: i % 4,
+                    pad0: !i,
+                    pad1: 0x1234_5678,
+                    pad2: i,
+                })
+                .collect()
+        };
+        let full = Batch {
+            backgrounds: layer(2),
+            glyphs: layer(50),
+            ..Batch::default()
+        };
+        let short = Batch {
+            glyphs: layer(7),
+            decorations: layer(1),
+            ..Batch::default()
+        };
+        let placements = [(&full, -0.), (&short, 0.), (&full, 19.5)];
+        let rows = placements.map(|(batch, y)| PlacedRow { batch, y });
+        let gap = marker(99, -100.);
+        let mut expected = vec![gap; 2];
+        let [b, g, d] = [0, 1, 2].map(|layer| {
+            let start = expected.len();
+            for (batch, y) in placements {
+                for mut quad in batch.layers()[layer].iter().copied() {
+                    quad.rect[1] += y;
+                    expected.push(quad);
+                }
+            }
+            expected.extend([gap; 2]);
+            start
+        });
+        let mut out = vec![gap; expected.len()];
+        // SAFETY: Both batches stay live and out is a separate allocation.
+        assert!(unsafe {
+            thurm_pack_rows(
+                rows.as_ptr(),
+                rows.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                b,
+                g,
+                d,
+            )
+        });
+        for (i, (actual, expected)) in out.into_iter().zip(expected).enumerate() {
+            assert_eq!(bits(actual), bits(expected), "quad {i}");
+        }
     }
 
     #[test]
