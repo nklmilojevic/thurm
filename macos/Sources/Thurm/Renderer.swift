@@ -2577,6 +2577,31 @@ final class TerminalRenderer: MacOSMainActor {
         var end: Int
     }
 
+    #if THURM_RUST_RENDERER
+    /// Taking a successful build moves its quad storage out of the mutable Rust
+    /// scratch cache. Shifting cached rows copies only this immutable owner.
+    private final class NativeBatch {
+        let handle: OpaquePointer
+        let result: thurm_row_result
+
+        init(_ handle: OpaquePointer, _ result: thurm_row_result) {
+            self.handle = handle
+            self.result = result
+        }
+
+        deinit { thurm_batch_free(handle) }
+    }
+    #endif
+
+    private struct BuiltRow {
+        let hasLink: Bool
+        let hasSelection: Bool
+        let hadRetryFailure: Bool
+        #if THURM_RUST_RENDERER
+        var batch: NativeBatch?
+        #endif
+    }
+
     private struct CachedRowQuads {
         var valid = false
         var hasLink = false
@@ -2588,8 +2613,41 @@ final class TerminalRenderer: MacOSMainActor {
         var backgrounds: [QuadInstance] = []
         var glyphs: [QuadInstance] = []
         var decorations: [QuadInstance] = []
+        #if THURM_RUST_RENDERER
+        var batch: NativeBatch?
+        #endif
+
+        /// Bands and mixed frames can reuse rows built for direct packing.
+        func append(at y: Float, backgrounds bg: inout [QuadInstance],
+                    glyphs text: inout [QuadInstance], decorations lines: inout [QuadInstance]) {
+            #if THURM_RUST_RENDERER
+            if let batch {
+                withExtendedLifetime(batch) {
+                    TerminalRenderer.appendRustQuads(batch.result.backgrounds, to: &bg, y: y)
+                    TerminalRenderer.appendRustQuads(batch.result.glyphs, to: &text, y: y)
+                    TerminalRenderer.appendRustQuads(batch.result.decorations, to: &lines, y: y)
+                }
+                return
+            }
+            #endif
+            for var q in backgrounds {
+                q.rect.y += y
+                bg.append(q)
+            }
+            for var q in glyphs {
+                q.rect.y += y
+                text.append(q)
+            }
+            for var q in decorations {
+                q.rect.y += y
+                lines.append(q)
+            }
+        }
 
         mutating func clear() {
+            #if THURM_RUST_RENDERER
+            batch = nil
+            #endif
             valid = false
             hasLink = false
             hasSelection = false
@@ -2602,6 +2660,84 @@ final class TerminalRenderer: MacOSMainActor {
             decorations.removeAll(keepingCapacity: true)
         }
     }
+
+    #if THURM_RUST_RENDERER
+    /// The placement pointers borrow the batches in owners. Sharing the cached
+    /// array is cheap because we drop this plan before the next row mutation.
+    private struct DirectGrid {
+        let owners: [CachedRowQuads]
+        var placements: [thurm_placed_row] = []
+        var backgrounds = 0
+        var glyphs = 0
+        var decorations = 0
+
+        init?(rows: [CachedRowQuads], padY: Float, height: Float, scrollY: Float, anchorY: Float) {
+            owners = rows
+            placements.reserveCapacity(rows.count)
+            for (r, row) in rows.enumerated() {
+                guard row.valid, let batch = row.batch else { return nil }
+                let y = padY + Float(r) * height + scrollY + anchorY
+                placements.append(thurm_placed_row(batch: batch.handle, y: y))
+                backgrounds += batch.result.backgrounds.count
+                glyphs += batch.result.glyphs.count
+                decorations += batch.result.decorations.count
+            }
+        }
+
+        /// Rust fills three reserved ranges. The remaining Swift quads are
+        /// contiguous in CPU memory and go into the gaps in paint order.
+        func write(to dest: UnsafeMutableRawPointer, capacity: Int, swift: [QuadInstance],
+                   backgroundStart: Int, glyphStart: Int, decorationStart: Int) -> Int? {
+            let stride = MemoryLayout<QuadInstance>.stride
+            guard backgroundStart >= 0, backgroundStart <= glyphStart,
+                  glyphStart <= decorationStart, decorationStart <= capacity,
+                  backgrounds <= glyphStart - backgroundStart,
+                  glyphs <= decorationStart - glyphStart,
+                  decorations <= capacity - decorationStart,
+                  swift.count == capacity - backgrounds - glyphs - decorations else { return nil }
+            let packed = withExtendedLifetime(owners) {
+                thurm_pack_rows(placements, placements.count, dest, capacity,
+                                backgroundStart, glyphStart, decorationStart)
+            }
+            guard packed else { return nil }
+            swift.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var source = 0
+                var cursor = 0
+                func copyGap(until end: Int) {
+                    let bytes = (end - cursor) * stride
+                    if bytes > 0 {
+                        dest.advanced(by: cursor * stride).copyMemory(from: base.advanced(by: source), byteCount: bytes)
+                        source += bytes
+                    }
+                }
+                copyGap(until: backgroundStart)
+                cursor = backgroundStart + backgrounds
+                copyGap(until: glyphStart)
+                cursor = glyphStart + glyphs
+                copyGap(until: decorationStart)
+                cursor = decorationStart + decorations
+                copyGap(until: capacity)
+                assert(source == raw.count)
+            }
+            return backgrounds + glyphs + decorations
+        }
+    }
+
+    private var directGrid: DirectGrid?
+    private(set) var lastDirectQuadCount = 0
+    #if DEBUG
+    var disableDirectPackingForTesting = false {
+        didSet { if oldValue != disableDirectPackingForTesting { cachedConfig = nil } }
+    }
+    #endif
+    private var directPackingEnabled: Bool {
+        #if DEBUG
+        if disableDirectPackingForTesting { return false }
+        #endif
+        return RustRenderer.enabled
+    }
+    #endif
 
     private struct RowCacheConfig: Equatable {
         let cols: Int
@@ -2782,6 +2918,10 @@ final class TerminalRenderer: MacOSMainActor {
         activeSelectionBounds = .zero
         allQuads.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
+        #if THURM_RUST_RENDERER
+        directGrid = nil
+        lastDirectQuadCount = 0
+        #endif
         cachedRows.removeAll(keepingCapacity: true)
         dirtyRowFlags.removeAll(keepingCapacity: true)
         cachedConfig = nil
@@ -3152,22 +3292,44 @@ final class TerminalRenderer: MacOSMainActor {
         // Assemble all quads into one buffer, in paint order.
         allQuads.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
+        var quadCount = 0
+        #if THURM_RUST_RENDERER
+        let direct = directGrid
+        func reserveGrid(_ count: Int) -> Int {
+            let start = quadCount
+            if count > 0 {
+                segments.append(DrawSegment(start: start, count: count, texture: nil))
+                quadCount += count
+            }
+            return start
+        }
+        #endif
         func append(_ quads: [QuadInstance], texture: MTLTexture? = nil, clip: DrawClip = .grid,
                     isSelection: Bool = false) {
             guard !quads.isEmpty else { return }
-            segments.append(DrawSegment(start: allQuads.count, count: quads.count, texture: texture,
+            segments.append(DrawSegment(start: quadCount, count: quads.count, texture: texture,
                                         clip: clip, isSelection: isSelection))
             allQuads.append(contentsOf: quads)
+            quadCount += quads.count
         }
         let activeBand = resolvedBandScroll(p)
         append(paddingBackgrounds, clip: .full)
         append(backgrounds, clip: .grid)
+        #if THURM_RUST_RENDERER
+        let backgroundStart = reserveGrid(direct?.backgrounds ?? 0)
+        #endif
         append(selectionQuads, clip: .grid, isSelection: true)
         append(cursorUnder, clip: .grid)
         let imgs = imageQuads(p, device: ctx.device, activeBand: activeBand)
         for (quad, tex) in imgs.below { append([quad], texture: tex, clip: .grid) }
         append(glyphQuads, clip: .grid)
+        #if THURM_RUST_RENDERER
+        let glyphStart = reserveGrid(direct?.glyphs ?? 0)
+        #endif
         append(decorations, clip: .grid)
+        #if THURM_RUST_RENDERER
+        let decorationStart = reserveGrid(direct?.decorations ?? 0)
+        #endif
         for (quad, tex) in imgs.above { append([quad], texture: tex, clip: .grid) }
         append(cursorOver, clip: .grid)
         if activeBand != nil {
@@ -3231,18 +3393,33 @@ final class TerminalRenderer: MacOSMainActor {
         )
         let stride = MemoryLayout<QuadInstance>.stride
         let quadBuffer: MTLBuffer?
-        if !allQuads.isEmpty {
+        if quadCount > 0 {
             if useRingBuffer {
-                quadBuffer = nextQuadBuffer(device: ctx.device, length: allQuads.count * stride)
+                quadBuffer = nextQuadBuffer(device: ctx.device, length: quadCount * stride)
                 if quadBuffer != nil {
                     acquiredRingPermit = true
                 }
             } else {
-                quadBuffer = ctx.device.makeBuffer(length: max(64, allQuads.count * stride), options: [.storageModeShared])
+                quadBuffer = ctx.device.makeBuffer(length: max(64, quadCount * stride), options: [.storageModeShared])
             }
             if let quadBuffer {
-                allQuads.withUnsafeBytes { raw in
-                    if let base = raw.baseAddress { quadBuffer.contents().copyMemory(from: base, byteCount: raw.count) }
+                let dest = quadBuffer.contents()
+                #if THURM_RUST_RENDERER
+                if let direct {
+                    guard stride == 64,
+                          let count = direct.write(to: dest, capacity: quadCount, swift: allQuads,
+                                                   backgroundStart: backgroundStart, glyphStart: glyphStart,
+                                                   decorationStart: decorationStart) else {
+                        retryLater(nowProvider())
+                        return false
+                    }
+                    lastDirectQuadCount = count
+                }
+                #endif
+                if quadCount == allQuads.count {
+                    allQuads.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress { dest.copyMemory(from: base, byteCount: raw.count) }
+                    }
                 }
             }
         } else {
@@ -3251,7 +3428,7 @@ final class TerminalRenderer: MacOSMainActor {
 
         #if THURM_RUST_RENDERER
         if RustRenderer.enabled {
-            guard allQuads.isEmpty || quadBuffer != nil else { return false }
+            guard quadCount == 0 || quadBuffer != nil else { return false }
             guard stride == 64, MemoryLayout<ShaderUniforms>.stride == 80,
                   MemoryLayout<CursorShaderUniforms>.stride == 128,
                   segments.count <= 65_536 else { return false }
@@ -3542,6 +3719,9 @@ final class TerminalRenderer: MacOSMainActor {
 
     @discardableResult
     func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
+        #if THURM_RUST_RENDERER
+        lastDirectQuadCount = 0
+        #endif
         guard let ctx = MetalContext.shared else { return false }
         guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
         beginFrame()
@@ -3825,6 +4005,10 @@ final class TerminalRenderer: MacOSMainActor {
     // MARK: Quad building
 
     private func buildQuads(_ p: RenderParams, device: MTLDevice) {
+        #if THURM_RUST_RENDERER
+        directGrid = nil
+        lastDirectQuadCount = 0
+        #endif
         paddingBackgrounds.removeAll(keepingCapacity: true)
         backgrounds.removeAll(keepingCapacity: true)
         selectionQuads.removeAll(keepingCapacity: true)
@@ -3922,11 +4106,19 @@ final class TerminalRenderer: MacOSMainActor {
 
     #if THURM_RUST_RENDERER
     nonisolated private static func appendRustQuads(_ slice: thurm_quad_slice,
-                                                    to output: inout [QuadInstance]) {
+                                                    to output: inout [QuadInstance], y: Float = 0) {
         guard slice.count > 0, let data = slice.data else { return }
         precondition(MemoryLayout<QuadInstance>.stride == 64)
         let bytes = UnsafeRawBufferPointer(start: data, count: slice.count * 64)
-        output.append(contentsOf: bytes.bindMemory(to: QuadInstance.self))
+        let quads = bytes.bindMemory(to: QuadInstance.self)
+        if y == 0 {
+            output.append(contentsOf: quads)
+        } else {
+            for var q in quads {
+                q.rect.y += y
+                output.append(q)
+            }
+        }
     }
     #endif
 
@@ -3945,7 +4137,8 @@ final class TerminalRenderer: MacOSMainActor {
                                hoverSpan: (row: Int, start: Int, end: Int)?,
                                into rowBackgrounds: inout [QuadInstance],
                                into rowGlyphs: inout [QuadInstance],
-                               into rowDecorations: inout [QuadInstance]) -> (hasLink: Bool, hasSelection: Bool, hadRetryFailure: Bool) {
+                               into rowDecorations: inout [QuadInstance],
+                               cacheable: Bool = false) -> BuiltRow {
         #if THURM_RUST_RENDERER
         if let rows = shaper.glyphs.rustRows, cols == rowCells.count {
             let a = colors.adjustments
@@ -3976,11 +4169,17 @@ final class TerminalRenderer: MacOSMainActor {
             if clustersFit && thurm_rows_build(rows.handle, &params, rowCells.baseAddress, cols,
                                                spans, spans.count, bytes, bytes.count,
                                                a.palette, a.palette.count, &result) {
+                var built = BuiltRow(hasLink: result.has_link, hasSelection: result.has_selection,
+                                     hadRetryFailure: result.retry)
+                if cacheable, directPackingEnabled, !result.retry, let handle = thurm_rows_take(rows.handle) {
+                    built.batch = NativeBatch(handle, result)
+                    return built
+                }
                 Self.appendRustQuads(result.backgrounds, to: &rowBackgrounds)
                 Self.appendRustQuads(result.glyphs, to: &rowGlyphs)
                 Self.appendRustQuads(result.decorations, to: &rowDecorations)
                 if result.retry { retryLater(nowProvider()) }
-                return (result.has_link, result.has_selection, result.retry)
+                return built
             }
         }
         #endif
@@ -4136,7 +4335,7 @@ final class TerminalRenderer: MacOSMainActor {
                                                    pad0: QuadFlag.cursorInvertible))
             }
         }
-        return (hasLink, hasSelection, hadRetryFailure)
+        return BuiltRow(hasLink: hasLink, hasSelection: hasSelection, hadRetryFailure: hadRetryFailure)
     }
 
     private func buildGrid(_ p: RenderParams) {
@@ -4342,7 +4541,7 @@ final class TerminalRenderer: MacOSMainActor {
                     var row = cachedRows[r]
                     cachedRows[r] = CachedRowQuads()
                     row.clear()
-                    let result: (hasLink: Bool, hasSelection: Bool, hadRetryFailure: Bool)
+                    let result: BuiltRow
                     if wantLocalEcho != nil && !activeEchoByCol.isEmpty {
                         var localCells = Array(rowCells)
                         var localClusters = clusters
@@ -4431,9 +4630,13 @@ final class TerminalRenderer: MacOSMainActor {
                             hoverSpan: p.hoverSpan,
                             into: &row.backgrounds,
                             into: &row.glyphs,
-                            into: &row.decorations
+                            into: &row.decorations,
+                            cacheable: wantLocalEcho == nil
                         )
                     }
+                    #if THURM_RUST_RENDERER
+                    row.batch = result.batch
+                    #endif
                     row.hasLink = result.hasLink
                     row.hasSelection = result.hasSelection
                     row.appliedHoverLink = p.hoverLink
@@ -4472,33 +4675,11 @@ final class TerminalRenderer: MacOSMainActor {
                     let inBand = r >= band.topRow && r < band.bottomRow
                     if !inBand || partialWidth {
                         let rowY = padY + Float(r) * fch + anchorY
-                        for var q in row.backgrounds {
-                            q.rect.y += rowY
-                            backgrounds.append(q)
-                        }
-                        for var q in row.glyphs {
-                            q.rect.y += rowY
-                            glyphQuads.append(q)
-                        }
-                        for var q in row.decorations {
-                            q.rect.y += rowY
-                            decorations.append(q)
-                        }
+                        row.append(at: rowY, backgrounds: &backgrounds, glyphs: &glyphQuads, decorations: &decorations)
                     }
                     if inBand {
                         let shiftedY = padY + Float(r) * fch + anchorY + bandOffsetY
-                        for var q in row.backgrounds {
-                            q.rect.y += shiftedY
-                            bandBackgrounds.append(q)
-                        }
-                        for var q in row.glyphs {
-                            q.rect.y += shiftedY
-                            bandGlyphQuads.append(q)
-                        }
-                        for var q in row.decorations {
-                            q.rect.y += shiftedY
-                            bandDecorations.append(q)
-                        }
+                        row.append(at: shiftedY, backgrounds: &bandBackgrounds, glyphs: &bandGlyphQuads, decorations: &bandDecorations)
                     }
                     if !row.valid {
                         cachedRows[r].clear()
@@ -4529,25 +4710,22 @@ final class TerminalRenderer: MacOSMainActor {
                     }
                 }
             } else {
-                for r in 0..<rows {
+                #if THURM_RUST_RENDERER
+                if directPackingEnabled {
+                    directGrid = DirectGrid(rows: cachedRows, padY: padY, height: fch, scrollY: scrollY, anchorY: anchorY)
+                }
+                let expandRows = directGrid == nil
+                #else
+                let expandRows = true
+                #endif
+                if expandRows { for r in 0..<rows {
                     let rowY = padY + Float(r) * fch + scrollY + anchorY
                     let row = cachedRows[r]
-                    for var q in row.backgrounds {
-                        q.rect.y += rowY
-                        backgrounds.append(q)
-                    }
-                    for var q in row.glyphs {
-                        q.rect.y += rowY
-                        glyphQuads.append(q)
-                    }
-                    for var q in row.decorations {
-                        q.rect.y += rowY
-                        decorations.append(q)
-                    }
+                    row.append(at: rowY, backgrounds: &backgrounds, glyphs: &glyphQuads, decorations: &decorations)
                     if !row.valid {
                         cachedRows[r].clear()
                     }
-                }
+                } }
             }
         }
 

@@ -30,12 +30,22 @@ the respective test actions. Compare hashes within each destination.
 
 ## Frame ownership
 
-Swift captures the grid, computes dirty rows and passes borrowed cells,
-UTF-8 clusters, metrics and colors through rows.h. Rust shapes and rasterizes
-text, manages atlas epochs and returns arrays of quads. Swift copies them
-before reusing the row handle, combines retained rows with overlays, and
-supplies segment ranges and render targets to the Metal encoder. Keep the
-row handle on one render thread. A busy three-buffer ring requests another
+Swift captures the grid and passes dirty rows to Rust through rows.h.
+The input cells, UTF-8 clusters, metrics and colors are borrowed for one
+call. Keep the row handle on one render thread. Rust shapes and rasterizes
+text, manages atlas epochs and builds immutable batches of quads.
+
+On a cacheable row, thurm_rows_take transfers the three vectors to an
+independent batch. Its slice pointers stay live until thurm_batch_free.
+Shifting a cached row retains the owner. The host keeps the owners alive
+while thurm_pack_rows translates positions directly into the Metal buffer.
+The writer validates every placement and all three ranges before writing.
+Offsets and capacity are measured in 64-byte quads. Swift fills the gaps
+with selection, cursor, images and other overlays in paint order. The GPU
+only needs the packed buffer after the call. Band scrolling, fractional
+scrolling and mixed rows can still use the staged path.
+
+A busy three-buffer ring requests another
 frame. A cancelled acquisition must be finished with a null command buffer.
 Completion blocks capture only the shared slot flags.
 
@@ -64,3 +74,18 @@ validation for timing. Alternate process order and compare the distributions
 for DENSE=0 (one row), 1 (fresh rows) and 2 (three repeating screens).
 The test serializes through GPU completion. It excludes fixture generation
 and readback and does not measure input-to-display latency or energy.
+
+## Compare direct and staged packing
+
+Use optimized test builds with DEBUG test hooks enabled. Run
+RustRendererTests/testPackingLatency with THURM_PACK_BENCH=1 and Metal
+validation off. The Rust process alternates direct and staged draws in six
+pairs per workload. Each trial times 100 frames after warmup. The test
+checks the actual packing mode and compares final pixels across the pair.
+Run the same test with THURM_RENDERER=swift for a reference process.
+
+PACK records contain the trial, workload, mode, metric and p50/p95/p99 in
+milliseconds. The draw metric ends when the host draw call returns. It may
+include driver waits. The wall metric includes waiting for GPU completion,
+and gpu comes from the command buffer timestamps. Compare the metrics
+separately because the CPU and GPU can overlap.

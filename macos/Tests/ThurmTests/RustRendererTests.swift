@@ -30,8 +30,10 @@ private struct ReferenceFont: FontSettings {
 @MainActor
 final class RustRendererTests: XCTestCase {
     private let rows = 24
-    private let cycle = ProcessInfo.processInfo.environment["DENSE"] == "2"
-    private let dense = ["1","2"].contains(ProcessInfo.processInfo.environment["DENSE"] ?? "")
+    private var workload = ProcessInfo.processInfo.environment["DENSE"] ?? "0"
+    private var cycle: Bool { workload == "2" }
+    private var dense: Bool { workload == "1" || cycle }
+    private var drawSeconds = 0.0
 
     private func record(_ data: Data, _ label: String) {
         print("FRAME", RustRenderer.enabled ? "rust" : "swift", label, SHA256.hash(data: data))
@@ -130,7 +132,10 @@ final class RustRendererTests: XCTestCase {
             params.flash = 0.22
             params.copyPulseProgress = 0.24
             params.copyPulseIntensity = 0.85
-            params.bandScroll = BandScrollParams(topRow:3,bottomRow:rows,leftCol:1,rightCol:cols,offsetY:3)
+            if effect != 5 {
+                params.bandScroll = BandScrollParams(topRow: 3, bottomRow: rows, leftCol: 1,
+                                                     rightCol: cols, offsetY: 3)
+            }
             if effect > 1 {
                 let pipeline = try XCTUnwrap(CursorShaderPipelineCache.shared?.pipeline(for:.preset(.comet)))
                 params.cursorTrailPipeline = pipeline
@@ -150,6 +155,7 @@ final class RustRendererTests: XCTestCase {
         params.onSubmit = { commands, _ in submitted = commands }
         let start = CACurrentMediaTime()
         let drawn = renderer.draw(layer: layer, params: params)
+        drawSeconds = CACurrentMediaTime() - start
         guard drawn, let commands = submitted else { throw CaptureError.missingFrame }
         commands.waitUntilCompleted()
         let elapsed = CACurrentMediaTime() - start
@@ -221,6 +227,70 @@ final class RustRendererTests: XCTestCase {
             record(actual, "frame-\(tick)")
         }
     }
+
+    func testCachedLayersAcrossBandScrollAndReset() throws {
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let cached = renderer()
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
+        // Keep the cell content identical while switching between band and ordinary composition.
+        for (tick, effect) in [5, 2, 5, 5].enumerated() {
+            if tick == 3 { cached.reset() }
+            let (texture, _, _) = try render(cached, layer: layer, shaper: shaper, cols: 80,
+                                             tick: tick, full: tick == 0 || tick == 3, effect: effect)
+            let bytes = read(texture)
+            if RustRenderer.enabled && effect == 5 { XCTAssertGreaterThan(cached.lastDirectQuadCount, 0) }
+            let (fresh, _, _) = try render(renderer(), layer: layer, shaper: shaper, cols: 80,
+                                          tick: tick, full: true, effect: effect)
+            XCTAssertEqual(bytes, read(fresh))
+            record(bytes, "transition-\(tick)")
+        }
+    }
+
+    #if DEBUG
+    // Alternate the order within one process to reduce interference from startup and thermal drift.
+    func testPackingLatency() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["THURM_PACK_BENCH"] == "1")
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        for trial in 0..<6 {
+            for index in 0..<3 {
+                workload = String((trial + index) % 3)
+                var reference: Data?
+                for direct in RustRenderer.enabled ? [trial.isMultiple(of: 2), !trial.isMultiple(of: 2)] : [false] {
+                    let cached = renderer()
+                    cached.disableDirectPackingForTesting = !direct
+                    let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
+                    var draw = [Double](), wall = [Double](), gpu = [Double]()
+                    for tick in 0...110 {
+                        try autoreleasepool {
+                            let (texture, elapsed, gpuTime) = try render(cached, layer: layer, shaper: shaper,
+                                cols: 80, tick: tick, full: dense || tick == 0)
+                            if tick > 10 {
+                                XCTAssertEqual(cached.lastDirectQuadCount > 0, direct)
+                                XCTAssertGreaterThan(cached.lastRebuiltRowCount, dense ? 19 : 0)
+                                draw.append(drawSeconds * 1000)
+                                wall.append(elapsed * 1000)
+                                gpu.append(gpuTime * 1000)
+                            }
+                            if tick == 110 {
+                                let bytes = read(texture)
+                                if let reference { XCTAssertEqual(bytes, reference) }
+                                reference = bytes
+                                if trial == 0 { record(bytes, "bench-\(workload)") }
+                            }
+                        }
+                    }
+                    let mode = direct ? "direct" : (RustRenderer.enabled ? "staged" : "swift")
+                    for (metric, times) in [("draw", draw), ("wall", wall), ("gpu", gpu)] {
+                        let samples = times.sorted()
+                        print("PACK", trial, workload, mode, metric, samples[49], samples[94], samples[98])
+                    }
+                }
+            }
+        }
+    }
+    #endif
 
     // Opt in with THURM_RENDER_BENCH=1 in a release build. Measures a serialized
     // draw through GPU completion, excluding fixture generation and pixel readback.

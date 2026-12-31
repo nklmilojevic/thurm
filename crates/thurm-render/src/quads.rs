@@ -72,7 +72,7 @@ struct Params {
 }
 
 #[repr(C, align(16))]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Quad {
     rect: [f32; 4],
     uv: [f32; 4],
@@ -119,6 +119,7 @@ struct Rows {
     shaper: RowCache,
     atlas: Atlas,
     batch: Batch,
+    batch_ready: bool,
 }
 
 #[derive(Default)]

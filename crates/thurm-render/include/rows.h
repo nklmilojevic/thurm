@@ -30,7 +30,7 @@ thurm_rows *thurm_rows_new(const void *device, const void *regular, const void *
                            const void *italic, const void *bold_italic, double thicken);
 void thurm_rows_clear(thurm_rows *cache);
 void thurm_rows_free(thurm_rows *cache);
-/* The texture and slices are borrowed until the next mutation or free. */
+/* Textures and untaken slices are borrowed until the next mutation or free. */
 const void *thurm_rows_texture(const thurm_rows *cache, bool color);
 uint64_t thurm_rows_epoch(const thurm_rows *cache, bool color);
 bool thurm_rows_lookup(thurm_rows *cache, const void *font, uint16_t glyph, bool color,
@@ -41,6 +41,21 @@ bool thurm_rows_build(thurm_rows *cache, const thurm_row_params *params,
                       const thurm_row_cluster *clusters, size_t cluster_count,
                       const uint8_t *utf8, size_t utf8_len, const uint32_t *palette,
                       size_t palette_len, thurm_row_result *out);
+
+/* Take the last successful build once. Its result slices remain immutable
+ * and valid until batch_free, even after clearing or freeing the cache.
+ * Returns NULL without a successful pending build. */
+typedef struct thurm_batch thurm_batch;
+thurm_batch *thurm_rows_take(thurm_rows *cache);
+void thurm_batch_free(thurm_batch *batch);
+
+typedef struct { const thurm_batch *batch; float y; } thurm_placed_row;
+/* Borrow live batches and write to exclusive 16-byte aligned storage.
+ * Capacity and the three ascending offsets are in quads (64 bytes each).
+ * Gaps remain untouched. Invalid layouts fail before writing anything.
+ * rows may be NULL for zero count, dest may be NULL for zero capacity. */
+bool thurm_pack_rows(const thurm_placed_row *rows, size_t count, void *dest, size_t capacity,
+                     size_t backgrounds, size_t glyphs, size_t decorations);
 
 typedef struct { uint32_t row; float x0, x1, y; } thurm_selection_span;
 typedef struct { thurm_quad_slice quads; float x0, y0, x1, y1; bool has_bounds; } thurm_selection_result;
