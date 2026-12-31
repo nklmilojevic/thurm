@@ -15,4 +15,5 @@ objc2-metal = { version = "0.3.2", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["CTFontManager"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = ["MTLCommandQueue"] }

@@ -194,6 +194,50 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundled_jetbrains_mono_uses_verified_glyphs_for_typing() {
+        use objc2_core_foundation::CFData;
+        use objc2_core_text::CTFontManagerCreateFontDescriptorFromData;
+
+        // Use the shipped faces without requiring the fonts to be installed.
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../macos/Resources/fonts");
+        let fonts = ["Regular", "Bold", "Italic", "BoldItalic"].map(|face| {
+            let bytes = std::fs::read(dir.join(format!("JetBrainsMono-{face}.ttf"))).unwrap();
+            let data = CFData::from_bytes(&bytes);
+            // SAFETY: Core Text borrows the data and descriptor for each call.
+            // A null transform selects the identity matrix.
+            unsafe {
+                let descriptor = CTFontManagerCreateFontDescriptorFromData(&data).unwrap();
+                let font = CTFont::with_font_descriptor(&descriptor, 15.0, std::ptr::null());
+                assert_eq!(font.family_name().to_string(), "JetBrains Mono");
+                font
+            }
+        });
+        let mut cache = RowCache::new(fonts.each_ref().map(|font| &**font));
+        let plain = "cargo test".chars().map(cell).collect::<Vec<_>>();
+        check_row(&mut cache, &plain, 1);
+        let mut row = [cell(' '); 50];
+        for (i, ch) in "dev main$ ".chars().enumerate() {
+            row[i] = cell(ch);
+            row[i].flags = match i {
+                0..=3 => 1,
+                4..=7 => 2,
+                _ => 3,
+            };
+        }
+        for i in 10..row.len() {
+            row[i].ch = u32::from(b'a' + ((i - 10) % 26) as u8);
+            // One table lookup pass for all four faces. With a fallback
+            // symbol, only that style run should need Core Text.
+            row[8].ch = '$' as u32;
+            check_row(&mut cache, &row, 1);
+            row[8].ch = '❯' as u32;
+            check_row(&mut cache, &row, 3);
+        }
+    }
+
     #[test]
     fn typing_after_a_styled_prompt_uses_each_run_font() {
         let mut cache = cache();
