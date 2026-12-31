@@ -242,6 +242,28 @@ final class RustRendererTests: XCTestCase {
         }
     }
 
+    func testRecreateSurfaceAfterMissingDrawable() throws {
+        let cached = renderer()
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
+        _ = try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 0, full: true)
+        layer.device = nil
+        // Lose a drawable after preparing a partial update. The next surface
+        // must recover even if only one more dirty row arrives.
+        XCTAssertThrowsError(try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 1, full: false)) {
+            XCTAssertEqual($0 as? CaptureError, .missingFrame)
+        }
+        cached.purgeImageTextures()
+        let replacement = try makeLayer()
+        let (resumed, _, _) = try render(cached, layer: replacement, shaper: shaper, cols: 80, tick: 2, full: false)
+        let actual = read(resumed)
+        let (fresh, _, _) = try render(renderer(), layer: replacement, shaper: shaper, cols: 80, tick: 2, full: true)
+        XCTAssertEqual(actual, read(fresh))
+        XCTAssertGreaterThan(Set(actual).count, 16)
+        record(actual, "recreated-surface")
+    }
+
     func testCachedLayersAcrossBandScrollAndReset() throws {
         let layer = try makeLayer()
         let device = try XCTUnwrap(layer.device)

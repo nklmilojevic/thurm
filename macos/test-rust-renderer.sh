@@ -12,7 +12,7 @@ run_frames() {
     THURM_RENDERER="$mode" swift test "$@" --filter RustRendererTests 2>&1 | tee "$logs/$mode.log"
     awk -v mode="$mode" '$1=="FRAME" && $2==mode && length($NF)==64 {print $3, $NF}' \
         "$logs/$mode.log" | LC_ALL=C sort -u > "$logs/$mode.frames"
-    if [[ $(wc -l < "$logs/$mode.frames") -lt 25 ]]; then
+    if [[ $(wc -l < "$logs/$mode.frames") -lt 26 ]]; then
         echo "Missing $mode reference frames. Check Metal and the build flag." >&2
         exit 1
     fi
