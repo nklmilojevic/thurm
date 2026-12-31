@@ -15,7 +15,7 @@ typedef struct {
 bool thurm_encode_pass(const thurm_pass_input *,const thurm_pass_segment *,size_t,const void *,const void *,const void *);
 
 #ifdef __OBJC__
-@protocol MTLCommandBuffer, MTLDrawable, MTLTexture, MTLRenderPipelineState;
+@protocol MTLCommandBuffer, MTLDrawable, MTLTexture, MTLRenderPipelineState, MTLBuffer, MTLDevice;
 // Borrow one recording buffer and drawable texture from the same device.
 // Pass a cursor pipeline and 128-byte CursorShaderUniforms, or two nulls to clear.
 bool thurm_encode_cursor_overlay(id<MTLCommandBuffer> commands, id<MTLTexture> target,
@@ -35,7 +35,12 @@ void thurm_ring_free(thurm_ring *ring);
 bool thurm_ring_begin(thurm_ring *ring);
 // Request at most once per reservation. The buffer is borrowed for CPU writes
 // until finish. Use the same live Metal device for the lifetime of the ring.
+#ifdef __OBJC__
+id<MTLBuffer> thurm_ring_buffer(thurm_ring *ring, id<MTLDevice> device, size_t bytes)
+    __attribute__((ns_returns_not_retained));
+#else
 const void *thurm_ring_buffer(thurm_ring *ring, const void *device, size_t bytes);
+#endif
 // Before commit, pass the uncommitted command buffer even for a clear-only
 // frame. Pass NULL to cancel on any failure, including allocation failure.
 void thurm_ring_finish(thurm_ring *ring, const void *commands);

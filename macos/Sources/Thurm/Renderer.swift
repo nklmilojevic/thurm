@@ -13,11 +13,8 @@ final class RustFrameRing {
 
     /// Borrow at most once between a successful begin and its matching finish.
     func buffer(device: MTLDevice, length: Int) -> MTLBuffer? {
-        guard length > 0,
-              let raw = thurm_ring_buffer(handle, Unmanaged.passUnretained(device).toOpaque(), length) else {
-            return nil
-        }
-        return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer
+        guard length > 0 else { return nil }
+        return thurm_ring_buffer(handle, device, length)
     }
 
     func finish(_ commands: MTLCommandBuffer?) {

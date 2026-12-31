@@ -21,8 +21,7 @@ final class RustRows {
     deinit { thurm_rows_free(handle) }
 
     func texture(color: Bool) -> MTLTexture? {
-        guard let raw = thurm_rows_texture(handle, color) else { return nil }
-        return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLTexture
+        thurm_rows_texture(handle, color)
     }
 }
 

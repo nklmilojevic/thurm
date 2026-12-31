@@ -31,7 +31,13 @@ thurm_rows *thurm_rows_new(const void *device, const void *regular, const void *
 void thurm_rows_clear(thurm_rows *cache);
 void thurm_rows_free(thurm_rows *cache);
 /* Textures and untaken slices are borrowed until the next mutation or free. */
+#ifdef __OBJC__
+@protocol MTLTexture;
+id<MTLTexture> thurm_rows_texture(const thurm_rows *cache, bool color)
+    __attribute__((ns_returns_not_retained));
+#else
 const void *thurm_rows_texture(const thurm_rows *cache, bool color);
+#endif
 // Replaces the gray texture and increments its epoch on success. Rebuild cached rows.
 bool thurm_rows_reset_gray(thurm_rows *cache);
 uint64_t thurm_rows_epoch(const thurm_rows *cache, bool color);
