@@ -56,22 +56,36 @@ class BuildEnvironmentTests(unittest.TestCase):
         (self.root / "Xcode.sdk").mkdir()
         (self.root / "tailnet").mkdir()
         (self.root / "tailnet/go.mod").write_text("go 1.25.0\n")
-        header = self.root / "crates/thurm-ffi/include/thurm.h"
-        header.parent.mkdir(parents=True)
-        header.touch()
+        render = self.root / "crates/thurm-render"
+        self.inputs = (
+            self.root / "crates/thurm-ffi/include/thurm.h",
+            render / "include/renderer.h",
+            render / "src/pipelines/terminal.metal",
+            render / "src/pipelines/cursor.metal",
+        )
+        for path in self.inputs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(path.name)
+        self.extra_header = render / "include/images.h"
+        self.extra_header.touch()
         out = self.root / "target/aarch64-apple-darwin/release"
         out.mkdir(parents=True)
+        self.stamp = out / "libthurm_ffi.a.header-sha256"
         for name in ("libthurm_ffi.a", "thurmd", "thurm", "thurm-nvim"):
             (out / name).touch()
 
-    def build(self, *args):
-        result = subprocess.run(
+    def run_build(self, *args, skip_rust=False):
+        return subprocess.run(
             ["/bin/bash", "-c", HARNESS, "build", *args], cwd=self.root,
             env={"HOME": str(self.root), "TMPDIR": str(self.root), "THURM_VERSION": "1",
                  "SWIFTPM_BUILD_DIR": ".build", "PATH": "/fake/bin:/usr/bin:/bin", "SDKROOT": "/fake/sdk",
-                 "CC": "fake-cc", "CXX": "fake-cxx", LINKER: "fake-linker"},
+                 "CC": "fake-cc", "CXX": "fake-cxx", LINKER: "fake-linker",
+                 "SKIP_RUST": "1" if skip_rust else ""},
             capture_output=True, text=True,
         )
+
+    def build(self, *args, skip_rust=False):
+        result = self.run_build(*args, skip_rust=skip_rust)
         self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
         scratch = (self.root / "Thurm.path").read_text()
         self.assertEqual(scratch, (self.root / "query.path").read_text())
@@ -106,6 +120,49 @@ class BuildEnvironmentTests(unittest.TestCase):
         scratch = self.build()
         self.assertEqual(scratch, self.macos / ".build")
         self.assertTrue(scratch.is_dir())
+
+    def test_skip_rust_reuses_matching_archive(self):
+        scratch = self.build()
+        (self.root / "cargo.env").unlink()
+        self.assertEqual(self.build(skip_rust=True), scratch)
+        self.assertFalse((self.root / "cargo.env").exists())
+
+    def test_skip_rust_rejects_missing_stamp(self):
+        result = self.run_build(skip_rust=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"missing {self.stamp}", result.stderr)
+        self.assertIn("rebuild without SKIP_RUST", result.stderr)
+
+    def test_skip_rust_rejects_changed_headers_and_shaders(self):
+        self.build()
+        for path in (*self.inputs, self.extra_header):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n")
+                result = self.run_build(skip_rust=True)
+                path.write_bytes(original)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("stale", result.stderr)
+                self.assertIn("rebuild without SKIP_RUST", result.stderr)
+
+    def test_missing_required_inputs_block_build_and_reuse(self):
+        for path in self.inputs:
+            self.build()
+            original = path.read_bytes()
+            path.unlink()
+            for skip_rust in (True, False):
+                with self.subTest(path=path.name, skip_rust=skip_rust):
+                    result = self.run_build(skip_rust=skip_rust)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(path.name, result.stderr)
+            path.write_bytes(original)
+
+    def test_skip_rust_rejects_removed_empty_renderer_header(self):
+        self.build()
+        self.extra_header.unlink()
+        result = self.run_build(skip_rust=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("stale", result.stderr)
 
 
 if __name__ == "__main__":
