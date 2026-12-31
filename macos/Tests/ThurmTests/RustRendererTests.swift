@@ -136,7 +136,7 @@ final class RustRendererTests: XCTestCase {
                 params.bandScroll = BandScrollParams(topRow: 3, bottomRow: rows, leftCol: 1,
                                                      rightCol: cols, offsetY: 3)
             }
-            if effect > 1 {
+            if (2...5).contains(effect) {
                 let pipeline = try XCTUnwrap(CursorShaderPipelineCache.shared?.pipeline(for:.preset(.comet)))
                 params.cursorTrailPipeline = pipeline
                 var u = CursorShaderUniforms()
@@ -150,6 +150,20 @@ final class RustRendererTests: XCTestCase {
                 u.iFrame = 5
                 params.cursorTrailUniforms = u
             }
+        }
+        if (6...13).contains(effect) {
+            let fullWidth = effect >= 10
+            let upward = effect.isMultiple(of: 2)
+            let edge = BandScrollEdgeRow(row: upward ? 17 : 2, cells: Array(cells.prefix(cols)),
+                                         clusters: clusters[0])
+            params.bandScroll = BandScrollParams(topRow: 3, bottomRow: 17, leftCol: fullWidth ? 0 : 4,
+                rightCol: fullWidth ? cols : cols - 5, offsetY: upward ? -7 : 7, edgeRows: [edge])
+            params.cursorShapeOverride = UInt8((effect - 6) % 4)
+            let x = Float(4 + shaper.cellWidth * (fullWidth ? 1 : 4)) - 2
+            let y = Float(4 + shaper.cellHeight * 3) - 4
+            params.cursorRectOverride = SIMD4(x, y, Float(shaper.cellWidth), Float(shaper.cellHeight))
+            params.cursorTrailPipeline = nil
+            params.cursorTrailUniforms = nil
         }
         var submitted: MTLCommandBuffer?
         params.onSubmit = { commands, _ in submitted = commands }
@@ -247,7 +261,72 @@ final class RustRendererTests: XCTestCase {
         }
     }
 
+    func testMovingBandsAndCursorShapes() throws {
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
+        let cached = renderer()
+        for (tick, effect) in [6, 7, 8, 9, 10, 11, 12, 13, 5, 5, 5].enumerated() {
+            let scroll: Float = tick == 8 ? 1.5 : (tick == 9 ? -3.5 : 0)
+            let (texture, _, _) = try render(cached, layer: layer, shaper: shaper, cols: 80,
+                                             tick: tick, full: tick == 0, scroll: scroll, effect: effect)
+            let bytes = read(texture)
+            if RustRenderer.enabled { XCTAssertGreaterThan(cached.lastDirectQuadCount, 0) }
+            let (fresh, _, _) = try render(renderer(), layer: layer, shaper: shaper, cols: 80,
+                                          tick: tick, full: true, scroll: scroll, effect: effect)
+            XCTAssertEqual(bytes, read(fresh), "Scroll and cursor frame \(tick)")
+            record(bytes, "scroll-\(tick)")
+        }
+    }
+
     #if DEBUG
+    private func sampleTask<T>(_ flavor: Int32, _ value: inout T) -> Bool {
+        var count = mach_msg_type_number_t(MemoryLayout<T>.size / MemoryLayout<integer_t>.size)
+        return withUnsafeMutablePointer(to: &value) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(flavor), $0, &count) == KERN_SUCCESS
+            }
+        }
+    }
+
+    // Separate from timing trials. Exercise reuse and pressure on a fixed workload.
+    func testSustainedRendering() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["THURM_RENDER_STRESS"] == "1")
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let cached = renderer()
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 2, device: device))
+        workload = "2"
+        let mode = RustRenderer.enabled ? "rust" : "swift"
+        var overBudget = 0
+        let started = CACurrentMediaTime()
+        let cpu = clock()
+        for tick in 0...12000 {
+            try autoreleasepool {
+                if tick > 0 && tick.isMultiple(of: 3000) {
+                    shaper.purgeCaches()
+                    cached.reset()
+                }
+                let (_, elapsed, _) = try render(cached, layer: layer, shaper: shaper, cols: 80,
+                    tick: tick, full: true, scroll: tick % 10 == 0 ? 1.5 : 0,
+                    effect: tick % 10 == 1 ? 6 : 0)
+                if elapsed > 1.0 / 120.0 { overBudget += 1 }
+            }
+            if tick.isMultiple(of: 1000) {
+                var vm = task_vm_info_data_t()
+                XCTAssertTrue(sampleTask(TASK_VM_INFO, &vm))
+                var energy: UInt64 = 0
+                #if arch(arm64)
+                var power = task_power_info_v2_data_t()
+                if sampleTask(TASK_POWER_INFO_V2, &power) { energy = power.task_energy }
+                #endif
+                print("STRESS", mode, tick, vm.phys_footprint, device.currentAllocatedSize,
+                      energy, Double(clock() - cpu) / Double(CLOCKS_PER_SEC),
+                      CACurrentMediaTime() - started, overBudget, ProcessInfo.processInfo.thermalState.rawValue)
+            }
+        }
+    }
+
     // Alternate the order within one process to reduce interference from startup and thermal drift.
     func testPackingLatency() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["THURM_PACK_BENCH"] == "1")

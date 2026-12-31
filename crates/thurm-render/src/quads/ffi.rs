@@ -14,7 +14,22 @@ use super::{
 use objc2::runtime::ProtocolObject;
 use objc2_core_text::CTFont;
 use objc2_metal::MTLDevice;
-use std::{ffi::c_void, ptr};
+use std::{cell::Cell as Slot, ffi::c_void, ptr};
+
+// Only returned quad vectors can enter this slot. Live batches may still be
+// referenced by packed draws, even after their originating cache is gone.
+const MAX_SPARE_QUADS: usize = 1024;
+thread_local! {
+    static SPARE: Slot<Option<Batch>> = const { Slot::new(None) };
+}
+
+fn reuse_spare(scratch: &mut Batch) {
+    if scratch.capacity() == 0
+        && let Ok(Some(batch)) = SPARE.try_with(Slot::take)
+    {
+        *scratch = batch;
+    }
+}
 
 #[repr(C)]
 struct Cluster {
@@ -93,6 +108,7 @@ unsafe extern "C" fn thurm_rows_new(
 unsafe extern "C" fn thurm_rows_clear(cache: *mut Rows) {
     // SAFETY: Exclusive access to a live handle.
     if let Some(cache) = unsafe { cache.as_mut() } {
+        let _ = SPARE.try_with(Slot::take);
         cache.shaper.clear();
         cache.batch = Batch::default();
         cache.batch_ready = false;
@@ -239,6 +255,7 @@ unsafe extern "C" fn thurm_rows_build(
     let Some(row) = shape_input(cells, clusters, bytes) else {
         return false;
     };
+    reuse_spare(&mut rows.batch);
     if rows.build(p, cells, &row, palette).is_err() {
         return false;
     }
@@ -276,7 +293,16 @@ unsafe extern "C" fn thurm_rows_take(cache: *mut Rows) -> *mut Batch {
 unsafe extern "C" fn thurm_batch_free(batch: *mut Batch) {
     if !batch.is_null() {
         // SAFETY: The caller returns the handle from thurm_rows_take once.
-        drop(unsafe { Box::from_raw(batch) });
+        let mut batch = *unsafe { Box::from_raw(batch) };
+        if (1..=MAX_SPARE_QUADS).contains(&batch.capacity()) {
+            batch.backgrounds.clear();
+            batch.glyphs.clear();
+            batch.decorations.clear();
+            batch.has_link = false;
+            batch.has_selection = false;
+            batch.retry = false;
+            let _ = SPARE.try_with(|slot| slot.set(Some(batch)));
+        }
     }
 }
 
@@ -292,6 +318,10 @@ const _: () = {
 };
 
 impl Batch {
+    fn capacity(&self) -> usize {
+        self.backgrounds.capacity() + self.glyphs.capacity() + self.decorations.capacity()
+    }
+
     fn layers(&self) -> [&[Quad]; 3] {
         [&self.backgrounds, &self.glyphs, &self.decorations]
     }
@@ -437,6 +467,51 @@ mod tests {
             pad0: 256,
             pad1: 5,
             pad2: 9,
+        }
+    }
+
+    #[test]
+    fn spare_reuses_only_returned_vectors_and_requires_empty_scratch() {
+        let batch = Batch {
+            backgrounds: vec![marker(0, 1.)],
+            glyphs: vec![marker(1, 2.)],
+            decorations: vec![marker(3, 6.)],
+            has_link: true,
+            has_selection: true,
+            retry: true,
+        };
+        let pointers = batch.layers().map(|v| v.as_ptr());
+        // SAFETY: The three slices have no remaining readers.
+        unsafe { thurm_batch_free(Box::into_raw(Box::new(batch))) };
+        let mut scratch = Batch {
+            glyphs: Vec::with_capacity(8),
+            ..Batch::default()
+        };
+        reuse_spare(&mut scratch);
+        assert_eq!(scratch.capacity(), 8);
+        scratch = Batch::default();
+        reuse_spare(&mut scratch);
+        assert_eq!(scratch.layers().map(|v| v.as_ptr()), pointers);
+        assert!(scratch.layers().iter().all(|v| v.is_empty()));
+        assert!(!scratch.has_link && !scratch.has_selection && !scratch.retry);
+        assert!(SPARE.with(Slot::take).is_none());
+    }
+
+    #[test]
+    fn spare_caps_total_capacity_even_for_empty_layers() {
+        let _ = SPARE.with(Slot::take);
+        for (extra, expected) in [(1, 0), (0, MAX_SPARE_QUADS)] {
+            let batch = Batch {
+                backgrounds: Vec::with_capacity(1),
+                glyphs: Vec::with_capacity(MAX_SPARE_QUADS - 2),
+                decorations: Vec::with_capacity(1 + extra),
+                ..Batch::default()
+            };
+            // SAFETY: Transfer sole ownership exactly once.
+            unsafe { thurm_batch_free(Box::into_raw(Box::new(batch))) };
+            let mut scratch = Batch::default();
+            reuse_spare(&mut scratch);
+            assert_eq!(scratch.capacity(), expected);
         }
     }
 
@@ -652,7 +727,15 @@ mod tests {
             ));
             assert!(thurm_rows_take(rows).is_null());
             build(64.);
+            thurm_batch_free(thurm_rows_take(rows));
+            assert!(SPARE.with(|slot| {
+                let batch = slot.take();
+                let present = batch.is_some();
+                slot.set(batch);
+                present
+            }));
             thurm_rows_clear(rows);
+            assert!(SPARE.with(Slot::take).is_none());
             assert!(thurm_rows_take(rows).is_null());
             thurm_rows_free(rows);
             assert_eq!(

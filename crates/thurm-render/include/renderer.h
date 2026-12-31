@@ -40,3 +40,6 @@ thurm_frame_schedule thurm_frame_begin(thurm_frame_schedule state);
 thurm_frame_schedule thurm_frame_finish(thurm_frame_schedule state);
 thurm_frame_schedule thurm_frame_retry(thurm_frame_schedule state, double now);
 bool thurm_frame_wants(thurm_frame_schedule state, double now);
+#include "scroll.h"
+#include "invalidation.h"
+#include "overlays.h"

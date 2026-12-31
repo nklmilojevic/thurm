@@ -18,7 +18,7 @@ let sdkVersionFlags: [String] = Context.environment["THURM_SDK_VERSION"].map {
     ["-Xlinker", "-platform_version", "-Xlinker", "macos", "-Xlinker", "14.0", "-Xlinker", $0]
 } ?? []
 
-let rendererSettings: [SwiftSetting] = Context.environment["THURM_RUST_RENDERER"] == "1"
+let rendererSettings: [SwiftSetting] = Context.environment["THURM_RUST_RENDERER"] != "0"
     ? [.define("THURM_RUST_RENDERER")] : []
 
 let package = Package(

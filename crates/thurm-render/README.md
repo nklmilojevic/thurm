@@ -1,7 +1,7 @@
-# Experimental Apple terminal renderer
+# Apple terminal renderer
 
-The macOS and iOS hosts use Swift by default. Build with the Rust renderer
-enabled to test it. Set `THURM_RENDERER=swift` **before launch** to use the
+The macOS package and matching iOS host select Rust by default.
+Set `THURM_RENDERER=swift` **before launch** to use the
 reference renderer in the same binary. Restart to switch because cached
 texture coordinates belong to one atlas. Neither choice changes the daemon
 protocol or session storage.
@@ -20,17 +20,21 @@ MTL_DEBUG_LAYER=1 cargo test --locked -p thurm-render
 The script builds with `THURM_RUST_RENDERER=1` and compares offscreen
 pixel hashes from separate Swift and Rust processes. Keep the OS, GPU and
 fonts constant. A missing fixture set or a pixel difference fails the run.
-The same build flag works with the macOS package outside the script.
+For a Swift-only rendering build, set `THURM_RUST_RENDERER=0` when
+building the macOS package. The terminal core still uses Rust.
 
 For iOS, rebuild the core framework with all the headers in this crate's
-include directory exposed by CThurm after thurm.h. Compile both app and
-test targets with `SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) THURM_RUST_RENDERER`.
+include directory exposed by CThurm after thurm.h. The host sets THURM_RUST_RENDERER on both app and test targets.
+To compile just the Swift rendering path, pass `THURM_RENDER_FLAGS=` to
+xcodebuild in the matching project.
 Run RustRendererTests twice, setting THURM_RENDERER to swift and rust in
 the respective test actions. Compare hashes within each destination.
 
 ## Frame ownership
 
-Swift captures the grid and passes dirty rows to Rust through rows.h.
+Swift captures the grid. Rust plans shifts and dirty rows against the
+previous metadata before Swift moves any cached entries. The last dirty bit
+represents all rows from 63 onward. Swift passes changed rows through rows.h.
 The input cells, UTF-8 clusters, metrics and colors are borrowed for one
 call. Keep the row handle on one render thread. Rust shapes and rasterizes
 text, manages atlas epochs and builds immutable batches of quads.
@@ -39,14 +43,18 @@ On a cacheable row, thurm_rows_take transfers the three vectors to an
 independent batch. Its slice pointers stay live until thurm_batch_free.
 Shifting a cached row retains the owner. The host keeps the owners alive
 while thurm_pack_rows translates positions directly into the Metal buffer.
-The writer validates every placement and all three ranges before writing.
+For a partial scroll band a row can appear in both the regular and clipped
+draws. Each layer group has three validated ranges. Fractional, peek and
+exposed edge rows retain their pixel rounding at their final coordinates.
 Offsets and capacity are measured in 64-byte quads. Swift fills the gaps
 with selection, cursor, images and other overlays in paint order. The GPU
-only needs the packed buffer after the call. Band scrolling, fractional
-scrolling and mixed rows can still use the staged path.
+only needs the packed buffer after the call. Local echo and mixed frames can
+use the staged path. A render thread can keep one spare batch containing
+at most 1,024 quad slots (64 KiB) across all three vectors. Clearing the
+cache drops that spare. Rust computes cursor strips, dim and bell layers.
+Swift still composes synthetic text, padding and semantic command badges.
 
-A busy three-buffer ring requests another
-frame. A cancelled acquisition must be finished with a null command buffer.
+A busy three-buffer ring requests another frame. A cancelled acquisition must be finished with a null command buffer.
 Completion blocks capture only the shared slot flags.
 
 Swift retains image admission, invalidation and retry policy. Rust uploads
@@ -59,11 +67,11 @@ shader sources, and manages the window, transactions and input.
 The Apple build links the renderer through thurm-ffi. The existing thurm.h
 contract stays intact.
 
-## Rollout criteria
+## Release checks
 
-Hold macOS until live resize, input, accessibility, display changes and
-sleep/wake pass alongside sustained frame-time and memory checks. Hold iOS
-until physical iPhone and iPad tests cover rotation, external keyboards,
+Before distributing, exercise macOS live resize, input, accessibility,
+display changes and sleep/wake alongside sustained frame-time and memory
+checks. On physical iPhone and iPad cover rotation, external keyboards,
 backgrounding, memory pressure and surface recreation. Test rollback with
 a persistent daemon session on each platform. Keep the Swift path available
 if any frame differs, resources grow without bound or latency regresses.
@@ -89,3 +97,15 @@ milliseconds. The draw metric ends when the host draw call returns. It may
 include driver waits. The wall metric includes waiting for GPU completion,
 and gpu comes from the command buffer timestamps. Compare the metrics
 separately because the CPU and GPU can overlap.
+
+## Sustained draws
+
+Run RustRendererTests/testSustainedRendering with THURM_RENDER_STRESS=1
+in an optimized build with DEBUG test hooks. It samples the process and
+Metal allocations every 1,000 frames for 12,000 draws, including periodic
+cache resets. STRESS records contain the renderer, frame, process footprint
+and Metal allocation in bytes, raw task energy counter (zero if unavailable),
+process CPU seconds, elapsed seconds, cumulative draws over 8.33 ms and
+thermal state. The two memory readings can overlap. The budget counter
+measures serialized draws, not dropped display frames. The energy counter
+does not measure battery life.
