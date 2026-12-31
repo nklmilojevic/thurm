@@ -28,3 +28,15 @@ void thurm_ring_free(thurm_ring *ring);
 const void *thurm_ring_acquire(thurm_ring *ring, const void *device, size_t bytes, bool *busy);
 void thurm_ring_finish(thurm_ring *ring, const void *commands);
 #include "reflow.h"
+
+// Renderer-local scheduling state. All times are monotonic seconds. Begin a
+// draw once, collect requests, then finish even if the draw returns early.
+typedef struct {
+    double deadline, delay;
+    bool pending, immediate, retrying;
+} thurm_frame_schedule;
+thurm_frame_schedule thurm_frame_reset(void);
+thurm_frame_schedule thurm_frame_begin(thurm_frame_schedule state);
+thurm_frame_schedule thurm_frame_finish(thurm_frame_schedule state);
+thurm_frame_schedule thurm_frame_retry(thurm_frame_schedule state, double now);
+bool thurm_frame_wants(thurm_frame_schedule state, double now);

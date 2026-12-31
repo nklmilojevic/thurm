@@ -40,8 +40,12 @@ frame. A cancelled acquisition must be finished with a null command buffer.
 Completion blocks capture only the shared slot flags.
 
 Swift retains image admission, invalidation and retry policy. Rust uploads
-textures and downsamples bands. Swift still supplies shader sources, manages
-the window, display link, transactions and input, and owns frame scheduling.
+textures and downsamples bands. Rust also determines when the renderer needs
+another frame. A draw consumes pending work and collects new requests. An
+immediate redraw takes priority over an allocation retry. Repeated failures
+back off from 250 ms to four seconds. A successful draw clears the backoff.
+Swift owns the display link and wake timer, supplies the monotonic clock and
+shader sources, and manages the window, transactions and input.
 The Apple build links the renderer through thurm-ffi. The existing thurm.h
 contract stays intact.
 

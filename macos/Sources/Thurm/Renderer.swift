@@ -2636,22 +2636,80 @@ final class TerminalRenderer: MacOSMainActor {
     #endif
     private var allQuads: [QuadInstance] = []
     private var segments: [DrawSegment] = []
-    /// Another frame right away: an image's pixels haven't arrived, or a downscale goes on.
-    private var immediateFrame = false
-    /// When to try again what failed to allocate (a glyph atlas, an image texture); backed off
-    /// so a device short of memory isn't redrawn every frame for it.
-    private(set) var retryAt: CFTimeInterval?
-    private var retryDelay: CFTimeInterval = TerminalRenderer.minRetryDelay
+    #if THURM_RUST_RENDERER
+    private typealias FrameSchedule = thurm_frame_schedule
+    #else
+    private struct FrameSchedule {
+        var deadline, delay: CFTimeInterval
+        var pending, immediate, retrying: Bool
+    }
+    #endif
     nonisolated static let minRetryDelay: CFTimeInterval = 0.25
     nonisolated static let maxRetryDelay: CFTimeInterval = 4
-    /// Whether to draw again now. While a retry waits (`retryAt` not yet due) this is false; a
-    /// view keeps its display link ticking while `retryAt` is set, without drawing.
+    private static func initialSchedule() -> FrameSchedule {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled { return thurm_frame_reset() }
+        #endif
+        return FrameSchedule(deadline: 0, delay: minRetryDelay, pending: false, immediate: false, retrying: false)
+    }
+
+    private var schedule = TerminalRenderer.initialSchedule()
+
+    /// Clearing a discarded atlas pass cancels only its allocation retry.
+    private(set) var retryAt: CFTimeInterval? {
+        get { schedule.pending ? schedule.deadline : nil }
+        set {
+            schedule.deadline = newValue ?? 0
+            schedule.pending = newValue != nil
+        }
+    }
+
+    /// The view can sleep until retryAt unless a downscale or busy ring needs another frame.
     var wantsAnotherFrame: Bool {
-        immediateFrame || retryAt.map { nowProvider() >= $0 } == true
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            let now = schedule.pending && !schedule.immediate ? nowProvider() : 0
+            return thurm_frame_wants(schedule, now)
+        }
+        #endif
+        return schedule.immediate || retryAt.map { nowProvider() >= $0 } == true
+    }
+
+    private func beginFrame() {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            schedule = thurm_frame_begin(schedule)
+            return
+        }
+        #endif
+        schedule.immediate = false
+        schedule.retrying = schedule.pending
+        retryAt = nil
+    }
+
+    private func finishFrame() {
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            schedule = thurm_frame_finish(schedule)
+            return
+        }
+        #endif
+        if !schedule.pending {
+            schedule.delay = Self.minRetryDelay
+        } else if schedule.retrying {
+            schedule.delay = min(schedule.delay * 2, Self.maxRetryDelay)
+        }
+        schedule.retrying = false
     }
 
     private func retryLater(_ now: CFTimeInterval) {
-        let at = now + retryDelay
+        #if THURM_RUST_RENDERER
+        if RustRenderer.enabled {
+            schedule = thurm_frame_retry(schedule, now)
+            return
+        }
+        #endif
+        let at = now + schedule.delay
         retryAt = retryAt.map { min($0, at) } ?? at
     }
 
@@ -2701,9 +2759,7 @@ final class TerminalRenderer: MacOSMainActor {
     func reset() {
         snapshot.reset()
         imageCache.removeAll(owner: ownerID)
-        immediateFrame = false
-        retryAt = nil
-        retryDelay = Self.minRetryDelay
+        schedule = Self.initialSchedule()
         paddingBackgrounds.removeAll(keepingCapacity: true)
         backgrounds.removeAll(keepingCapacity: true)
         selectionQuads.removeAll(keepingCapacity: true)
@@ -3488,17 +3544,8 @@ final class TerminalRenderer: MacOSMainActor {
     func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
         guard let ctx = MetalContext.shared else { return false }
         guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
-        immediateFrame = false
-        let retrying = retryAt != nil
-        retryAt = nil
-        defer {
-            // Failing again after a retry backs off further; a draw without failures resets.
-            if retryAt == nil {
-                retryDelay = Self.minRetryDelay
-            } else if retrying {
-                retryDelay = min(retryDelay * 2, Self.maxRetryDelay)
-            }
-        }
+        beginFrame()
+        defer { finishFrame() }
         var acquiredRingPermit = false
         defer {
             if acquiredRingPermit { finishQuadBuffer(nil) }
@@ -3752,7 +3799,7 @@ final class TerminalRenderer: MacOSMainActor {
             var busy = false
             let raw = thurm_ring_acquire(rustRing.handle, Unmanaged.passUnretained(device).toOpaque(), length, &busy)
             guard let raw else {
-                if busy { immediateFrame = true } else { retryLater(nowProvider()) }
+                if busy { schedule.immediate = true } else { retryLater(nowProvider()) }
                 return nil
             }
             guard let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else {
@@ -5424,9 +5471,9 @@ final class TerminalRenderer: MacOSMainActor {
                 cached = entry
             case .stale(let entry):
                 cached = entry
-                immediateFrame = true
+                schedule.immediate = true
             case .missing:
-                immediateFrame = true
+                schedule.immediate = true
                 continue
             case .retryLater(let earlier):
                 retryLater(now)
