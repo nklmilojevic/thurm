@@ -1,6 +1,9 @@
 //! Shape a terminal row with Core Text. The caller resolves the four style
 //! fonts, including their OpenType features and fallback cascades.
 
+mod cache;
+pub use cache::RowCache;
+
 use crate::box_drawing;
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFRange, CFRetained, CFString, CFType, CGPoint, Type,
