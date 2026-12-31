@@ -176,6 +176,12 @@ backgrounding, memory pressure and surface recreation. Test rollback with
 a persistent daemon session on each platform. Retain the previous build for rollback
 if any frame differs, resources grow without bound or latency regresses.
 
+For a paired comparison of typing with default font features, use the
+[macOS typing benchmark](../../macos/Benchmarks/README.md). It exercises
+the verified glyph tables with plain text and styled prompts. The unit test
+`bundled_jetbrains_mono_uses_verified_glyphs_for_typing` checks table use and
+Core Text output without a timing threshold.
+
 For a local timing sample, use an optimized test build and set
 `THURM_RENDER_BENCH=1` for RustRendererTests/testDrawLatency. Disable Metal
 validation for timing. Alternate process order and compare the distributions

@@ -58,6 +58,10 @@ input, but desktop notifications need the bundled app; the assembled `Thurm.app`
 `Contents/Helpers/thurmd`), while a bare `swift run` only spawns `thurmd` when `$THURM_DAEMON` is
 set (otherwise it connects to an already-running daemon).
 
+To compare typing latency across two Release builds, run the
+[renderer benchmark](Benchmarks/README.md). It checks the rendered images and measures
+both draw return and Metal command completion.
+
 ## Releases and updates
 
 `.github/workflows/release.yaml` builds, signs (Developer ID), notarizes and publishes Thurm.
