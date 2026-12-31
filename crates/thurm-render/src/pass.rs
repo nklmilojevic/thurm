@@ -1,6 +1,6 @@
 //! Encode one ordered quad pass. The caller owns the ring buffer and submission.
 
-use objc2::runtime::ProtocolObject;
+use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
     MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLLoadAction, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineState, MTLScissorRect,
@@ -89,6 +89,86 @@ fn matches_resolution(bytes: &[u8; 128], width: usize, height: usize) -> bool {
     bytes[..4] == (width as f32).to_ne_bytes() && bytes[4..8] == (height as f32).to_ne_bytes()
 }
 
+fn begin_pass(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    texture: &Texture,
+    clear: [f32; 4],
+    width: usize,
+    height: usize,
+) -> Option<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+    let desc = MTLRenderPassDescriptor::new();
+    // SAFETY: Every render pass descriptor has color attachment zero.
+    let target = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+    target.setTexture(Some(texture));
+    target.setLoadAction(MTLLoadAction::Clear);
+    target.setStoreAction(MTLStoreAction::Store);
+    let [r, g, b, a] = clear;
+    target.setClearColor(MTLClearColor {
+        red: (r * a).into(),
+        green: (g * a).into(),
+        blue: (b * a).into(),
+        alpha: a.into(),
+    });
+    let encoder = commands.renderCommandEncoderWithDescriptor(&desc)?;
+    encoder.setViewport(MTLViewport {
+        originX: 0.,
+        originY: 0.,
+        width: width as f64,
+        height: height as f64,
+        znear: 0.,
+        zfar: 1.,
+    });
+    Some(encoder)
+}
+
+unsafe fn draw_trail(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    rect: MTLScissorRect,
+    pipeline: &Pipeline,
+    uniforms: &[u8; 128],
+) {
+    encoder.setScissorRect(rect);
+    encoder.setRenderPipelineState(pipeline);
+    // SAFETY: The trail generates a full-screen strip from four vertex
+    // IDs and copies the supplied CursorShaderUniforms at fragment slot 0.
+    unsafe {
+        encoder.setFragmentBytes_length_atIndex(NonNull::from(uniforms).cast(), uniforms.len(), 0);
+        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+    }
+}
+
+/// # Safety
+/// The commands must be exclusively recording. Supply a compatible texture
+/// and cursor pipeline from the same device, retained through GPU completion.
+pub(crate) unsafe fn encode_cursor_overlay(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &Texture,
+    trail: Option<(&Pipeline, &[u8; 128])>,
+) -> bool {
+    let (width, height) = (target.width(), target.height());
+    if width == 0
+        || height == 0
+        || trail.is_some_and(|(_, uniforms)| !matches_resolution(uniforms, width, height))
+    {
+        return false;
+    }
+    let Some(encoder) = begin_pass(commands, target, [0.; 4], width, height) else {
+        return false;
+    };
+    if let Some((pipeline, uniforms)) = trail {
+        let rect = MTLScissorRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        // SAFETY: The caller supplies the matching cursor pipeline and uniform layout.
+        unsafe { draw_trail(&encoder, rect, pipeline, uniforms) };
+    }
+    encoder.endEncoding();
+    true
+}
+
 impl Pass<'_> {
     /// Returns false without encoding if validation or encoder creation fails.
     ///
@@ -110,30 +190,10 @@ impl Pass<'_> {
         let full = clamp(self.full, width, height);
         let grid = clamp(self.grid, width, height);
         let band = clamp(self.band, width, height);
-        let desc = MTLRenderPassDescriptor::new();
-        // SAFETY: Every render pass descriptor has color attachment zero.
-        let target = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-        target.setTexture(Some(self.target));
-        target.setLoadAction(MTLLoadAction::Clear);
-        target.setStoreAction(MTLStoreAction::Store);
-        let [r, g, b, a] = self.clear;
-        target.setClearColor(MTLClearColor {
-            red: (r * a).into(),
-            green: (g * a).into(),
-            blue: (b * a).into(),
-            alpha: a.into(),
-        });
-        let Some(encoder) = self.commands.renderCommandEncoderWithDescriptor(&desc) else {
+        let Some(encoder) = begin_pass(self.commands, self.target, self.clear, width, height)
+        else {
             return false;
         };
-        encoder.setViewport(MTLViewport {
-            originX: 0.,
-            originY: 0.,
-            width: width as f64,
-            height: height as f64,
-            znear: 0.,
-            zfar: 1.,
-        });
         // SAFETY: These slots follow the quad shaders. Metal copies the uniform
         // array immediately. Nonempty draws have a validated buffer at slot 0.
         unsafe {
@@ -206,22 +266,8 @@ impl Pass<'_> {
         if let (Some((pipeline, uniforms)), Some(rect)) = (self.trail, grid)
             && matches_resolution(uniforms, width, height)
         {
-            encoder.setScissorRect(rect);
-            encoder.setRenderPipelineState(pipeline);
-            // SAFETY: The trail generates a full-screen strip from four vertex
-            // IDs and copies the supplied CursorShaderUniforms at fragment slot 0.
-            unsafe {
-                encoder.setFragmentBytes_length_atIndex(
-                    NonNull::from(uniforms).cast(),
-                    uniforms.len(),
-                    0,
-                );
-                encoder.drawPrimitives_vertexStart_vertexCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                );
-            }
+            // SAFETY: The caller supplies the matching cursor pipeline and uniform layout.
+            unsafe { draw_trail(&encoder, rect, pipeline, uniforms) };
         }
         draw(overlays);
         encoder.endEncoding();

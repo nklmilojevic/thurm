@@ -15,7 +15,11 @@ typedef struct {
 bool thurm_encode_pass(const thurm_pass_input *,const thurm_pass_segment *,size_t,const void *,const void *,const void *);
 
 #ifdef __OBJC__
-@protocol MTLCommandBuffer, MTLDrawable;
+@protocol MTLCommandBuffer, MTLDrawable, MTLTexture, MTLRenderPipelineState;
+// Borrow one recording buffer and drawable texture from the same device.
+// Pass a cursor pipeline and 128-byte CursorShaderUniforms, or two nulls to clear.
+bool thurm_encode_cursor_overlay(id<MTLCommandBuffer> commands, id<MTLTexture> target,
+                                 id<MTLRenderPipelineState> pipeline, const void *cursor);
 void thurm_commit(id<MTLCommandBuffer> commands);
 void thurm_present(id<MTLCommandBuffer> commands, id<MTLDrawable> drawable, bool transaction);
 #endif

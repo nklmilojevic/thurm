@@ -1,4 +1,5 @@
 import AppKit
+import CThurm
 import Metal
 import QuartzCore
 
@@ -23,6 +24,7 @@ final class CursorEffectOverlayView: NSView {
     private nonisolated(unsafe) var frameLink: CADisplayLink?
     private var displayLinkTarget: CursorOverlayDisplayLinkTarget?
     private var lastDrawnActive = false
+    private let ring = RustFrameRing()
 
     init(router: CursorEffectRouter) {
         self.router = router
@@ -171,7 +173,7 @@ final class CursorEffectOverlayView: NSView {
         }
     }
 
-    func startAnimating() {
+    func startAnimating(at now: CFTimeInterval) {
         guard let window,
               window.occlusionState.contains(.visible),
               !router.isReduceMotion,
@@ -180,7 +182,6 @@ final class CursorEffectOverlayView: NSView {
             return
         }
         updateScaleAndDrawableSize()
-        isHidden = false
         if frameLink != nil && frameLink?.isPaused == false {
             // Display link is already running; avoid redundant synchronous draws.
             return
@@ -188,22 +189,24 @@ final class CursorEffectOverlayView: NSView {
         let proxy = displayLinkTarget ?? CursorOverlayDisplayLinkTarget(owner: self)
         displayLinkTarget = proxy
         frameLink?.invalidate()
-        let link = displayLink(target: proxy, selector: #selector(CursorOverlayDisplayLinkTarget.tick(_:)))
+        // A hidden view gets no ticks. Keep retrying from the window until a
+        // new frame can replace the previous trail, even if clearing failed.
+        let link = window.displayLink(target: proxy, selector: #selector(CursorOverlayDisplayLinkTarget.tick(_:)))
         link.add(to: .main, forMode: .common)
         frameLink = link
         updateFrameRate()
-        _ = drawFrame(at: CACurrentMediaTime())
+        _ = drawFrame(at: now)
     }
 
     func stopAndHide() {
         frameLink?.invalidate()
         frameLink = nil
         displayLinkTarget = nil
+        isHidden = true
         if lastDrawnActive, window != nil, let layer = metalLayer {
-            clearLayer(layer)
+            _ = submit(on: layer, trail: nil)
         }
         lastDrawnActive = false
-        isHidden = true
     }
 
     fileprivate func handleDisplayTick(_ link: CADisplayLink) {
@@ -215,83 +218,43 @@ final class CursorEffectOverlayView: NSView {
 
     @discardableResult
     func drawFrame(at now: CFTimeInterval, layer overrideLayer: CAMetalLayer? = nil) -> Bool {
-        guard let ctx = MetalContext.shared,
-              let layer = overrideLayer ?? metalLayer,
+        guard let layer = overrideLayer ?? metalLayer,
               let pipeline = router.currentPipeline(),
-              router.isActive(at: now) else {
+              router.isActive(at: now),
+              layer.drawableSize.width > 0, layer.drawableSize.height > 0 else {
             return false
         }
-        let dw = Int(layer.drawableSize.width)
-        let dh = Int(layer.drawableSize.height)
-        guard dw > 0, dh > 0 else { return false }
-
-        guard let drawable = layer.nextDrawable() else {
-            return router.isActive(at: now)
+        if submit(on: layer, trail: (pipeline, now)) {
+            lastDrawnActive = true
+            if isHidden, frameLink != nil { isHidden = false }
         }
-        let texW = drawable.texture.width
-        let texH = drawable.texture.height
-        guard texW > 0, texH > 0 else { return false }
-
-        let cfg = SessionManager.shared.config
-        guard var uniforms = router.uniforms(at: now,
-                                             viewportSize: SIMD2<Float>(Float(texW), Float(texH)),
-                                             displayP3: cfg.displayP3) else {
-            return false
-        }
-
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-
-        guard let commands = ctx.queue.makeCommandBuffer(),
-              let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else {
-            return false
-        }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setViewport(MTLViewport(originX: 0, originY: 0,
-                                        width: Double(texW), height: Double(texH),
-                                        znear: 0, zfar: 1))
-        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: texW, height: texH))
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CursorShaderUniforms>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        encoder.endEncoding()
-        if layer.presentsWithTransaction {
-            ctx.commit(commands, countsAsFrame: false)
-            commands.waitUntilScheduled()
-            drawable.present()
-        } else {
-            commands.present(drawable)
-            ctx.commit(commands, countsAsFrame: false)
-        }
-        lastDrawnActive = true
         return true
     }
 
-    private func clearLayer(_ layer: CAMetalLayer) {
-        guard window != nil,
-              let ctx = MetalContext.shared,
-              layer.drawableSize.width > 0,
-              layer.drawableSize.height > 0,
-              let drawable = layer.nextDrawable() else { return }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        if let commands = ctx.queue.makeCommandBuffer(),
-           let encoder = commands.makeRenderCommandEncoder(descriptor: pass) {
-            encoder.endEncoding()
-            if layer.presentsWithTransaction {
-                ctx.commit(commands, countsAsFrame: false)
-                commands.waitUntilScheduled()
-                drawable.present()
-            } else {
-                commands.present(drawable)
-                ctx.commit(commands, countsAsFrame: false)
+    private func submit(on layer: CAMetalLayer,
+                        trail: (pipeline: MTLRenderPipelineState, time: CFTimeInterval)?) -> Bool {
+        guard let ctx = MetalContext.shared,
+              layer.drawableSize.width > 0, layer.drawableSize.height > 0,
+              ring.begin(on: layer, context: ctx) else { return false }
+        var submitted = false
+        defer { if !submitted { ring.finish(nil) } }
+        guard let drawable = layer.nextDrawable(),
+              let commands = ctx.queue.makeCommandBuffer() else { return false }
+        let texture = drawable.texture
+        if let trail {
+            let size = SIMD2<Float>(Float(texture.width), Float(texture.height))
+            guard var uniforms = router.uniforms(at: trail.time, viewportSize: size,
+                                                 displayP3: SessionManager.shared.config.displayP3),
+                  thurm_encode_cursor_overlay(commands, texture, trail.pipeline, &uniforms) else {
+                return false
             }
+        } else {
+            guard thurm_encode_cursor_overlay(commands, texture, nil, nil) else { return false }
         }
+        ring.finish(commands)
+        submitted = true
+        ctx.presentAndCommit(commands, drawable: drawable, layer: layer, countsAsFrame: false)
+        return true
     }
 }
 
@@ -451,7 +414,7 @@ final class CursorEffectRouter {
                                             gridPosition: gridPosition,
                                             minHorizontalDistance: minHorizontalDistance)
         if started && startOverlayAnimation {
-            overlay.startAnimating()
+            overlay.startAnimating(at: now)
         }
     }
 

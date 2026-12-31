@@ -409,6 +409,89 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
 
     // MARK: - Backpressure and drawable recovery
 
+    private func cursorOverlay(in context: MetalContext) throws -> (CursorEffectOverlayView, SchedulingTestMetalLayer) {
+        let cache = CursorShaderPipelineCache(device: context.device)
+        _ = try XCTUnwrap(cache.pipeline(for: .preset(.blaze)))
+        let router = CursorEffectRouter(pipelineCache: cache, observeAccessibility: false)
+        router.reduceMotionOverride = { false }
+        let overlay = CursorEffectOverlayView(router: router)
+        router.overlayView = overlay
+        let config = AppConfig()
+        config.cursorShader = .blaze
+        router.applyConfig(config)
+        let host = try XCTUnwrap(makeWindow(size: NSSize(width: 180, height: 92)).contentView)
+        let layer = SchedulingTestMetalLayer()
+        layer.device = context.device
+        overlay.layer = layer
+        overlay.frame = host.bounds
+        host.addSubview(overlay)
+        let view = TerminalView(pane: .local(1))
+        view.frame = host.bounds
+        host.addSubview(view)
+        defer { view.detach() }
+        for i in 0...1 {
+            router.reportCursor(from: view, pane: .local(1), tab: nil,
+                                localRect: CGRect(x: 12 + i * 94, y: 10, width: 8, height: 16),
+                                color: SIMD4<Float>(1, 0.7, 0.2, 1), now: Double(i),
+                                startOverlayAnimation: false, gridPosition: CursorGridPosition(col: i * 8, row: 0))
+        }
+        XCTAssertTrue(router.isActive(at: 1.1))
+        context.waitForGPU()
+        return (overlay, layer)
+    }
+
+    func testCursorOverlayDefersWhenAllSlotsAreBusyAndRecovers() throws {
+        let ctx = try requireMetal()
+        let (overlay, layer) = try cursorOverlay(in: ctx)
+        layer.presentsWithTransaction = false
+        let count = ctx.commitCount
+        let gate = try XCTUnwrap(ctx.device.makeSharedEvent())
+        let rescue = DispatchWorkItem { gate.signaledValue = 1 }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: rescue)
+        defer {
+            rescue.cancel()
+            gate.signaledValue = 1
+        }
+        let head = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        head.encodeWaitForEvent(gate, value: 1)
+        ctx.commit(head, countsAsFrame: false)
+        overlay.startAnimating(at: 1.05)
+        XCTAssertFalse(overlay.isHidden)
+        for _ in 0..<3 {
+            XCTAssertTrue(overlay.drawFrame(at: 1.1))
+        }
+        XCTAssertEqual(layer.nextDrawableCount, 3)
+        XCTAssertEqual(gate.signaledValue, 0)
+        overlay.stopAndHide()
+        XCTAssertTrue(overlay.isHidden)
+        XCTAssertEqual(layer.nextDrawableCount, 3, "clearing a hidden overlay must respect the same limit")
+        gate.signaledValue = 1
+        ctx.waitForGPU()
+
+        // A deferred clear must not leak the old trail when animation restarts.
+        layer.available = false
+        overlay.startAnimating(at: 1.12)
+        XCTAssertTrue(overlay.hasActiveDisplayLinkForTesting)
+        for _ in 0..<4 {
+            XCTAssertTrue(overlay.drawFrame(at: 1.15))
+            XCTAssertTrue(overlay.isHidden)
+        }
+        layer.available = true
+        XCTAssertTrue(overlay.drawFrame(at: 1.2))
+        XCTAssertFalse(overlay.isHidden)
+        ctx.waitForGPU()
+        XCTAssertEqual(layer.nextDrawableCount, 4)
+        let active = try XCTUnwrap(layer.lastDrawable?.texture)
+        XCTAssertTrue(readPixels(from: active).contains { $0 != 0 })
+        XCTAssertFalse(overlay.drawFrame(at: 2))
+        overlay.stopAndHide()
+        ctx.waitForGPU()
+        XCTAssertEqual(layer.nextDrawableCount, 5)
+        let clear = try XCTUnwrap(layer.lastDrawable?.texture)
+        XCTAssertTrue(readPixels(from: clear).allSatisfy { $0 == 0 })
+        XCTAssertEqual(ctx.commitCount, count, "overlay passes are not terminal frames")
+    }
+
     func testBusyRingDefersDrawBeforeRequestingDrawableAndRecovers() throws {
         let ctx = try requireMetal()
         let shaper = try XCTUnwrap(FontShaper.shared(scale: 1))
@@ -471,6 +554,8 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
 
     func testTransactionDrawDefersWhenPreviousCommandsAreUnscheduled() throws {
         let ctx = try requireMetal()
+        let (overlay, overlayLayer) = try cursorOverlay(in: ctx)
+        overlayLayer.presentsWithTransaction = true
         let shaper = try XCTUnwrap(FontShaper.shared(scale: 1))
         let renderer = TerminalRenderer()
         let layer = SchedulingTestMetalLayer()
@@ -493,6 +578,8 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
             head.commit()
         }
         ctx.commit(earlier, countsAsFrame: false)
+        XCTAssertTrue(overlay.drawFrame(at: 1.1))
+        XCTAssertEqual(overlayLayer.nextDrawableCount, 0)
         XCTAssertFalse(renderer.draw(layer: layer, params: params))
         XCTAssertEqual(head.status, .enqueued, "the UI waited for the queue")
         XCTAssertEqual(layer.nextDrawableCount, 0)
@@ -502,6 +589,8 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
             return XCTFail("the shared queue did not drain")
         }
         XCTAssertEqual(earlier.status, .completed)
+        XCTAssertTrue(overlay.drawFrame(at: 1.2))
+        XCTAssertEqual(overlayLayer.presentCount, 1)
         XCTAssertTrue(renderer.draw(layer: layer, params: params))
         XCTAssertEqual(layer.presentCount, 1)
         XCTAssertFalse(renderer.wantsAnotherFrame)

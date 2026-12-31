@@ -29,6 +29,45 @@ pub struct InputPass {
     band: MTLScissorRect,
 }
 
+// Do not read the uninitialized fourth lane of Swift's SIMD3<Float>.
+unsafe fn copy_cursor(cursor: *const u8) -> [u8; 128] {
+    let mut bytes = [0; 128];
+    // SAFETY: The caller lends a 128-byte CursorShaderUniforms with initialized fields.
+    unsafe {
+        std::ptr::copy_nonoverlapping(cursor, bytes.as_mut_ptr(), 12);
+        std::ptr::copy_nonoverlapping(cursor.add(16), bytes.as_mut_ptr().add(16), 112);
+    }
+    bytes
+}
+
+/// # Safety
+/// Lend a recording buffer, a drawable texture and optionally the cursor
+/// pipeline and 128-byte uniform block. Keep GPU resources alive through
+/// completion. Passing neither pipeline nor uniforms encodes a transparent clear.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_encode_cursor_overlay(
+    commands: Option<&ProtocolObject<dyn MTLCommandBuffer>>,
+    target: Option<&Texture>,
+    pipeline: Option<&Pipeline>,
+    cursor: *const u8,
+) -> bool {
+    let (Some(commands), Some(target)) = (commands, target) else {
+        return false;
+    };
+    let bytes;
+    let trail = match (pipeline, cursor.is_null()) {
+        (Some(pipeline), false) => {
+            // SAFETY: The caller lends live cursor uniforms for this call.
+            bytes = unsafe { copy_cursor(cursor) };
+            Some((pipeline, &bytes))
+        }
+        (None, true) => None,
+        _ => return false,
+    };
+    // SAFETY: The caller supplies compatible resources and exclusive encoding.
+    unsafe { crate::pass::encode_cursor_overlay(commands, target, trail) }
+}
+
 /// # Safety
 /// All non-null pointers must be live for the call. Supply n initialized draws,
 /// 80-byte quad uniforms and, for a trail, 128-byte cursor uniforms. The
@@ -100,14 +139,12 @@ pub unsafe extern "C" fn thurm_encode_pass(
                 });
             }
         }
-        let mut bytes = [0u8; 128];
+        let bytes;
         let trail = if let Some(pipeline) = p.trail.as_ref() {
             if cursor.is_null() {
                 return false;
             }
-            // Skip unused SIMD3 lane.
-            std::ptr::copy_nonoverlapping(cursor, bytes.as_mut_ptr(), 12);
-            std::ptr::copy_nonoverlapping(cursor.add(16), bytes.as_mut_ptr().add(16), 112);
+            bytes = copy_cursor(cursor);
             Some((pipeline, &bytes))
         } else {
             None

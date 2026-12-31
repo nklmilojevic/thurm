@@ -3,11 +3,18 @@ import Metal
 import QuartzCore
 import CThurm
 
-private final class RustQuadRing {
-    let handle = thurm_ring_new()
+final class RustFrameRing {
+    fileprivate let handle = thurm_ring_new()
     deinit { thurm_ring_free(handle) }
-}
 
+    func begin(on layer: CAMetalLayer, context: MetalContext) -> Bool {
+        !(layer.presentsWithTransaction && context.hasUnscheduledWork) && thurm_ring_begin(handle)
+    }
+
+    func finish(_ commands: MTLCommandBuffer?) {
+        thurm_ring_finish(handle, commands.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) })
+    }
+}
 
 // MARK: - GPU instance format
 
@@ -888,6 +895,14 @@ final class MetalContext: @unchecked Sendable {
         }
         _lastCommitted = commands
         commitLock.unlock()
+    }
+
+    func presentAndCommit(_ commands: MTLCommandBuffer, drawable: any CAMetalDrawable,
+                          layer: CAMetalLayer, countsAsFrame: Bool) {
+        let transaction = layer.presentsWithTransaction
+        if transaction { commit(commands, countsAsFrame: countsAsFrame) }
+        thurm_present(commands, drawable, transaction)
+        if !transaction { commit(commands, countsAsFrame: countsAsFrame) }
     }
 
     /// Blocks until the GPU finished every committed frame, before the CPU rewrites a texture
@@ -2526,7 +2541,7 @@ final class TerminalRenderer: MacOSMainActor {
     /// Source pixels this draw may still box-filter.
     private var downsampleBudgetLeft = 0
     nonisolated private static let imageGrace: CFTimeInterval = 2
-    private let rustRing = RustQuadRing()
+    private let rustRing = RustFrameRing()
     private var allQuads: [QuadInstance] = []
     private typealias FrameSchedule = thurm_frame_schedule
     nonisolated static let minRetryDelay: CFTimeInterval = 0.25
@@ -3240,14 +3255,13 @@ final class TerminalRenderer: MacOSMainActor {
         defer { finishFrame() }
         // Defer before consuming the resize snapshot or requesting a drawable. A
         // different pane can stall transaction presentation even with a free slot.
-        guard !(layer.presentsWithTransaction && ctx.hasUnscheduledWork),
-              thurm_ring_begin(rustRing.handle) else {
+        guard rustRing.begin(on: layer, context: ctx) else {
             schedule.immediate = true
             return false
         }
         var submitted = false
         defer {
-            if !submitted { thurm_ring_finish(rustRing.handle, nil) }
+            if !submitted { rustRing.finish(nil) }
         }
 
         // Shared by both `buildQuads` passes below: the bound is per draw.
@@ -3409,10 +3423,10 @@ final class TerminalRenderer: MacOSMainActor {
                 return false
             }
         }
-        thurm_ring_finish(rustRing.handle, Unmanaged.passUnretained(commands).toOpaque())
+        rustRing.finish(commands)
         submitted = true
         p.onSubmit?(commands, drawable)
-        presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
+        ctx.presentAndCommit(commands, drawable: drawable, layer: layer, countsAsFrame: true)
         saveLastDrawParams(p)
         return true
     }
@@ -3427,16 +3441,6 @@ final class TerminalRenderer: MacOSMainActor {
         saved.cursorTrailUniforms = nil
         saved.smoothResizeProgress = -1
         lastDrawParams = saved
-    }
-
-    private func presentAndCommit(commands: MTLCommandBuffer,
-                                  drawable: any CAMetalDrawable,
-                                  layer: CAMetalLayer,
-                                  ctx: MetalContext) {
-        let transaction = layer.presentsWithTransaction
-        if transaction { ctx.commit(commands) }
-        thurm_present(commands, drawable, transaction)
-        if !transaction { ctx.commit(commands) }
     }
 
     private func reservedQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
