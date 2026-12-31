@@ -49,9 +49,8 @@ Rust scans ordinary and peek-row selections, builds edge and dominant
 padding quads, and positions command rails, badges and fold summaries.
 Swift supplies the dominant color and formatted labels. Rust shapes label
 glyphs, collects band selection and copy pulse spans, plans clipped draws
-and selects resize passes. Rust
-applies sorted local echo edits to a private copy of one row. Swift removes
-the affected grapheme clusters using the returned mask.
+and selects resize passes. Rust applies sorted local echo edits to a private
+copy of one row. Swift removes the affected grapheme clusters using the returned mask.
 
 A busy three-buffer ring requests another frame. A cancelled acquisition must be finished with a null command buffer.
 Completion blocks capture only the shared slot flags.
@@ -67,6 +66,39 @@ Swift owns the display link and wake timer, supplies the monotonic clock and
 shader sources, and manages the window, transactions and input.
 The Apple build links the renderer through thurm-ffi. The existing thurm.h
 contract stays intact.
+
+## Apple bindings and unsafe calls
+
+The generated `objc2` bindings cover the Core Text, Core Graphics and Metal
+operations used here. No missing framework method required a custom selector.
+`block2` supplies the copied completion block. The host owns its existing queue
+and display link, so this path needs no Rust dispatch queue. The C declarations
+under [include](include) describe the app's own data and ownership transfers.
+
+| Resource | Owner and lifetime |
+| --- | --- |
+| Grid, clusters and Kitty pixels | The host copies grid data before unlocking. Each upload or downsample borrows pixels only while the matching image lock is held. A later band takes a new lock. |
+| Fonts and glyphs | `thurm_rows_new` retains the device and four style fonts. The host frees the row handle once. A texture lookup borrows the current atlas. Retain it for encoding and invalidate old coordinates when its epoch changes. |
+| Quads | Copy an untaken row or label before mutating the cache. Keep taken batches alive through packing. Only the matching Rust free function can release a batch or a selection allocation. |
+| Metal objects | ARC consumes retained pipeline and library results. The caller takes ownership of a returned error or uploaded image texture once. Quad buffers belong to the ring. Use retaining command buffers so encoded resources survive until GPU completion. |
+| Callbacks | The render thread alone mutates a ring. Its completion block owns just the atomic slot flags. A callback can run after the view, ring and cache have gone away. |
+
+A non-null pointer alone cannot prove that Rust can borrow it. At the call
+site, keep objects alive through the call, pass initialized and aligned
+arrays of the stated length, and keep mutable output disjoint from all inputs.
+[submit.rs](src/submit.rs) borrows 80 bytes of frame uniforms and copies the
+128-byte cursor block around the unused SIMD3 lane. [pass.rs](src/pass.rs)
+checks segment ranges and clamps clips to the actual target before encoding.
+Use resources from a single Metal device and finish encoding before committing.
+
+### What can wait
+
+A normal iOS draw queues presentation before commit. A transaction-backed
+Mac draw commits first and waits for scheduling before presenting inside the
+current Core Animation transaction. Scheduling and GPU completion are
+different events. The layer can also delay a drawable request. When iOS
+enters the background, the host pauses drawing and drains the last committed
+buffer before suspension. Returning to the foreground requests a new frame.
 
 ## Reconnect a test pane on macOS
 
