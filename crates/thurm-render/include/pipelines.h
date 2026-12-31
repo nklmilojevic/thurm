@@ -11,6 +11,13 @@
 
 // All inputs are borrowed for the call. A non-null failure receives a retained
 // NSError when Metal supplies one. Swift takes ownership of the result via ARC.
+#define THURM_LIBRARY_TERMINAL 0u
+#define THURM_LIBRARY_CURSOR_PRESETS 1u
+
+id<MTLLibrary> _Nullable thurm_metal_builtin_library(id<MTLDevice> device, uint32_t kind,
+    void * _Nullable *failure) __attribute__((ns_returns_retained));
+
+// For validated custom cursor shaders.
 id<MTLLibrary> _Nullable thurm_metal_library(id<MTLDevice> device, NSString *source,
     void * _Nullable *failure) __attribute__((ns_returns_retained));
 

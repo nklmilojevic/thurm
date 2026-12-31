@@ -1,31 +1,18 @@
 use super::*;
 use objc2_metal::*;
 
-fn library(device: &Device, swift: &str, name: &str) -> Retained<Library> {
-    // Compile the same multiline MSL literals the host supplies.
-    let (_, literal) = swift.split_once(&format!("let {name} = \"\"\"")).unwrap();
-    let (source, _) = literal.split_once("\"\"\"").unwrap();
-    compile(device, &NSString::from_str(source)).unwrap()
-}
-
-const RENDERER: &str = include_str!("../../../../macos/Sources/Thurm/Renderer.swift");
-
 #[test]
 fn specializes_quads_and_builds_all_cursor_presets() {
     let Some(device) = MTLCreateSystemDefaultDevice() else {
         eprintln!("Metal unavailable");
         return;
     };
-    let lib = library(&device, RENDERER, "shaderSource");
+    let lib = BuiltinLibrary::Terminal.compile(&device).unwrap();
     let label = NSString::from_str("test");
     for shader in [Shader::Quad, Shader::Pulse, Shader::Cover] {
         build(&device, &lib, shader, &label).unwrap();
     }
-    let presets = library(
-        &device,
-        include_str!("../../../../macos/Sources/Thurm/CursorEffectShader.swift"),
-        "metalSource",
-    );
+    let presets = BuiltinLibrary::CursorPresets.compile(&device).unwrap();
     for preset in [
         "warp",
         "sweep",
@@ -52,7 +39,7 @@ fn resize_blends_previous_frame_over_last_strip_batch() {
         eprintln!("Metal unavailable");
         return;
     };
-    let lib = library(&device, RENDERER, "shaderSource");
+    let lib = BuiltinLibrary::Terminal.compile(&device).unwrap();
     let label = NSString::from_str("test");
     let strip = build(&device, &lib, Shader::Strip, &label).unwrap();
     let transition = build(&device, &lib, Shader::Transition, &label).unwrap();

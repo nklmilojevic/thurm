@@ -1,6 +1,5 @@
-//! Compile Metal source supplied by the host, including the cursor presets and
-//! validated custom shaders. The host caches libraries and runs compilation
-//! on its existing queue.
+//! Compile the embedded terminal and cursor libraries or a validated custom
+//! shader. The host caches libraries and chooses the compilation queue.
 
 mod ffi;
 mod resize;
@@ -23,6 +22,24 @@ pub type Library = ProtocolObject<dyn MTLLibrary>;
 pub enum BuildError {
     MissingFunction,
     Metal(Retained<NSError>),
+}
+
+#[derive(Clone, Copy)]
+pub enum BuiltinLibrary {
+    Terminal,
+    CursorPresets,
+}
+
+impl BuiltinLibrary {
+    pub fn compile(self, device: &Device) -> Result<Retained<Library>, BuildError> {
+        let source = match self {
+            Self::Terminal => include_str!("pipelines/terminal.metal"),
+            Self::CursorPresets => include_str!("pipelines/cursor.metal"),
+        };
+        // Keep the source identical to the original multiline literals, including
+        // their missing final newline, so Metal can reuse cached compilations.
+        compile(device, &NSString::from_str(source.trim_end_matches('\n')))
+    }
 }
 
 #[derive(Clone, Copy)]

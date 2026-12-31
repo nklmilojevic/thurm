@@ -61,6 +61,13 @@ even for a clear-only pass. Pass null on every abandoned frame, including a
 failed allocation or missing drawable. A completion block holds only the
 slot flags, so freeing the renderer cannot invalidate the block.
 
+The macOS cursor overlay uses a separate ring. Both trail draws and transparent
+clears reserve a slot before asking for a drawable. A transaction-backed
+layer also defers the draw while a previous submission is waiting to be
+scheduled. A hidden overlay stays hidden until a new draw succeeds.
+These checks avoid waiting on known work. A drawable request and scheduling
+the current transaction can still block.
+
 Rust combines pending shifts and dirty masks between draws. Swift retains
 texture ownership, pinning and cache invalidation.
 Rust plans admission and eviction against pending reservations, protecting textures used in the current
@@ -68,8 +75,13 @@ draw. It uploads textures, downsamples bands and determines when the
 renderer needs another frame. A draw consumes pending work and collects new requests. An
 immediate redraw takes priority over an allocation retry. Repeated failures
 back off from 250 ms to four seconds. A successful draw clears the backoff.
-Swift owns the display link and wake timer, supplies the monotonic clock and
-shader sources, and manages the window, transactions and input.
+The Rust crate embeds the terminal and cursor preset shaders from
+`src/pipelines/terminal.metal` and `src/pipelines/cursor.metal`.
+Use `BuiltinLibrary::compile` from Rust or `thurm_metal_builtin_library`
+from the host. Rebuild the Rust library after changing either shader.
+Swift validates and translates user-supplied cursor shaders. It owns the
+display link and wake timer, supplies the monotonic clock, and manages
+the window, transactions and input.
 The Apple build links the renderer through thurm-ffi. The existing thurm.h
 contract stays intact.
 

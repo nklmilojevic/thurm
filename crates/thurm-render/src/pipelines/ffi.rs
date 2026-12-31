@@ -1,6 +1,8 @@
 //! C entry points declared in include/pipelines.h. Objective-C arguments
 //! remain borrowed throughout the call and ARC consumes retained results.
-use super::{BuildError, Device, Library, ResizePass, Shader, Strip, build, compile};
+use super::{
+    BuildError, BuiltinLibrary, Device, Library, ResizePass, Shader, Strip, build, compile,
+};
 use crate::pass::{Pipeline, Texture};
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::{NSError, NSString};
@@ -20,6 +22,23 @@ fn transfer<T: Message>(
             ptr::null_mut()
         }
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn thurm_metal_builtin_library(
+    device: Option<&Device>,
+    kind: u32,
+    failure: Option<&mut *mut NSError>,
+) -> *mut Library {
+    let Some(device) = device else {
+        return ptr::null_mut();
+    };
+    let library = match kind {
+        0 => BuiltinLibrary::Terminal,
+        1 => BuiltinLibrary::CursorPresets,
+        _ => return ptr::null_mut(),
+    };
+    transfer(library.compile(device), failure)
 }
 
 #[unsafe(no_mangle)]
@@ -109,4 +128,16 @@ unsafe extern "C" fn thurm_metal_resize(
     // SAFETY: The header requires compatible resources, exclusive encoding
     // and resource lifetimes through GPU completion.
     unsafe { pass.encode() }
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_invalid_builtin_library_requests() {
+    // SAFETY: No resources are transferred on either invalid request.
+    unsafe {
+        assert!(thurm_metal_builtin_library(None, 0, None).is_null());
+        if let Some(device) = objc2_metal::MTLCreateSystemDefaultDevice() {
+            assert!(thurm_metal_builtin_library(Some(&device), u32::MAX, None).is_null());
+        }
+    }
 }
