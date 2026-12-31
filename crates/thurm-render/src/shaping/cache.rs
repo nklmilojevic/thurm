@@ -2,6 +2,7 @@ use super::{Cell, Glyph, HIDDEN, MAX_UNITS, ShapeError, WIDE_SPACER, ascii::Asci
 use objc2_core_foundation::{CFRetained, Type};
 use objc2_core_text::CTFont;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::mem;
 
 const MAX_ROWS: usize = 4096;
@@ -12,6 +13,7 @@ const MAX_BYTES: usize = 6 << 20;
 pub struct RowCache {
     fonts: [CFRetained<CTFont>; 4],
     ascii: Ascii,
+    key_hasher: RandomState,
     current: Generation,
     previous: Generation,
     scratch: Key,
@@ -27,14 +29,21 @@ struct Generation {
 
 // HashMap checks the entire key on collisions. Each packed cell includes its
 // own cluster length, so identical bytes split across cells remain distinct.
-#[derive(Clone, Default, Hash, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Key {
+    row_hash: u64,
     cells: Vec<u64>,
     clusters: Vec<u8>,
 }
 
+impl Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.row_hash);
+    }
+}
+
 impl Key {
-    fn fill(&mut self, cells: &[Cell<'_>]) -> bool {
+    fn fill(&mut self, cells: &[Cell<'_>], hasher: &RandomState) -> bool {
         self.cells.clear();
         self.clusters.clear();
         self.cells.reserve(cells.len());
@@ -59,6 +68,9 @@ impl Key {
             }
             self.cells.push(word);
         }
+        // Both generations share this seed so promotion and table growth
+        // can reuse the hash without reading the whole normalized row again.
+        self.row_hash = hasher.hash_one((&self.cells, &self.clusters));
         true
     }
 
@@ -78,6 +90,7 @@ impl RowCache {
         Self {
             ascii: Ascii::default(),
             fonts: fonts.map(Type::retain),
+            key_hasher: RandomState::new(),
             current: Generation::default(),
             previous: Generation::default(),
             scratch: Key::default(),
@@ -100,7 +113,7 @@ impl RowCache {
         if cells.len() > u16::MAX as usize {
             return Err(ShapeError::RowTooLong);
         }
-        let cacheable = self.scratch.fill(cells);
+        let cacheable = self.scratch.fill(cells, &self.key_hasher);
         if cacheable && let Some(&idx) = self.current.index.get(&self.scratch) {
             return Ok(&self.current.rows[idx]);
         }
@@ -427,12 +440,58 @@ mod tests {
     }
 
     #[test]
+    fn rehashing_a_wide_row_writes_one_u64() {
+        use std::hash::{Hash, Hasher};
+
+        struct ByteCount(usize);
+        impl Hasher for ByteCount {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+
+            fn finish(&self) -> u64 {
+                self.0 as u64
+            }
+        }
+
+        let mut cache = cache();
+        let mut row = [cell(' '); 1024];
+        row[0].cluster = Some(" ");
+        cache.shape(&row).unwrap();
+        let key = cache.current.index.keys().next().unwrap();
+        let mut count = ByteCount(0);
+        key.hash(&mut count);
+        assert_eq!(count.0, size_of::<u64>());
+    }
+
+    #[test]
+    fn matching_hash_still_compares_cells_and_clusters() {
+        let mut cache = cache();
+        let row = [Cell {
+            cluster: Some("aa"),
+            ..cell('a')
+        }];
+        cache.shape(&row).unwrap();
+        let index = &cache.current.index;
+        // Change one field at a time while keeping the stored hash.
+        let mut key = index.keys().next().unwrap().clone();
+        key.clusters[1] = b'b';
+        assert!(!index.contains_key(&key));
+        key.clusters[1] = b'a';
+        key.cells[0] ^= 1;
+        assert!(!index.contains_key(&key));
+    }
+
+    #[test]
     fn generation_promotes_hot_rows_and_evicts_cold_rows() {
         let mut cache = cache();
         let hot = [cell('h')];
         let cold = [cell('c')];
         let ptr = cache.shape(&hot).unwrap().as_ptr();
         cache.shape(&cold).unwrap();
+        let mut key = Key::default();
+        assert!(key.fill(&cold, &cache.key_hasher));
+        assert!(cache.current.index.contains_key(&key));
         for flags in 0..MAX_ROWS - 1 {
             cache
                 .shape(&[Cell {
@@ -453,8 +512,6 @@ mod tests {
                 }])
                 .unwrap();
         }
-        let mut key = Key::default();
-        key.fill(&cold);
         assert!(!cache.previous.index.contains_key(&key));
         assert!(!cache.current.index.contains_key(&key));
         assert_eq!(cache.shape(&hot).unwrap().as_ptr(), ptr);
