@@ -24,8 +24,9 @@ open macos/build/Thurm.app
 `build.sh`:
 
 1. runs `cargo build --release -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim
-   --target aarch64-apple-darwin` (`libthurm_ffi.a`, `thurmd`, `thurm`, `thurm-nvim`) and
-   records a SHA-256 checksum of `crates/thurm-ffi/include/thurm.h`, all headers in
+   --target aarch64-apple-darwin` (`libthurm_ffi.a`, `thurmd`, `thurm`, `thurm-nvim`). Cargo's
+   C and C++ dependencies target macOS 14.0 to match the app. The build records a SHA-256
+   checksum of this minimum version flag, `crates/thurm-ffi/include/thurm.h`, all headers in
    `crates/thurm-render/include/`, and the embedded shaders `terminal.metal` and `cursor.metal`
    in `libthurm_ffi.a.header-sha256`. `SKIP_RUST=1` reuses existing artifacts only when the
    checksum matches. Rebuild without `SKIP_RUST` if the stamp is missing or these inputs change.
