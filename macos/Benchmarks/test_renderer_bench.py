@@ -28,6 +28,29 @@ class ComparisonTests(unittest.TestCase):
         for _, sides in launches:
             self.assertCountEqual(sides, ("baseline", "candidate"))
 
+    def test_second_block_reverses_the_workloads_and_the_build_order(self):
+        block = list(bench.schedule())
+        self.assertEqual(list(bench.schedule(24)), block + [
+            (order, sides[::-1]) for order, sides in reversed(block)
+        ])
+        with self.assertRaises(ValueError):
+            list(bench.schedule(13))
+
+    def test_long_comparison_flags_a_change_that_is_uncertain_in_either_block(self):
+        shifts = [-1.0] * 3 + [0.25] * 9
+        for block in (shifts, shifts[::-1]):
+            self.assertLess(bench.paired([0] * 12, block)["interval"][0], 0)
+        values = iter(shifts + shifts[::-1])
+        result = bench.compare({"baseline": lambda order: fixture(order, 2.0),
+                                "candidate": lambda order: fixture(order, 2 + next(values))}, 40, pairs=24)
+        self.assertEqual(len(result["launches"]), 48)
+        self.assertEqual(result["summary"]["plain"]["primary"]["p95"]["interval"], [0.25, 0.25])
+        self.assertCountEqual(result["regressions"], ["plain", "dollar", "symbol"])
+        self.assertEqual(bench.paired([0] * 24, list(range(24)))["interval"], [6, 17])
+        for a, b in [(24, 12), (12, 24), (18, 18)]:
+            with self.assertRaises(ValueError):
+                bench.paired([0] * a, [1] * b)
+
     def test_incomplete_reordered_and_nonfinite_results_are_rejected(self):
         valid = fixture("012")
         for invalid in ("", valid[:-20], valid + "\n" + valid, fixture("102"),
@@ -63,6 +86,29 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(times["p99"]["candidate"], 99.0)
         self.assertEqual(len(result["launches"]), 24)
         self.assertFalse(result["regressions"])
+
+    def test_opening_includes_setup_and_uses_only_the_first_case_of_each_launch(self):
+        def opening(order, setup, draw):
+            text = fixture(order).replace("keys-40", "keys-40 90")
+            return text.replace("keys-40 90", f"keys-40 {setup}", 1).replace(
+                f"THURM_MS {order[0]} 0 1.0 2.0", f"THURM_MS {order[0]} 0 {draw} {draw + 1}"
+            )
+
+        report = bench.compare({"baseline": lambda order: opening(order, 1, 3),
+                                "candidate": lambda order: opening(order, 2, 2)}, 40, include_setup=True)
+        times = report["opening"]
+        self.assertEqual(times["setup"]["delta"], 1)
+        self.assertEqual(times["draw"]["delta"], -1)
+        self.assertEqual(times["total"]["baseline"], 4)
+        self.assertEqual(times["total"]["interval"], [0, 0])
+        self.assertEqual(times["complete"]["candidate"], 5)
+        self.assertFalse(report["regressions"])
+
+    def test_requires_valid_setup_duration_when_enabled(self):
+        for suffix in ("", " nan", " -1", " 0", " inf", " 1 2"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                bench.parse(fixture("012").replace("keys-40", "keys-40" + suffix), "012", 40,
+                            include_setup=True)
 
     def test_paired_p95_and_its_interval(self):
         # Two outliers in each direction leave the middle eight pairs unchanged.

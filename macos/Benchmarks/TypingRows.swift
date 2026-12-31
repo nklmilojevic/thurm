@@ -79,28 +79,6 @@ final class TypingRows: XCTestCase {
     private func measureRows(_ key: Character, count: Int, device: MTLDevice) throws {
         let cols = key == "0" ? 120 : 160
         let rows = key == "0" ? 36 : 52
-        let font = try XCTUnwrap(FontShaper(config: BenchmarkFont(), fontSize: 14, scale: 2, device: device))
-        for face in font.styleFonts {
-            XCTAssertEqual(CTFontCopyFamilyName(face) as String, "JetBrains Mono")
-        }
-        let w = cols * font.cellWidth + 8
-        let h = rows * font.cellHeight + 8
-        let layer = OffscreenLayer()
-        layer.device = device
-        layer.presentsWithTransaction = true
-        layer.drawableSize = CGSize(width: w, height: h)
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w,
-                                                            height: h, mipmapped: false)
-        desc.storageMode = .shared
-        desc.usage = [.renderTarget, .shaderRead]
-        let image = try XCTUnwrap(device.makeTexture(descriptor: desc))
-        layer.target = image
-        let renderer = TerminalRenderer()
-        var params = RenderParams(pane: .local(1), shaper: font, padX: 4, padY: 4,
-                                  viewportWidth: w, viewportHeight: h, focused: true, cursorOn: true,
-                                  cursorThickness: 2, dim: 0, dimFill: 0, flash: 0, opacity: 1,
-                                  themeBackground: 0x1E1E2E, themeForeground: 0xCDD6F4,
-                                  hoverLink: 0, hoverSpan: nil)
         var info = thurm_grid_info()
         info.cols = UInt16(cols)
         info.rows = UInt16(rows)
@@ -136,6 +114,27 @@ final class TypingRows: XCTestCase {
         var samples: [(Double, Double)] = []
         samples.reserveCapacity(count)
         var first = ""
+        var setupMS = 0.0
+        let opening = CACurrentMediaTime()
+        let font = try XCTUnwrap(FontShaper(config: BenchmarkFont(), fontSize: 14, scale: 2, device: device))
+        let w = cols * font.cellWidth + 8
+        let h = rows * font.cellHeight + 8
+        let layer = OffscreenLayer()
+        layer.device = device
+        layer.presentsWithTransaction = true
+        layer.drawableSize = CGSize(width: w, height: h)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w,
+                                                            height: h, mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = [.renderTarget, .shaderRead]
+        let image = try XCTUnwrap(device.makeTexture(descriptor: desc))
+        layer.target = image
+        let renderer = TerminalRenderer()
+        var params = RenderParams(pane: .local(1), shaper: font, padX: 4, padY: 4,
+                                  viewportWidth: w, viewportHeight: h, focused: true, cursorOn: true,
+                                  cursorThickness: 2, dim: 0, dimFill: 0, flash: 0, opacity: 1,
+                                  themeBackground: 0x1E1E2E, themeForeground: 0xCDD6F4,
+                                  hoverLink: 0, hoverSpan: nil)
         for i in 0..<count {
             try autoreleasepool {
                 if i % 100 == 0 {
@@ -158,12 +157,18 @@ final class TypingRows: XCTestCase {
                 guard commands.status == .completed else { throw Failure.completion }
                 guard renderer.lastRebuiltRowCount == (i == 0 ? rows : 1) else { throw Failure.rows }
                 samples.append(((returned - start) * 1000, (end - start) * 1000))
-                if i == 0 { first = digest(image) }
+                if i == 0 {
+                    setupMS = (start - opening) * 1000
+                    first = digest(image)
+                }
             }
+        }
+        for face in font.styleFonts {
+            XCTAssertEqual(CTFontCopyFamilyName(face) as String, "JetBrains Mono")
         }
         let last = digest(image)
         XCTAssertNotEqual(first, last)
-        print("THURM_CASE", key, "\(cols)x\(rows)", "\(w)x\(h)", "\(first)-\(last)")
+        print("THURM_CASE", key, "\(cols)x\(rows)", "\(w)x\(h)", "\(first)-\(last)", setupMS)
         for (i, sample) in samples.enumerated() {
             print("THURM_MS", key, i, sample.0, sample.1)
         }

@@ -25,20 +25,31 @@ that wait outside the primary timer. Neither number measures physical display la
 ## Read the results
 
 Run with a quiet machine and the same power settings. Keep the output private because
-compiler logs can include local paths. The runner uses 12 pairs of fresh processes. Each
+compiler logs can include local paths. By default the runner uses 12 pairs of fresh processes. Each
 ordering of the three workloads runs twice, once with each build first. Of 420 samples per
 case, 20 warm up the process. The raw series in `results.json` retain every sample.
 The first sample starts a case and may follow other workloads in the same process.
 
+The opening table uses only the first case of each fresh process. Setup starts before
+font creation and includes preparing the layer, texture, renderer and first row update.
+It excludes the shared Metal context, font registration and test grid construction.
+The totals measure from that same start until draw returns or Metal completes. Compare
+the totals when a change shifts work between initialization and the first draw.
+
 The table shows the median of each build’s per-launch p95 times and the median of the
-12 changes within pairs, all in milliseconds. Positive changes mean the candidate took
+changes within pairs, all in milliseconds. Positive changes mean the candidate took
 longer. The two middle columns need not subtract to the paired change. The JSON file
 also includes the first sample, warm p50, p99 and maximum, both timings for each sample,
 the launch order, and hashes of the fixtures, archives and executables.
 
 Use `--fail-on-regression` to exit with status 1 if the lower bound on any primary p95
-change is positive. The bounds are the third and tenth sorted paired changes. Assuming
-independent launches across pairs, this gives 96.14% coverage for a single median change.
+change is positive. For 12 pairs the bounds are the third and tenth sorted changes.
+Assuming independent launches across pairs, this gives 96.14% coverage for a single
+median change.
+
+For a more sensitive check, choose `--pairs 24` before starting the run. The second
+block reverses the workload sequence and which build runs first within each pair.
+The seventh and eighteenth sorted changes give 97.73% coverage for a single comparison.
 There is no adjustment for multiple comparisons. Treat an alert as a reason to repeat
 the test and investigate. An interval that crosses zero leaves the direction uncertain.
 Missing samples, unsuccessful launches and unequal workloads always fail.

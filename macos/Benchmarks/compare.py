@@ -57,4 +57,5 @@ def prepare(repo, dest, log):
 
 
 if __name__ == "__main__":
-    bench.run(bench.parser(__doc__).parse_args(), prepare, COUNT, ["draw return", "command complete"])
+    bench.run(bench.parser(__doc__).parse_args(), prepare, COUNT, ["draw return", "command complete"],
+              include_setup=True)
