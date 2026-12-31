@@ -4,11 +4,20 @@ import QuartzCore
 import CThurm
 
 final class RustFrameRing {
-    fileprivate let handle = thurm_ring_new()
+    private let handle = thurm_ring_new()
     deinit { thurm_ring_free(handle) }
 
     func begin(on layer: CAMetalLayer, context: MetalContext) -> Bool {
         !(layer.presentsWithTransaction && context.hasUnscheduledWork) && thurm_ring_begin(handle)
+    }
+
+    /// Borrow at most once between a successful begin and its matching finish.
+    func buffer(device: MTLDevice, length: Int) -> MTLBuffer? {
+        guard length > 0,
+              let raw = thurm_ring_buffer(handle, Unmanaged.passUnretained(device).toOpaque(), length) else {
+            return nil
+        }
+        return Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer
     }
 
     func finish(_ commands: MTLCommandBuffer?) {
@@ -213,6 +222,49 @@ struct ShaderUniforms {
     var pulseIntensity: Float = 0
     var displayP3: UInt32 = 0
     var linearBlending: UInt32 = 0
+}
+
+private func metalPointer(_ object: AnyObject?) -> UnsafeRawPointer? {
+    object.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
+}
+
+/// Keep Metal resources alive while Rust borrows their handles. The caller
+/// retains any additional image textures referenced by the draw segments.
+struct RustQuadPass: MacOSMainActor {
+    let commands: MTLCommandBuffer
+    let target: MTLTexture
+    let buffer: MTLBuffer?
+    let glyphs: GlyphCache
+    let clear: SIMD4<Float>
+    let uniforms: ShaderUniforms
+    let full: thurm_pass_clip
+    var grid: thurm_pass_clip?
+    var band: thurm_pass_clip?
+    var bandCursor: SIMD4<Float>?
+    var selection: MTLRenderPipelineState?
+    var trail: (pipeline: MTLRenderPipelineState, uniforms: CursorShaderUniforms)?
+
+    func encode(_ draws: [thurm_pass_segment], context ctx: MetalContext) -> Bool {
+        guard MemoryLayout<QuadInstance>.stride == 64,
+              MemoryLayout<ShaderUniforms>.stride == 80,
+              MemoryLayout<CursorShaderUniforms>.stride == 128,
+              let gray = glyphs.grayTexture else { return false }
+        let color = glyphs.colorTexture ?? ctx.emptyTexture
+        var input = thurm_pass_input(
+            commands: metalPointer(commands), target: metalPointer(target), buffer: metalPointer(buffer),
+            gray: metalPointer(gray), color: metalPointer(color), empty: metalPointer(ctx.emptyTexture),
+            normal: metalPointer(ctx.pipeline), selection: metalPointer(selection ?? ctx.pipeline),
+            cover: metalPointer(ctx.coverPipeline), trail: metalPointer(trail?.pipeline),
+            r: clear.x, g: clear.y, b: clear.z, a: clear.w,
+            full: full, grid: grid ?? full, band: band ?? full)
+        var main = uniforms
+        var scrolled = uniforms
+        if let bandCursor { scrolled.cursorRect = bandCursor }
+        var cursor = trail?.uniforms ?? CursorShaderUniforms()
+        return withExtendedLifetime((self, gray, color, ctx)) {
+            thurm_encode_pass(&input, draws, draws.count, &main, &scrolled, &cursor)
+        }
+    }
 }
 
 /// One instanced horizontal row strip for animated row-reflow smooth resize (16 bytes).
@@ -2736,9 +2788,6 @@ final class TerminalRenderer: MacOSMainActor {
         let nonBandCursorRect = SIMD4(plan.cursor.x, plan.cursor.y, plan.cursor.w, plan.cursor.h)
         let bandCursorRect = SIMD4(plan.band_cursor.x, plan.band_cursor.y, plan.band_cursor.w, plan.band_cursor.h)
         let pulseActive = plan.pulse
-        func ptr(_ obj: AnyObject?) -> UnsafeRawPointer? {
-            obj.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
-        }
         var draws = [thurm_pass_segment]()
         draws.reserveCapacity(plan.segments)
         // Direct ranges are filled by the row packer. All other sources stay
@@ -2761,7 +2810,7 @@ final class TerminalRenderer: MacOSMainActor {
                     let images = band ? (below ? imgs.bandBelow : imgs.bandAbove) : (below ? imgs.below : imgs.above)
                     for (i, image) in images.enumerated() {
                         allQuads.append(image.0)
-                        draws.append(thurm_pass_segment(start: run.start + i, count: 1, texture: ptr(image.1),
+                        draws.append(thurm_pass_segment(start: run.start + i, count: 1, texture: metalPointer(image.1),
                                                         clip: run.clip, kind: run.kind))
                     }
                     continue
@@ -2776,10 +2825,7 @@ final class TerminalRenderer: MacOSMainActor {
             return draws.count == plan.segments
         }
         guard assembled, allQuads.count <= quadCount else { return false }
-        let selectionPipeline: MTLRenderPipelineState = pulseActive
-            ? (ctx.selectionPulsePipeline() ?? ctx.pipeline)
-            : ctx.pipeline
-        var uniforms = ShaderUniforms(
+        let uniforms = ShaderUniforms(
             viewport: SIMD2<Float>(Float(targetWidth), Float(targetHeight)),
             cellSize: SIMD2<Float>(Float(p.shaper.cellWidth), Float(p.shaper.cellHeight)),
             cursorRect: nonBandCursorRect,
@@ -2822,26 +2868,15 @@ final class TerminalRenderer: MacOSMainActor {
             quadBuffer = nil
         }
 
-        guard quadCount == 0 || quadBuffer != nil,
-              stride == 64, MemoryLayout<ShaderUniforms>.stride == 80,
-              MemoryLayout<CursorShaderUniforms>.stride == 128 else { return false }
-        let gray = p.shaper.glyphs.grayTexture
-        let color = p.shaper.glyphs.colorTexture ?? ctx.emptyTexture
-        let trail = useRingBuffer && p.cursorTrailUniforms != nil ? p.cursorTrailPipeline : nil
-        var input = thurm_pass_input(
-            commands: ptr(commands), target: ptr(targetTexture), buffer: ptr(quadBuffer),
-            gray: ptr(gray), color: ptr(color), empty: ptr(ctx.emptyTexture),
-            normal: ptr(ctx.pipeline), selection: ptr(selectionPipeline),
-            cover: ptr(ctx.coverPipeline), trail: ptr(trail),
-            r: clear.x, g: clear.y, b: clear.z, a: clear.w,
-            full: plan.full, grid: plan.grid, band: plan.band)
-        var band = uniforms
-        band.cursorRect = bandCursorRect
-        var cursor = p.cursorTrailUniforms ?? CursorShaderUniforms()
-        return withExtendedLifetime((commands, targetTexture, quadBuffer, gray, color, ctx,
-                                     selectionPipeline, trail, imgs)) {
-            thurm_encode_pass(&input, draws, draws.count, &uniforms, &band, &cursor)
+        guard quadCount == 0 || quadBuffer != nil else { return false }
+        var pass = RustQuadPass(
+            commands: commands, target: targetTexture, buffer: quadBuffer, glyphs: p.shaper.glyphs,
+            clear: clear, uniforms: uniforms, full: plan.full, grid: plan.grid, band: plan.band,
+            bandCursor: bandCursorRect, selection: pulseActive ? ctx.selectionPulsePipeline() : nil)
+        if useRingBuffer, let pipeline = p.cursorTrailPipeline, let cursor = p.cursorTrailUniforms {
+            pass.trail = (pipeline, cursor)
         }
+        return withExtendedLifetime(imgs) { pass.encode(draws, context: ctx) }
     }
 
     private func encodeCompositeResizePass(into targetTexture: MTLTexture,
@@ -3122,8 +3157,7 @@ final class TerminalRenderer: MacOSMainActor {
     }
 
     private func reservedQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
-        guard let raw = thurm_ring_buffer(rustRing.handle, Unmanaged.passUnretained(device).toOpaque(), length),
-              let buffer = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? MTLBuffer else {
+        guard let buffer = rustRing.buffer(device: device, length: length) else {
             retryLater(nowProvider())
             return nil
         }
