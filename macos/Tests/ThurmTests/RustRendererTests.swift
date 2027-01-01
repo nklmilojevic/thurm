@@ -338,6 +338,27 @@ final class RustRendererTests: XCTestCase {
         }
     }
 
+    func testPanesSharingFontsKeepIndependentRowsAndEcho() throws {
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
+        let panes = [renderer(), renderer()]
+        for tick in 0..<4 {
+            if tick == 2 { panes[1].reset() }
+            for (index, pane) in panes.enumerated() {
+                let overlay: Overlay? = index == 0 ? .echo : nil
+                let full = tick == 0 || (tick == 2 && index == 1)
+                let (texture, _, _) = try render(pane, layer: layer, shaper: shaper, cols: 80,
+                                                 tick: tick, full: full, overlay: overlay)
+                let pixels = read(texture)
+                XCTAssertEqual(pane.lastRebuiltRowCount, full ? rows : 1)
+                let (fresh, _, _) = try render(renderer(), layer: layer, shaper: shaper, cols: 80,
+                                              tick: tick, full: true, overlay: overlay)
+                XCTAssertEqual(pixels, read(fresh), "Pane \(index), frame \(tick)")
+            }
+        }
+    }
+
     func testMovingBandsAndCursorShapes() throws {
         let layer = try makeLayer()
         let device = try XCTUnwrap(layer.device)
