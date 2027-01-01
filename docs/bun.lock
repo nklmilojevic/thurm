@@ -7,7 +7,7 @@
       "dependencies": {
         "@astrojs/starlight": "0.43.4",
         "@catppuccin/starlight": "2.1.0",
-        "@fontsource-variable/jetbrains-mono": "6.0.2",
+        "@fontsource-variable/jetbrains-mono": "6.0.3",
         "astro": "7.5.8",
         "sharp": "^0.35.5",
         "starlight-links-validator": "0.28.1",
@@ -113,7 +113,7 @@
 
     "@expressive-code/plugin-text-markers": ["@expressive-code/plugin-text-markers@0.44.2", "", { "dependencies": { "@expressive-code/core": "^0.44.2" } }, "sha512-SNI7EgUSiADqbqUzzMbj1ZeC/r2pa5eg3KyFOGAd3a7EsIA4qzjXQLp+ODWQtHVDKFCdGs4J3ovSJUqvKIK96g=="],
 
-    "@fontsource-variable/jetbrains-mono": ["@fontsource-variable/jetbrains-mono@6.0.2", "", {}, "sha512-ZtMKYw/1Ls+hGmccjoLraPvM+sYCSMZx5A57ULC6aQJ+ppp1QWZGbas/7rz6a9FOJb6f/FvQBf3rKf/N90eWxw=="],
+    "@fontsource-variable/jetbrains-mono": ["@fontsource-variable/jetbrains-mono@6.0.3", "", {}, "sha512-XZiuWH+HXF2s0GmKXoNvMbKD7bMDPa027GpRsRdb6oly4OrgXtQ8lx0D0vXd8JGXi6jEZwIUTDYZsYE142bIkQ=="],
 
     "@img/colour": ["@img/colour@1.1.0", "", {}, "sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ=="],
 
