@@ -5,11 +5,11 @@ use objc2_metal::{MTLCommandBuffer, MTLDrawable, MTLScissorRect};
 
 #[repr(C)]
 pub struct Draw {
-    start: usize,
-    count: usize,
-    texture: *const Texture,
-    clip: u32,
-    kind: u32,
+    pub(crate) start: usize,
+    pub(crate) count: usize,
+    pub(crate) texture: *const Texture,
+    pub(crate) clip: u32,
+    pub(crate) kind: u32,
 }
 #[repr(C)]
 pub struct InputPass {

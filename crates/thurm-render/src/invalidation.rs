@@ -1,12 +1,8 @@
 //! Plan the whole grid against the previous cache before moving any row.
 
-use std::slice;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingRows {
     pub dirty_rows: u64,
-    pub cluster_dirty: u64,
     pub shift: isize,
     pub full_rebuild: bool,
 }
@@ -42,49 +38,36 @@ fn shift_dirty(mask: u64, shift: isize, rows: usize) -> u64 {
     (src << distance) | tail | low_bits(distance)
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn thurm_accumulate_rows(
-    pending_dirty: u64,
-    pending_shift: isize,
-    pending_full: bool,
-    size_changed: bool,
-    shift: isize,
-    dirty: u64,
-    rows: usize,
-) -> PendingRows {
-    // Clusters reflect the latest snapshot even when the cache must rebuild.
-    let cluster_dirty = if size_changed {
-        u64::MAX
-    } else {
-        shift_dirty(0, shift, rows) | dirty
-    };
-    let rebuild = PendingRows {
-        dirty_rows: u64::MAX,
-        cluster_dirty,
-        shift: 0,
-        full_rebuild: true,
-    };
-    if size_changed || pending_full {
-        return rebuild;
-    }
-    let Some(total) = pending_shift.checked_add(shift) else {
-        return rebuild;
-    };
-    if shift != 0
-        && ((pending_shift != 0 && (pending_shift > 0) != (shift > 0))
-            || total.unsigned_abs() >= rows)
-    {
-        return rebuild;
-    }
-    PendingRows {
-        dirty_rows: shift_dirty(pending_dirty, shift, rows) | dirty,
-        cluster_dirty,
-        shift: total,
-        full_rebuild: false,
+impl PendingRows {
+    /// Clusters track each snapshot even when several snapshots precede a draw.
+    pub fn record(&mut self, size_changed: bool, shift: isize, dirty: u64, rows: usize) -> u64 {
+        let clusters = if size_changed {
+            u64::MAX
+        } else {
+            shift_dirty(0, shift, rows) | dirty
+        };
+        let combined = self.shift.checked_add(shift).filter(|total| {
+            shift == 0
+                || ((self.shift == 0 || (self.shift > 0) == (shift > 0))
+                    && total.unsigned_abs() < rows)
+        });
+        if let Some(total) = combined
+            && !size_changed
+            && !self.full_rebuild
+        {
+            self.dirty_rows = shift_dirty(self.dirty_rows, shift, rows) | dirty;
+            self.shift = total;
+        } else {
+            *self = Self {
+                dirty_rows: u64::MAX,
+                shift: 0,
+                full_rebuild: true,
+            };
+        }
+        clusters
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CachedRow {
     pub cursor_col: isize,
@@ -95,15 +78,12 @@ pub struct CachedRow {
     pub has_link: bool,
     pub has_span: bool,
     pub has_echo: bool,
-    /// Swift compares the full local echo overlay, including predicted cells.
     pub echo_matches: bool,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct Changes {
-    pub dirty_rows: u64,
-    pub shift: isize,
+pub struct RowEffects {
     pub cursor_row: isize,
     pub cursor_col: isize,
     pub span_row: isize,
@@ -111,21 +91,18 @@ pub struct Changes {
     pub span_end: isize,
     pub echo_row: isize,
     pub hover_link: u16,
-    pub reset: bool,
-    pub fractional: bool,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Update {
     pub source: i32,
     pub dirty: bool,
 }
 
-impl Changes {
-    fn dirty(&self, dest: usize, row: &CachedRow) -> bool {
+impl RowEffects {
+    fn dirty(&self, dest: usize, row: &CachedRow, mask: u64) -> bool {
         // The terminal's last bit covers every row from 63 downwards.
-        if !row.valid || self.dirty_rows & (1 << dest.min(63)) != 0 {
+        if !row.valid || mask & (1 << dest.min(63)) != 0 {
             return true;
         }
         let dest = dest as isize;
@@ -144,7 +121,7 @@ impl Changes {
             || (echo && !row.echo_matches)
     }
 
-    pub fn plan(&self, cached: &[CachedRow], updates: &mut [Update]) -> bool {
+    pub fn plan(&self, pending: PendingRows, cached: &[CachedRow], updates: &mut [Update]) -> bool {
         if cached.len() != updates.len() || cached.len() > u16::MAX as usize {
             return false;
         }
@@ -152,48 +129,23 @@ impl Changes {
             source: -1,
             dirty: true,
         };
-        if self.reset || self.fractional || self.shift.unsigned_abs() >= cached.len() {
+        if pending.full_rebuild || pending.shift.unsigned_abs() >= cached.len() {
             updates.fill(clear);
             return true;
         }
         for (dest, update) in updates.iter_mut().enumerate() {
             // Shift magnitude is bounded by the grid height. Negative sources
             // become out-of-range usize values and therefore exposed rows.
-            let src = dest as isize - self.shift;
+            let src = dest as isize - pending.shift;
             *update = match cached.get(src as usize) {
                 Some(row) => Update {
                     source: src as i32,
-                    dirty: self.dirty(dest, row),
+                    dirty: self.dirty(dest, row, pending.dirty_rows),
                 },
                 None => clear,
             };
         }
         true
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn thurm_plan_rows(
-    changes: Changes,
-    cached: *const CachedRow,
-    updates: *mut Update,
-    count: usize,
-) -> bool {
-    if count > u16::MAX as usize
-        || cached.is_null()
-        || !cached.is_aligned()
-        || updates.is_null()
-        || !updates.is_aligned()
-    {
-        return false;
-    }
-    // SAFETY: Swift supplies disjoint initialized arrays of count elements,
-    // held for this call. The 16-bit row bound keeps both byte counts in range.
-    unsafe {
-        changes.plan(
-            slice::from_raw_parts(cached, count),
-            slice::from_raw_parts_mut(updates, count),
-        )
     }
 }
 
@@ -238,21 +190,22 @@ mod tests {
 
     #[test]
     fn pending_rows_accumulate_but_clusters_track_each_snapshot() {
+        let mut pending = PendingRows::default();
         let mut dirty_rows = 0;
         let mut total = 0;
         for (shift, dirty) in [(-2, 4), (0, 2), (-1, 8), (-63, 32)] {
-            let next = thurm_accumulate_rows(dirty_rows, total, false, false, shift, dirty, 90);
+            let clusters = pending.record(false, shift, dirty, 90);
             dirty_rows = reference_shift(dirty_rows, shift, 90) | dirty;
             total += shift;
             assert_eq!(
-                next,
+                pending,
                 PendingRows {
                     dirty_rows,
                     shift: total,
                     full_rebuild: false,
-                    cluster_dirty: reference_shift(0, shift, 90) | dirty,
                 }
             );
+            assert_eq!(clusters, reference_shift(0, shift, 90) | dirty);
         }
     }
 
@@ -267,12 +220,17 @@ mod tests {
             (-1, isize::MIN, false, false),
             (0, isize::MIN, false, false),
         ] {
-            let next = thurm_accumulate_rows(0, previous, pending_full, resize, shift, 4, 10);
+            let mut next = PendingRows {
+                shift: previous,
+                full_rebuild: pending_full,
+                dirty_rows: 0,
+            };
+            let clusters = next.record(resize, shift, 4, 10);
             assert!(next.full_rebuild);
             assert_eq!(next.shift, 0);
             assert_eq!(next.dirty_rows, u64::MAX);
             assert_eq!(
-                next.cluster_dirty,
+                clusters,
                 if resize {
                     u64::MAX
                 } else {
@@ -290,12 +248,12 @@ mod tests {
         }
     }
 
-    fn changes() -> Changes {
-        Changes {
+    fn effects() -> RowEffects {
+        RowEffects {
             cursor_row: -1,
             span_row: -1,
             echo_row: -1,
-            ..Changes::default()
+            ..RowEffects::default()
         }
     }
 
@@ -308,14 +266,20 @@ mod tests {
             (1, [-1, 0, 1, 2, 3], [true, true, false, false, false]),
             (-1, [1, 2, 3, 4, -1], [false, true, false, true, true]),
         ] {
-            let frame = Changes {
-                shift,
+            let frame = RowEffects {
                 cursor_row: 3,
                 cursor_col: 7,
-                dirty_rows: 1 << 1,
-                ..changes()
+                ..effects()
             };
-            assert!(frame.plan(&cached, &mut updates));
+            assert!(frame.plan(
+                PendingRows {
+                    shift,
+                    dirty_rows: 1 << 1,
+                    full_rebuild: false
+                },
+                &cached,
+                &mut updates
+            ));
             assert_eq!(updates.map(|u| u.source), sources);
             assert_eq!(updates.map(|u| u.dirty), dirty);
         }
@@ -324,11 +288,11 @@ mod tests {
     #[test]
     fn bit_63_includes_the_entire_tail() {
         let mut updates = [Update::default(); 70];
-        let frame = Changes {
+        let pending = PendingRows {
             dirty_rows: (1 << 63) | (1 << 1),
-            ..changes()
+            ..PendingRows::default()
         };
-        assert!(frame.plan(&[clean(); 70], &mut updates));
+        assert!(effects().plan(pending, &[clean(); 70], &mut updates));
         for (i, update) in updates.iter().enumerate() {
             assert_eq!(update.dirty, i == 1 || i >= 63);
         }
@@ -344,56 +308,52 @@ mod tests {
         cached[2].echo_matches = true;
         cached[3].valid = false;
         let mut updates = [Update::default(); 5];
-        let frame = Changes {
+        let frame = RowEffects {
             hover_link: 3,
             span_row: 1,
             span_end: 5,
             echo_row: 2,
-            ..changes()
+            ..effects()
         };
-        assert!(frame.plan(&cached, &mut updates));
+        assert!(frame.plan(PendingRows::default(), &cached, &mut updates));
         assert_eq!(updates.map(|u| u.dirty), [true, false, false, true, false]);
         cached[2].echo_matches = false;
         assert!(
-            Changes {
+            RowEffects {
                 span_start: 1,
                 ..frame
             }
-            .plan(&cached, &mut updates)
+            .plan(PendingRows::default(), &cached, &mut updates)
         );
         assert_eq!(updates.map(|u| u.dirty), [true, true, true, true, false]);
         assert!(
-            Changes {
+            RowEffects {
                 echo_row: 4,
-                ..changes()
+                ..effects()
             }
-            .plan(&cached, &mut updates)
+            .plan(PendingRows::default(), &cached, &mut updates)
         );
         assert_eq!(updates.map(|u| u.dirty), [false, true, true, true, true]);
     }
 
     #[test]
-    fn resets_fractional_scroll_and_out_of_range_shifts_discard_every_row() {
-        for frame in [
-            Changes {
-                reset: true,
-                ..changes()
+    fn resets_and_out_of_range_shifts_discard_every_row() {
+        for pending in [
+            PendingRows {
+                full_rebuild: true,
+                ..PendingRows::default()
             },
-            Changes {
-                fractional: true,
-                ..changes()
-            },
-            Changes {
+            PendingRows {
                 shift: 4,
-                ..changes()
+                ..PendingRows::default()
             },
-            Changes {
+            PendingRows {
                 shift: isize::MIN,
-                ..changes()
+                ..PendingRows::default()
             },
         ] {
             let mut updates = [Update::default(); 4];
-            assert!(frame.plan(&[clean(); 4], &mut updates));
+            assert!(effects().plan(pending, &[clean(); 4], &mut updates));
             assert!(updates.iter().all(|u| u.source == -1 && u.dirty));
         }
     }

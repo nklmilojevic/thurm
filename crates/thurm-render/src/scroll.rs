@@ -1,7 +1,7 @@
 //! Cached row placements for clipped terminal scroll bands.
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Band {
     pub top: usize,
     pub bottom: usize,
@@ -48,15 +48,6 @@ pub fn plan(band: Band, rows: &mut [Placement]) -> bool {
         };
     }
     true
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn thurm_scroll_plan(band: Band, out: *mut Placement, count: usize) -> bool {
-    if out.is_null() || !out.is_aligned() || !(1..=u16::MAX as usize).contains(&count) {
-        return false;
-    }
-    // SAFETY: The caller lends count initialized records exclusively for this call.
-    plan(band, unsafe { std::slice::from_raw_parts_mut(out, count) })
 }
 
 #[cfg(test)]

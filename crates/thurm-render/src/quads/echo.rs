@@ -1,19 +1,23 @@
 //! Apply a sorted speculative edit list to a private copy of one terminal row.
-use std::slice;
-
 use super::{Cell, DEFAULT_BG, NO_COLOR, SELECTED, SPACER, WIDE};
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Edit {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Edit {
     pub col: u32,
     pub scalar: u32,
+    pub underlined: bool,
 }
 
-const _: () = assert!(size_of::<Cell>() == 20 && size_of::<Edit>() == 8);
+const _: () = assert!(size_of::<Cell>() == 20 && size_of::<Edit>() == 12);
 
-fn apply(row: &mut [Cell], clear_cluster: &mut [u8], edits: &[Edit], fg: u32, bg: u32) -> bool {
-    // Validate the entire list first so Swift can safely fall back.
+pub(super) fn apply(
+    row: &mut [Cell],
+    clear_cluster: &mut [u8],
+    edits: &[Edit],
+    fg: u32,
+    bg: u32,
+) -> bool {
     if row.len() > u16::MAX as usize
         || clear_cluster.len() != row.len()
         || edits.len() > row.len()
@@ -48,46 +52,6 @@ fn apply(row: &mut [Cell], clear_cluster: &mut [u8], edits: &[Edit], fg: u32, bg
         replace(row, c, edit.scalar);
     }
     true
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn thurm_apply_echo(
-    row: *mut Cell,
-    clear_cluster: *mut u8,
-    cols: usize,
-    edits: *const Edit,
-    count: usize,
-    fg: u32,
-    bg: u32,
-) -> bool {
-    if cols > u16::MAX as usize || count > cols {
-        return false;
-    }
-    if cols == 0 {
-        return true;
-    }
-    if row.is_null()
-        || !row.is_aligned()
-        || clear_cluster.is_null()
-        || (count > 0 && (edits.is_null() || !edits.is_aligned()))
-    {
-        return false;
-    }
-    // SAFETY: The caller lends disjoint initialized buffers for this call.
-    // The 16-bit column limit bounds all three byte lengths.
-    unsafe {
-        apply(
-            slice::from_raw_parts_mut(row, cols),
-            slice::from_raw_parts_mut(clear_cluster, cols),
-            if count == 0 {
-                &[]
-            } else {
-                slice::from_raw_parts(edits, count)
-            },
-            fg,
-            bg,
-        )
-    }
 }
 
 #[cfg(test)]
@@ -130,11 +94,9 @@ mod tests {
             let edit = Edit {
                 col,
                 scalar: 'é' as u32,
+                underlined: true,
             };
-            // SAFETY: Disjoint initialized buffers with exact lengths.
-            assert!(unsafe {
-                thurm_apply_echo(row.as_mut_ptr(), clear.as_mut_ptr(), 4, &edit, 1, 1, 2)
-            });
+            assert!(apply(&mut row, &mut clear, &[edit], 1, 2));
             assert_eq!(clear, [0, 1, 1, 0]);
             assert_eq!(
                 row,
@@ -157,9 +119,21 @@ mod tests {
         ];
         let mut clear = [0; 3];
         let edits = [
-            Edit { col: 0, scalar: 65 },
-            Edit { col: 1, scalar: 66 },
-            Edit { col: 2, scalar: 0 },
+            Edit {
+                col: 0,
+                scalar: 65,
+                underlined: false,
+            },
+            Edit {
+                col: 1,
+                scalar: 66,
+                underlined: false,
+            },
+            Edit {
+                col: 2,
+                scalar: 0,
+                underlined: false,
+            },
         ];
         assert!(apply(&mut row, &mut clear, &edits, 1, 2));
         assert_eq!(
@@ -180,7 +154,18 @@ mod tests {
         assert!(apply(
             &mut row,
             &mut clear,
-            &[Edit { col: 0, scalar: 0 }, Edit { col: 2, scalar: 0 }],
+            &[
+                Edit {
+                    col: 0,
+                    scalar: 0,
+                    underlined: false
+                },
+                Edit {
+                    col: 2,
+                    scalar: 0,
+                    underlined: false
+                }
+            ],
             1,
             2
         ));
@@ -194,44 +179,16 @@ mod tests {
         for cols in [[1, 0], [0, 0], [0, 2], [0, u32::MAX]] {
             let mut row = src;
             let mut clear = [9; 2];
-            let edits = cols.map(|col| Edit { col, scalar: 65 });
+            let edits = cols.map(|col| Edit {
+                col,
+                scalar: 65,
+                underlined: false,
+            });
             assert!(!apply(&mut row, &mut clear, &edits, 1, 2));
             assert_eq!(row, src);
             assert_eq!(clear, [9; 2]);
         }
         let mut row = src;
         assert!(!apply(&mut row, &mut [0], &[], 1, 2));
-        // SAFETY: Invalid lengths and nulls are checked before forming slices.
-        unsafe {
-            use std::ptr::{null, null_mut};
-            assert!(!thurm_apply_echo(
-                null_mut(),
-                null_mut(),
-                1,
-                null(),
-                1,
-                1,
-                2
-            ));
-            assert!(!thurm_apply_echo(
-                row.as_mut_ptr(),
-                [0; 2].as_mut_ptr(),
-                65536,
-                null(),
-                0,
-                1,
-                2
-            ));
-            assert!(!thurm_apply_echo(
-                row.as_mut_ptr(),
-                [0; 2].as_mut_ptr(),
-                2,
-                null(),
-                1,
-                1,
-                2
-            ));
-            assert!(thurm_apply_echo(null_mut(), null_mut(), 0, null(), 0, 1, 2));
-        }
     }
 }

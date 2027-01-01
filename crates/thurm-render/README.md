@@ -25,12 +25,22 @@ on each simulator and compare with a Swift capture from that simulator.
 
 ## Frame ownership
 
-Swift captures the grid. Rust plans shifts and dirty rows against the
-previous metadata before Swift moves any cached entries. The last dirty bit
-represents all rows from 63 onward. Swift passes changed rows through rows.h.
-The input cells, UTF-8 clusters, metrics and colors are borrowed for one
-call. Keep the row handle on one render thread. Rust shapes and rasterizes
-text, manages atlas epochs and builds immutable batches of quads.
+Each pane's Swift `GridSnapshot` owns a Rust `thurm_grid_cache`. The panes can
+share a font shaper and glyph atlas. Keep both handles on one render thread.
+
+1. Call `thurm_grid_record` for every snapshot, even if no draw is due. It
+   returns the cluster mask for this snapshot and accumulates shifts and
+   dirty rows for the next draw. Bit 63 covers all rows from 63 onward.
+2. Call `thurm_grid_begin` with the style, palette, effects and scroll band.
+   Rust checks the previous rows, font identity and atlas epochs before
+   moving any cached batches. A reversed scroll or resize rebuilds all rows.
+3. Answer each request from `thurm_grid_supply` in order, starting with the
+   request from `thurm_grid_begin`. Only requested rows cross the boundary.
+   Each call borrows cells and UTF-8 clusters until it returns. Rust shapes
+   the row, rasterizes missing glyphs and stores the resulting quads.
+4. Call `thurm_grid_finish` after the last request. A missing row clears its
+   slot and requests a retry. An incomplete frame cannot replace a finished
+   one. Clear the cache on reset and free it when the pane goes away.
 
 When typing changes a row, the shaper can look up printable ASCII in a
 table for the active font and style. It checks each face against Core Text
@@ -39,26 +49,22 @@ If a row contains a symbol or possible ligature, the shaper still checks
 each complete style run separately. Core Text handles every unsupported
 run. Recreate the row cache when fonts, size or feature settings change.
 
-On a cacheable row, thurm_rows_take transfers the three vectors to an
-independent batch. Its slice pointers stay live until thurm_batch_free.
-Shifting a cached row retains the owner. The host keeps the owners alive
-while thurm_pack_rows translates positions directly into the Metal buffer.
-For a partial scroll band a row can appear in both the regular and clipped
-draws. Each layer group has three validated ranges. Fractional, peek and
-exposed edge rows retain their pixel rounding at their final coordinates.
-Offsets and capacity are measured in 64-byte quads. Swift fills the gaps
-with selection, cursor, images and other overlays in paint order. The GPU
-only needs the packed buffer after the call. Local echo and mixed frames can
-use the staged path. A render thread can keep one spare batch containing
-at most 1,024 quad slots (64 KiB) across all three vectors. Clearing the
-cache drops that spare. Rust computes cursor strips, dim and bell layers.
-Rust scans ordinary and peek-row selections, builds edge and dominant
-padding quads, and positions command rails, badges and fold summaries.
-Swift supplies the dominant color and formatted labels. Rust shapes label
-glyphs, collects band selection and copy pulse spans, plans clipped draws
-and selects resize passes. Rust applies sorted local echo edits to a private
-copy of one row. Swift removes the affected grapheme clusters using the
-returned mask.
+Rust applies local echo edits and clears the affected grapheme clusters on
+a private copy of one row. It places fractional, peek and exposed edge rows
+at their final coordinates before rounding. Partial scroll bands can draw a
+cached row in both the ordinary and clipped passes.
+
+Swift provides spans for the host quads and a list of borrowed image textures.
+`thurm_plan_frame` combines them with the cached backgrounds, glyphs and
+decorations in paint order. It returns exact counts for the Metal buffer and
+draw segments. `thurm_pack_frame` checks the spans and textures, then writes
+both outputs directly. Offsets and capacity count 64-byte quads. Only the
+benchmark uses an intermediate buffer to compare packing costs.
+
+Rust computes cursor strips, dim and bell layers, scans ordinary and peek-row
+selections, builds padding quads and positions command rails, badges and fold
+summaries. Swift supplies the dominant color and formatted labels. Rust shapes
+label glyphs, collects selection and copy pulse spans and selects resize passes.
 
 Before consuming a pending resize or asking for a drawable, call
 `thurm_ring_begin`. If all three slots are busy, request the next frame and
@@ -75,8 +81,7 @@ scheduled. A hidden overlay stays hidden until a new draw succeeds.
 These checks avoid waiting on known work. A drawable request and scheduling
 the current transaction can still block.
 
-Rust combines pending shifts and dirty masks between draws. Swift retains
-texture ownership, pinning and cache invalidation.
+Swift retains texture ownership, pinning and cache invalidation.
 Rust plans admission and eviction against pending reservations, protecting textures used in the current
 draw. It uploads textures, downsamples bands and determines when the
 renderer needs another frame. A draw consumes pending work and collects new requests. An
@@ -104,7 +109,7 @@ under [include](include) describe the app's own data and ownership transfers.
 | --- | --- |
 | Grid, clusters and Kitty pixels | The host copies grid data before unlocking. Each upload or downsample borrows pixels only while the matching image lock is held. A later band takes a new lock. |
 | Fonts and glyphs | `thurm_rows_new` retains the device and four style fonts. The host frees the row handle once. A texture lookup borrows the current atlas. Retain it for encoding and invalidate old coordinates when its epoch changes. |
-| Quads | Copy an untaken row or label before mutating the cache. Keep taken batches alive through packing. Only the matching Rust free function can release a batch or a selection allocation. |
+| Quads | Rust keeps grid batches inside the pane cache. Copy borrowed preview rows and labels before mutating the shaper. Release selection allocations with `thurm_selection_free`. |
 | Metal objects | ARC consumes retained pipeline and library results. The caller takes ownership of a returned error or uploaded image texture once. Quad buffers belong to the ring. Use retaining command buffers so encoded resources survive until GPU completion. |
 | Callbacks | The render thread alone mutates a ring. Its completion block owns just the atomic slot flags. A callback can run after the view, ring and cache have gone away. |
 
@@ -123,6 +128,10 @@ previous-grid buffer used during a resize must fit the device's
 `maxBufferLength`. A resize target can use up to 64 MiB. The Kitty cache
 reserves pending bytes against its shared 128 MiB budget on iOS or 256 MiB
 budget on macOS. A single image can take up to half that budget.
+
+Each row can reuse up to 1,024 quad slots (64 KiB) across its three vectors.
+A larger batch releases its storage when the row is rebuilt. Clearing the
+pane cache drops all its batches.
 
 Each glyph atlas holds up to 65,536 entries in a 1,024-pixel-wide texture.
 Its height tops out at 4,096 pixels on iOS and 8,192 on macOS. The shaped-row

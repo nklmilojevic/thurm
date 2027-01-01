@@ -96,8 +96,6 @@ unsafe extern "C" fn thurm_label_quads(
     let Some(rows) = (unsafe { cache.as_mut() }) else {
         return Label::new(&[], false);
     };
-    // Reusing the scratch glyph layer invalidates the last untaken grid row.
-    rows.batch_ready = false;
     if text.is_null() || len == 0 || len > MAX_BYTES || style.width == 0 || style.height == 0 {
         return Label::new(&[], false);
     }
@@ -165,7 +163,7 @@ mod tests {
                 next_id: usize::MAX,
             },
             batch: Batch::default(),
-            batch_ready: true,
+            identity: Default::default(),
         };
         let style = Style {
             x: 3.5,
@@ -181,7 +179,6 @@ mod tests {
             unsafe { thurm_label_quads(rows, bytes.as_ptr(), bytes.len(), style) }
         };
         assert!(render(&mut rows, b"A").retry);
-        assert!(!rows.batch_ready);
         rows.atlas.next_id = 0;
         let result = render(&mut rows, b"A A");
         assert!(!result.retry);
@@ -209,7 +206,16 @@ mod tests {
             flags: DEFAULT_BG,
             cluster: None,
         };
-        rows.build(&params, &[cell], &[input], &[]).unwrap();
+        rows.batch
+            .build(
+                &mut rows.shaper,
+                &mut rows.atlas,
+                &params,
+                &[cell],
+                &[input],
+                &[],
+            )
+            .unwrap();
         assert_eq!(rows.batch.glyphs[0].uv, first.uv);
         assert_eq!(rows.batch.glyphs[0].rect, first.rect);
         for text in ["✗ 1 · 12s", "▸ 13 lines folded"] {

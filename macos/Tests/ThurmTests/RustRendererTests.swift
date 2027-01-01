@@ -352,6 +352,7 @@ final class RustRendererTests: XCTestCase {
                                                  tick: tick, full: full, overlay: overlay)
                 let pixels = read(texture)
                 XCTAssertEqual(pane.lastRebuiltRowCount, full ? rows : 1)
+                XCTAssertGreaterThan(pane.lastDirectQuadCount, 0)
                 let (fresh, _, _) = try render(renderer(), layer: layer, shaper: shaper, cols: 80,
                                               tick: tick, full: true, overlay: overlay)
                 XCTAssertEqual(pixels, read(fresh), "Pane \(index), frame \(tick)")

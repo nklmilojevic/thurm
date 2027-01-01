@@ -2,6 +2,7 @@
 mod colors;
 mod echo;
 mod ffi;
+mod grid;
 mod labels;
 mod padding;
 mod selection;
@@ -54,7 +55,7 @@ impl Cell {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Params {
     width: u16,
     height: u16,
@@ -150,7 +151,7 @@ struct Rows {
     shaper: RowCache,
     atlas: Atlas,
     batch: Batch,
-    batch_ready: bool,
+    identity: std::rc::Rc<()>,
 }
 
 #[derive(Default)]
@@ -163,24 +164,25 @@ struct Batch {
     retry: bool,
 }
 
-impl Rows {
+impl Batch {
     fn build(
         &mut self,
+        shaper: &mut RowCache,
+        atlas: &mut Atlas,
         p: &Params,
         cells: &[Cell],
         input: &[shaping::Cell<'_>],
         palette: &[u32],
     ) -> Result<(), shaping::ShapeError> {
-        let shaped = self.shaper.shape(input)?;
+        let shaped = shaper.shape(input)?;
         let colors = Colors::new(p, palette);
-        let b = &mut self.batch;
-        b.backgrounds.clear();
-        b.glyphs.clear();
-        b.decorations.clear();
-        b.has_link = false;
-        b.has_selection = false;
-        b.retry = false;
-        b.backgrounds(cells, &colors);
+        self.backgrounds.clear();
+        self.glyphs.clear();
+        self.decorations.clear();
+        self.has_link = false;
+        self.has_selection = false;
+        self.retry = false;
+        self.backgrounds(cells, &colors);
         let fit = CellBox {
             width: p.width,
             height: p.height,
@@ -197,19 +199,18 @@ impl Rows {
             }
             let font = std::ptr::from_ref(&*g.font);
             if font != last_font {
-                let Some(id) = self.atlas.font_id(&g.font) else {
-                    b.retry = true;
+                let Some(id) = atlas.font_id(&g.font) else {
+                    self.retry = true;
                     continue;
                 };
                 last_font = font;
                 font_id = id;
             }
-            let Some(e) =
-                self.atlas
-                    .cache
-                    .lookup(font_id, &g.font, g.glyph, g.color, g.span, Some(fit))
+            let Some(e) = atlas
+                .cache
+                .lookup(font_id, &g.font, g.glyph, g.color, g.span, Some(fit))
             else {
-                b.retry = true;
+                self.retry = true;
                 continue;
             };
             if e.w <= 0. || e.h <= 0. {
@@ -222,16 +223,14 @@ impl Rows {
             } else {
                 rgba(colors.foreground(c))
             };
-            b.glyphs.push(Quad::glyph(e, x, y, color));
+            self.glyphs.push(Quad::glyph(e, x, y, color));
         }
         for (col, (c, s)) in cells.iter().zip(input).enumerate() {
-            b.decorate(c, col as i32, s.cluster.is_some(), &colors);
+            self.decorate(c, col as i32, s.cluster.is_some(), &colors);
         }
         Ok(())
     }
-}
 
-impl Batch {
     fn backgrounds(&mut self, cells: &[Cell], colors: &Colors<'_>) {
         let p = colors.p;
         let w = p.width as f32;
@@ -375,7 +374,7 @@ mod tests {
                 next_id: 0,
             },
             batch: Batch::default(),
-            batch_ready: false,
+            identity: Default::default(),
         };
         let cells = [0, 0, 1, 1, 0].map(|flags| Cell {
             ch: 'M' as u32,
@@ -390,7 +389,16 @@ mod tests {
                 cluster: None,
             })
             .collect();
-        rows.build(&metrics(), &cells, &input, &[]).unwrap();
+        rows.batch
+            .build(
+                &mut rows.shaper,
+                &mut rows.atlas,
+                &metrics(),
+                &cells,
+                &input,
+                &[],
+            )
+            .unwrap();
         let glyphs = &rows.batch.glyphs;
         assert_eq!(glyphs.len(), 5);
         assert_eq!(glyphs[0].uv, glyphs[1].uv);
