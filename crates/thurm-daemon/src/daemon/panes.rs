@@ -659,7 +659,12 @@ impl Daemon {
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if filled >= COALESCE_MIN || saw_report {
+                        // A synchronized redraw is complete at DECRST 2026. Forward it without
+                        // waiting for another PTY write.
+                        if filled >= COALESCE_MIN
+                            || saw_report
+                            || buf[..filled].ends_with(b"\x1b[?2026l")
+                        {
                             break;
                         }
                         let remaining = deadline.saturating_duration_since(Instant::now());
