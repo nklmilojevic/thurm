@@ -1,7 +1,31 @@
 import CoreGraphics
 import CoreText
 import Metal
+import CThurm
 
+final class RustRows {
+    let handle: OpaquePointer
+
+    init?(device: MTLDevice, fonts: [CTFont], thicken: CGFloat?) {
+        defer { withExtendedLifetime((device, fonts)) {} }
+        guard fonts.count == 4,
+              let rows = thurm_rows_new(Unmanaged.passUnretained(device as AnyObject).toOpaque(),
+                                        Unmanaged.passUnretained(fonts[0]).toOpaque(),
+                                        Unmanaged.passUnretained(fonts[1]).toOpaque(),
+                                        Unmanaged.passUnretained(fonts[2]).toOpaque(),
+                                        Unmanaged.passUnretained(fonts[3]).toOpaque(),
+                                        Double(thicken ?? .nan)) else { return nil }
+        handle = rows
+    }
+
+    deinit { thurm_rows_free(handle) }
+
+    func texture(color: Bool) -> MTLTexture? {
+        thurm_rows_texture(handle, color)
+    }
+}
+
+#if DEBUG
 /// A texture atlas filled with a simple shelf packer. Glyph coordinates are stored in
 /// texel units and sampled with `coord::pixel`, so growing the atlas (which only adds rows at
 /// the bottom) never invalidates existing entries.
@@ -211,26 +235,52 @@ struct GlyphEntry: Sendable {
 
     static let empty = GlyphEntry(x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, color: false)
 }
+#endif
 
-/// Rasterizes glyphs with CoreGraphics into an R8 (coverage) atlas and a lazily allocated BGRA
-/// atlas for color (emoji) fonts.
+/// The live renderer always uses Rust rows. Tests may inject an isolated
+/// Swift atlas to exercise allocation failures.
 final class GlyphCache: MacOSMainActor {
-    typealias ContextFactory = (UnsafeMutableRawPointer?, Int, Int, Int, CGColorSpace, UInt32) -> CGContext?
+    let rustRows: RustRows?
 
-    private let device: MTLDevice
-    let gray: GlyphAtlas
-    /// Allocated on the first color glyph so emoji-free sessions avoid the BGRA atlas upfront.
-    private(set) var color: GlyphAtlas?
-    private var grayEntries: [GlyphKey: GlyphEntry] = [:]
-    private var colorEntries: [GlyphKey: GlyphEntry] = [:]
-    private var grayEpoch = 0
-    private var colorEpoch = 0
-    private let graySpace = CGColorSpace(name: CGColorSpace.linearGray) ?? CGColorSpaceCreateDeviceGray()
-    private let rgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    /// Font smoothing strength (0...1) when thickening, nil = off.
-    private let thicken: CGFloat?
-    private let makeColorAtlas: (MTLDevice) -> GlyphAtlas?
-    private let makeContext: ContextFactory
+    init?(device: MTLDevice, thicken: CGFloat?, fonts: [CTFont]) {
+        guard let rows = RustRows(device: device, fonts: fonts, thicken: thicken) else { return nil }
+        rustRows = rows
+        #if DEBUG
+        self.device = device
+        self.thicken = thicken
+        gray = nil
+        makeColorAtlas = { _ in nil }
+        makeContext = Self.defaultMakeContext
+        #endif
+    }
+
+    var grayTexture: MTLTexture? {
+        #if DEBUG
+        if let gray { return gray.texture }
+        #endif
+        return rustRows?.texture(color: false)
+    }
+
+    var colorTexture: MTLTexture? {
+        #if DEBUG
+        if let color { return color.texture }
+        #endif
+        return rustRows?.texture(color: true)
+    }
+
+    var grayTextureEpoch: Int {
+        #if DEBUG
+        if let gray { return gray.epoch }
+        #endif
+        return rustRows.map { Int(truncatingIfNeeded: thurm_rows_epoch($0.handle, false)) } ?? 0
+    }
+
+    var colorTextureEpoch: Int {
+        #if DEBUG
+        if let color { return color.epoch }
+        #endif
+        return rustRows.map { Int(truncatingIfNeeded: thurm_rows_epoch($0.handle, true)) } ?? 0
+    }
 
     /// Fraction of font pixel size used as the outline stroke width on non-macOS Apple platforms
     /// (iOS/iPadOS), where CoreGraphics ignores `setShouldSmoothFonts` on `alphaOnly` bitmaps.
@@ -243,6 +293,24 @@ final class GlyphCache: MacOSMainActor {
         let clamped = min(1, max(0, finite))
         return 0.008 + 0.020 * clamped
     }
+
+    #if DEBUG
+    typealias ContextFactory = (UnsafeMutableRawPointer?, Int, Int, Int, CGColorSpace, UInt32) -> CGContext?
+
+    private let device: MTLDevice
+    private let gray: GlyphAtlas?
+    /// Allocated on the first color glyph so emoji-free sessions avoid the BGRA atlas upfront.
+    private(set) var color: GlyphAtlas?
+    private var grayEntries: [GlyphKey: GlyphEntry] = [:]
+    private var colorEntries: [GlyphKey: GlyphEntry] = [:]
+    private var grayEpoch = 0
+    private var colorEpoch = 0
+    private let graySpace = CGColorSpace(name: CGColorSpace.linearGray) ?? CGColorSpaceCreateDeviceGray()
+    private let rgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    /// Font smoothing strength (0...1) when thickening, nil = off.
+    private let thicken: CGFloat?
+    private let makeColorAtlas: (MTLDevice) -> GlyphAtlas?
+    private let makeContext: ContextFactory
 
     /// Outline stroke width in device pixels for iOS geometric thickening (`0` when off).
     nonisolated static func strokeWidthPixels(for font: CTFont, thicken: CGFloat?) -> CGFloat {
@@ -267,9 +335,10 @@ final class GlyphCache: MacOSMainActor {
 
     internal init(device: MTLDevice,
                   thicken: CGFloat?,
-                  gray: GlyphAtlas,
+                  gray: GlyphAtlas?,
                   colorAtlasFactory: @escaping (MTLDevice) -> GlyphAtlas?,
                   contextFactory: @escaping ContextFactory = GlyphCache.defaultMakeContext) {
+        rustRows = nil
         self.device = device
         self.thicken = thicken
         self.gray = gray
@@ -285,7 +354,7 @@ final class GlyphCache: MacOSMainActor {
     }
 
     private func syncEpochs() {
-        if gray.epoch != grayEpoch {
+        if let gray, gray.epoch != grayEpoch {
             grayEntries.removeAll()
             grayEpoch = gray.epoch
         }
@@ -314,6 +383,15 @@ final class GlyphCache: MacOSMainActor {
     /// nothing to draw, or too large to ever fit the atlas) comes back as a cached `.empty`,
     /// so callers don't keep redrawing for it.
     func lookup(for key: GlyphKey, font: CTFont, isColor: Bool, cell: CellBox? = nil) -> GlyphEntry? {
+        if let rustRows {
+            defer { withExtendedLifetime(font) {} }
+            var e = thurm_row_glyph()
+            guard thurm_rows_lookup(rustRows.handle, Unmanaged.passUnretained(font).toOpaque(),
+                                    key.glyph, isColor, key.span, UInt16(clamping: cell?.width ?? 0),
+                                    UInt16(clamping: cell?.height ?? 0),
+                                    UInt16(clamping: cell?.baseline ?? 0), &e) else { return nil }
+            return GlyphEntry(x: e.x, y: e.y, w: e.w, h: e.h, left: e.left, top: e.top, color: e.color)
+        }
         syncEpochs()
         if isColor {
             if let e = colorEntries[key] { return e }
@@ -435,4 +513,5 @@ final class GlyphCache: MacOSMainActor {
         return GlyphEntry(x: Float(origin.x), y: Float(origin.y), w: Float(w), h: Float(h),
                           left: Float(left), top: Float(bottom + h), color: isColor)
     }
+    #endif
 }

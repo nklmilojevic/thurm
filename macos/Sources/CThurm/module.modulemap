@@ -1,4 +1,5 @@
 module CThurm [system] {
     header "../../../crates/thurm-ffi/include/thurm.h"
+    header "../../../crates/thurm-render/include/renderer.h"
     export *
 }

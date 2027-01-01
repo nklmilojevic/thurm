@@ -238,6 +238,9 @@ final class SharedRendererHardeningTests: XCTestCase {
         }
         XCTAssertEqual(cache.residentBytes, 3072)
 
+        // The three preceding draws can occupy every in-flight buffer.
+        // Finish them before testing eviction on the fourth upload.
+        ctx.waitForGPU()
         // At t=10.6 draw image 4 alone: evicts least-recently-used image 1 (t=10.0).
         now = 10.6
         renderer.snapshot.setImages([makePlacement(image: 4)])
@@ -526,6 +529,9 @@ final class SharedRendererHardeningTests: XCTestCase {
         XCTAssertEqual(cache.imageCount, 1)
         XCTAssertEqual(cache.residentBytes, 16 * 16 * 4)
 
+        // Finish the three in-flight frames before testing the replacement bands.
+        // A saturated ring defers the next attempt without consuming a band.
+        ctx.waitForGPU()
         // Next frames cleanly downscale serial 2 until .ready (wantsAnotherFrame == false).
         var steps = 0
         while renderer.wantsAnotherFrame && steps < 10 {

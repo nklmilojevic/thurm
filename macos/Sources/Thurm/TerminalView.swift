@@ -161,6 +161,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
 
     // Keyboard / IME & completion state.
     var markedText = NSMutableAttributedString()
+    var markedSelection: NSRange?
     /// Non-nil while `interpretKeyEvents` runs inside keyDown; collects committed text.
     var keyTextAccumulator: [String]?
     /// Set when the input method passed the key on as a command (`doCommand`) during keyDown.
@@ -1034,6 +1035,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     @objc private func windowScreenChanged(_ note: Notification) {
         windowNotificationCount += 1
         updateFrameRate()
+        // A same-scale display change can leave the grid and backing size unchanged.
+        invalidatePresentedFrame()
     }
 
     // MARK: Focus

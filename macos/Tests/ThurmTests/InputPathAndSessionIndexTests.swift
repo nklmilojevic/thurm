@@ -301,4 +301,67 @@ final class InputPathAndSessionIndexTests: XCTestCase {
         XCTAssertEqual(view.keyTextAccumulator ?? [], ["a"])
         XCTAssertNil(view.markedLabel)
     }
+
+    func testTerminalCompositionReportsTheActiveUTF16SelectionAndCommitsOnce() throws {
+        let view = TerminalView(pane: .local(202))
+        defer { view.detach() }
+        let none = NSRange(location: NSNotFound, length: 0)
+        var sent: [String] = []
+        view.plainInputSenderForTesting = { _, text in sent.append(text) }
+        let preedit = NSAttributedString(string: "🌸よみ", attributes: [.underlineStyle: 1])
+        let selection = NSRange(location: 2, length: 1)
+        view.setMarkedText(preedit, selectedRange: selection, replacementRange: none)
+        XCTAssertTrue(view.hasMarkedText())
+        XCTAssertEqual(view.markedLabel?.stringValue, preedit.string)
+        XCTAssertEqual(view.markedRange(), NSRange(location: 0, length: 4))
+        XCTAssertEqual(view.selectedRange(), selection)
+        var actual = none
+        let chosen = view.attributedSubstring(forProposedRange: selection, actualRange: &actual)
+        XCTAssertEqual(chosen?.string, "よ")
+        XCTAssertEqual(chosen?.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int, 1)
+        XCTAssertEqual(actual, selection)
+        let emoji = NSRange(location: 0, length: 2)
+        XCTAssertEqual(view.attributedSubstring(forProposedRange: emoji, actualRange: nil)?.string, "🌸")
+        XCTAssertTrue(sent.isEmpty)
+
+        let caret = NSRange(location: 2, length: 0)
+        view.setMarkedText("読み", selectedRange: caret, replacementRange: view.markedRange())
+        XCTAssertEqual(view.selectedRange(), caret)
+        XCTAssertEqual(view.attributedSubstring(forProposedRange: view.markedRange(), actualRange: nil)?.string, "読み")
+        XCTAssertNil(view.attributedSubstring(forProposedRange: selection, actualRange: nil))
+        view.insertText(NSAttributedString(string: "読み"), replacementRange: view.markedRange())
+        XCTAssertEqual(sent, ["読み"])
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertEqual(view.selectedRange(), none)
+        XCTAssertNil(view.markedLabel)
+        XCTAssertNil(view.attributedSubstring(forProposedRange: emoji, actualRange: nil))
+    }
+
+    func testTerminalCompositionRejectsInvalidRangesAndClearsOnCancellation() {
+        let view = TerminalView(pane: .local(203))
+        defer { view.detach() }
+        view.plainInputSenderForTesting = { _, _ in XCTFail("cancelling composition must not send text") }
+        let none = NSRange(location: NSNotFound, length: 0)
+        let valid = NSRange(location: 0, length: 1)
+        for range in [none, NSRange(location: -1, length: 1), NSRange(location: 0, length: -1),
+                      NSRange(location: 2, length: 0), NSRange(location: 1, length: Int.max)] {
+            view.setMarkedText("あ", selectedRange: valid, replacementRange: none)
+            view.setMarkedText("い", selectedRange: range, replacementRange: view.markedRange())
+            XCTAssertEqual(view.selectedRange(), none)
+            XCTAssertNil(view.attributedSubstring(forProposedRange: range, actualRange: nil))
+            XCTAssertEqual(view.attributedSubstring(forProposedRange: valid, actualRange: nil)?.string, "い")
+        }
+
+        view.setMarkedText("か", selectedRange: valid, replacementRange: none)
+        view.unmarkText()
+        XCTAssertEqual(view.selectedRange(), none)
+        XCTAssertEqual(view.markedRange(), none)
+        XCTAssertNil(view.attributedSubstring(forProposedRange: valid, actualRange: nil))
+
+        view.setMarkedText("き", selectedRange: valid, replacementRange: none)
+        view.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: view.markedRange())
+        XCTAssertEqual(view.selectedRange(), none)
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertNil(view.markedLabel)
+    }
 }

@@ -2,6 +2,10 @@
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
+// Link the Apple render entry points into the same static library as the core.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use thurm_render as render;
+
 mod iroh;
 #[cfg(feature = "mobile")]
 mod mobile;
@@ -6418,6 +6422,13 @@ pub unsafe extern "C" fn thurm_image_lock(
     let Some(slot) = c.shared.images.lock().get(&(pane, image)).cloned() else {
         return false;
     };
+    // Clients borrow width * height tightly packed RGBA pixels.
+    let bytes = (slot.width as usize)
+        .checked_mul(slot.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if !bytes.is_some_and(|len| len > 0 && len <= slot.rgba.len()) {
+        return false;
+    }
     unsafe {
         if !width.is_null() {
             *width = slot.width;
@@ -9346,6 +9357,27 @@ mod tests {
     }
 
     #[test]
+    fn image_lock_rejects_truncated_empty_and_overflowing_images() {
+        let d = MockDaemon::start(false);
+        let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
+        for (width, height) in [(2, 1), (0, 1), (1, 0), (u32::MAX, u32::MAX)] {
+            shared.images.lock().insert(
+                (1, 9),
+                Arc::new(ImageSlot {
+                    width,
+                    height,
+                    rgba: Arc::new(vec![0; 4]),
+                    serial: 1,
+                }),
+            );
+            let (mut w, mut h, mut ptr) = (0, 0, std::ptr::null());
+            assert!(!unsafe { thurm_image_lock(d.client, 1, 9, &mut w, &mut h, &mut ptr) });
+            assert!(ptr.is_null());
+            assert!(!shared.locked_images.lock().contains_key(&(1, 9)));
+        }
+    }
+
+    #[test]
     fn image_lock_keeps_replaced_slots_alive_until_all_readers_unlock() {
         let d = MockDaemon::start(false);
         let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
@@ -9366,7 +9398,7 @@ mod tests {
         assert_eq!((w1, h1), (1, 1));
 
         // Replace with v2 while v1 is still locked.
-        let v2_bytes = Arc::new(vec![55u8, 66, 77, 88]);
+        let v2_bytes = Arc::new(vec![55u8, 66, 77, 88, 99, 0, 0, 0]);
         let v2 = Arc::new(ImageSlot {
             width: 2,
             height: 1,

@@ -24,10 +24,12 @@ open macos/build/Thurm.app
 `build.sh`:
 
 1. runs `cargo build --release -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim
-   --target aarch64-apple-darwin` (`libthurm_ffi.a`, `thurmd`, `thurm`, `thurm-nvim`) and
-   writes the SHA-256 of `crates/thurm-ffi/include/thurm.h` to `libthurm_ffi.a.header-sha256`.
-   `SKIP_RUST=1` reuses existing artifacts only when that checksum matches the current `thurm.h`
-   (rebuild without `SKIP_RUST` after any FFI header change);
+   --target aarch64-apple-darwin` (`libthurm_ffi.a`, `thurmd`, `thurm`, `thurm-nvim`). Cargo's
+   C and C++ dependencies target macOS 14.0 to match the app. The build records a SHA-256
+   checksum of this minimum version flag, `crates/thurm-ffi/include/thurm.h` and the renderer's
+   manifest, build script (if present), Rust sources, headers and embedded Metal shaders
+   in `libthurm_ffi.a.header-sha256`. `SKIP_RUST=1` checks that stamp before reusing artifacts.
+   Rebuild without `SKIP_RUST` after changing other Rust crates or dependencies.
 2. copies `thurm.h` into `Sources/CThurm/include/` (a copy, not a symlink, so SwiftPM sees it);
 3. runs `swift build -c release --arch arm64` (SwiftPM fetches Sparkle);
 4. assembles `macos/build/Thurm.app`: `Contents/MacOS/Thurm`,
@@ -55,6 +57,10 @@ input, but desktop notifications need the bundled app; the assembled `Thurm.app`
 `Contents/Helpers/Thurm Daemon.app/Contents/MacOS/thurmd` (falling back to a flat
 `Contents/Helpers/thurmd`), while a bare `swift run` only spawns `thurmd` when `$THURM_DAEMON` is
 set (otherwise it connects to an already-running daemon).
+
+To compare typing latency across two Release builds, run the
+[renderer benchmark](Benchmarks/README.md). It checks the rendered images and measures
+both draw return and Metal command completion.
 
 ## Releases and updates
 

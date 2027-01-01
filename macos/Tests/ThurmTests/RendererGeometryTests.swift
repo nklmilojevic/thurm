@@ -44,6 +44,13 @@ final class ImageDownsampleTests: XCTestCase {
         XCTAssertNil(TerminalRenderer.evictions(adding: 80, resident: resident, cap: 100, now: now))
     }
 
+    func testTextureEvictionsPreserveTiesAndRejectOverflow() {
+        let tied = [(key: 9, bytes: 16, lastUsed: 1.0), (key: 2, bytes: 16, lastUsed: 1.0)]
+        XCTAssertEqual(TerminalRenderer.evictions(adding: 16, resident: tied, cap: 32, now: 2), [9])
+        XCTAssertNil(TerminalRenderer.evictions(adding: Int.max, resident: tied, cap: Int.max, now: 2))
+        XCTAssertNil(TerminalRenderer.evictions(adding: -1, resident: [], cap: 32, now: 2))
+    }
+
     private func downsample(_ src: [UInt8], _ w: Int, _ h: Int, to dw: Int, _ dh: Int,
                             bandRows: Int? = nil) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: dw * dh * 4)

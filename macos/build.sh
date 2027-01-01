@@ -95,17 +95,34 @@ log "Thurm $VERSION ($BUILD_NUMBER), build $THURM_BUILD, channel $CHANNEL"
 # ---------------------------------------------------------------------------------------
 # 1. Rust (arm64).
 # ---------------------------------------------------------------------------------------
-HEADER_SRC="$ROOT/crates/thurm-ffi/include/thurm.h"
+# Cargo's C and C++ dependencies otherwise default to the SDK version.
+MACOS_MIN_FLAG=-mmacosx-version-min=14.0
 HEADER_STAMP="$RUST_OUT/$STATICLIB.header-sha256"
-HEADER_SHA="$(shasum -a 256 "$HEADER_SRC" | awk '{print $1}')"
+# CThurm imports renderer.h directly. The glob alone would miss its removal.
+[[ -f "$ROOT/crates/thurm-render/include/renderer.h" ]] || die "missing crates/thurm-render/include/renderer.h"
+# Include relative names so renaming or removing a module changes the stamp.
+INPUT_SHA="$(
+    export LC_ALL=C
+    cd "$ROOT" && {
+        printf '%s\n' "$MACOS_MIN_FLAG"
+        find crates/thurm-render -type f \( -path 'crates/thurm-render/src/*.rs' -o -path 'crates/thurm-render/build.rs' \) -print0 \
+            | sort -z | xargs -0 shasum -a 256
+    } | shasum -a 256 - crates/thurm-render/Cargo.toml \
+        crates/thurm-ffi/include/thurm.h crates/thurm-render/include/*.h \
+        crates/thurm-render/src/pipelines/terminal.metal \
+        crates/thurm-render/src/pipelines/cursor.metal | shasum -a 256 | awk '{print $1}'
+)"
 
 if [[ -z "${SKIP_RUST:-}" ]]; then
     if command -v rustup >/dev/null && ! rustup target list --installed 2>/dev/null | grep -qx "$RUST_TARGET"; then
         die "Rust target $RUST_TARGET not installed (rustup target add $RUST_TARGET)"
     fi
     log "cargo build --release ($RUST_TARGET)"
-    (cd "$ROOT" && cargo build --release --target-dir "$ROOT/target" -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
-    printf '%s\n' "$HEADER_SHA" > "$HEADER_STAMP"
+    (cd "$ROOT" && \
+        CFLAGS="${CFLAGS:+$CFLAGS }$MACOS_MIN_FLAG" \
+        CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$MACOS_MIN_FLAG" \
+        cargo build --release --target-dir "$ROOT/target" -p thurm-ffi -p thurm-daemon -p thurm-cli -p thurm-nvim --target "$RUST_TARGET")
+    printf '%s\n' "$INPUT_SHA" > "$HEADER_STAMP"
 else
     log "SKIP_RUST set; using existing artifacts in $RUST_OUT"
 fi
@@ -115,10 +132,10 @@ for f in "$STATICLIB" "${BINARIES[@]}"; do
 done
 
 if [[ -n "${SKIP_RUST:-}" ]]; then
-    [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB (thurm.h checksum); rebuild without SKIP_RUST"
+    [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB; rebuild without SKIP_RUST"
     RECORDED_SHA="$(cat "$HEADER_STAMP")"
-    if [[ "$RECORDED_SHA" != "$HEADER_SHA" ]]; then
-        die "stale $RUST_OUT/$STATICLIB: crates/thurm-ffi/include/thurm.h changed since the last Rust build; rebuild without SKIP_RUST"
+    if [[ "$RECORDED_SHA" != "$INPUT_SHA" ]]; then
+        die "stale $RUST_OUT/$STATICLIB: macOS minimum, CThurm headers, renderer sources or Metal shaders changed; rebuild without SKIP_RUST"
     fi
 fi
 

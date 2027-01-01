@@ -413,6 +413,8 @@ final class TerminalFirstPaintTests: XCTestCase {
         view.refreshSubscription()
         XCTAssertFalse(view.subscribed)
         XCTAssertTrue(view.isFrameLinkPaused)
+        NotificationCenter.default.post(name: NSWindow.didChangeScreenNotification, object: window)
+        XCTAssertTrue(view.isFrameLinkPaused, "a screen change must not wake an occluded view")
 
         window.mockOcclusionState = [.visible]
         view.refreshSubscription()
@@ -440,6 +442,7 @@ final class TerminalFirstPaintTests: XCTestCase {
             let before = view.windowNotificationCount
             NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window1)
             NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window1)
+            NotificationCenter.default.post(name: NSWindow.didChangeScreenNotification, object: window1)
             XCTAssertEqual(view.windowNotificationCount, before, "detached view must not observe old window")
         }
 
@@ -452,6 +455,9 @@ final class TerminalFirstPaintTests: XCTestCase {
         let beforeKey = view.windowNotificationCount
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window1)
         XCTAssertEqual(view.windowNotificationCount, beforeKey + 1, "observers must never be duplicated")
+        let beforeScreen = view.windowNotificationCount
+        NotificationCenter.default.post(name: NSWindow.didChangeScreenNotification, object: window1)
+        XCTAssertEqual(view.windowNotificationCount, beforeScreen + 1, "screen changes must be observed exactly once")
 
         // Move directly from window1 to window2 without an intermediate removal.
         window2.contentView?.addSubview(view)
@@ -730,6 +736,15 @@ final class TerminalFirstPaintTests: XCTestCase {
         view.renderNow()
         MetalContext.shared?.waitForGPU()
         XCTAssertEqual(layer.presentCount, before + 1)
+
+        // A different screen may have the same scale and leave the terminal grid unchanged.
+        NotificationCenter.default.post(name: NSWindow.didChangeScreenNotification, object: window)
+        XCTAssertTrue(view.needsRender)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, before + 2, "An idle pane must repaint on its new display")
+        view.renderNow()
+        XCTAssertEqual(layer.presentCount, before + 2)
     }
 
     func testPreMountSafeAreaInsetsAvoidSpuriousTallFrameBeforeWindowAttach() throws {
