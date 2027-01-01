@@ -100,10 +100,14 @@ MACOS_MIN_FLAG=-mmacosx-version-min=14.0
 HEADER_STAMP="$RUST_OUT/$STATICLIB.header-sha256"
 # CThurm imports renderer.h directly. The glob alone would miss its removal.
 [[ -f "$ROOT/crates/thurm-render/include/renderer.h" ]] || die "missing crates/thurm-render/include/renderer.h"
-# Hash relative names with their individual digests so header additions and removals count.
+# Include relative names so renaming or removing a module changes the stamp.
 INPUT_SHA="$(
     export LC_ALL=C
-    cd "$ROOT" && printf '%s\n' "$MACOS_MIN_FLAG" | shasum -a 256 - \
+    cd "$ROOT" && {
+        printf '%s\n' "$MACOS_MIN_FLAG"
+        find crates/thurm-render -type f \( -path 'crates/thurm-render/src/*.rs' -o -path 'crates/thurm-render/build.rs' \) -print0 \
+            | sort -z | xargs -0 shasum -a 256
+    } | shasum -a 256 - crates/thurm-render/Cargo.toml \
         crates/thurm-ffi/include/thurm.h crates/thurm-render/include/*.h \
         crates/thurm-render/src/pipelines/terminal.metal \
         crates/thurm-render/src/pipelines/cursor.metal | shasum -a 256 | awk '{print $1}'
@@ -131,7 +135,7 @@ if [[ -n "${SKIP_RUST:-}" ]]; then
     [[ -f "$HEADER_STAMP" ]] || die "missing $HEADER_STAMP for $RUST_OUT/$STATICLIB; rebuild without SKIP_RUST"
     RECORDED_SHA="$(cat "$HEADER_STAMP")"
     if [[ "$RECORDED_SHA" != "$INPUT_SHA" ]]; then
-        die "stale $RUST_OUT/$STATICLIB: macOS minimum, CThurm headers or embedded Metal shaders changed; rebuild without SKIP_RUST"
+        die "stale $RUST_OUT/$STATICLIB: macOS minimum, CThurm headers, renderer sources or Metal shaders changed; rebuild without SKIP_RUST"
     fi
 fi
 

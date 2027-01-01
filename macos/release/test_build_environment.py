@@ -69,6 +69,11 @@ class BuildEnvironmentTests(unittest.TestCase):
             path.write_text(path.name)
         self.extra_header = render / "include/images.h"
         self.extra_header.touch()
+        self.manifest = render / "Cargo.toml"
+        self.manifest.write_text("[package]\n")
+        self.source = render / "src/quads/grid.rs"
+        self.source.parent.mkdir()
+        self.source.write_text("struct Grid;\n")
         out = self.root / "target/aarch64-apple-darwin/release"
         out.mkdir(parents=True)
         self.stamp = out / "libthurm_ffi.a.header-sha256"
@@ -150,6 +155,20 @@ class BuildEnvironmentTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"missing {self.stamp}", result.stderr)
         self.assertIn("rebuild without SKIP_RUST", result.stderr)
+
+    def test_skip_rust_rejects_changed_renderer_implementation(self):
+        self.build()
+        for path in (self.manifest, self.source, self.manifest.with_name("build.rs")):
+            with self.subTest(path=path.name):
+                original = path.read_bytes() if path.exists() else None
+                path.write_bytes((original or b"") + b"\n")
+                result = self.run_build(skip_rust=True)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("stale", result.stderr)
 
     def test_skip_rust_rejects_stamp_without_macos_minimum(self):
         legacy = hashlib.sha256()
