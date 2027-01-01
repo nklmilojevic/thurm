@@ -645,6 +645,19 @@ fn valid_pid(pid: u32) -> Option<libc::pid_t> {
     Some(pid as libc::pid_t)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn bsd_cstr(buf: &[libc::c_char]) -> &[u8] {
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_unlinked_thurmd_names(comm: &[u8], name: &[u8]) -> bool {
+    comm == b"thurmd" && (name.is_empty() || name == b"thurmd")
+}
+
 /// Verifies that `pid` is a live process owned by our UID whose executable is `thurmd`.
 /// Fails closed on lookup failure or unsupported targets.
 fn is_thurmd_pid(pid: u32) -> bool {
@@ -654,6 +667,21 @@ fn is_thurmd_pid(pid: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // Clear errno before proc_pidpath so the ENOENT fallback only triggers when
+        // proc_pidpath itself failed because the running executable was unlinked.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        let len = unsafe { libc::proc_pidpath(raw_pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let unlinked = if len > 0 && (len as usize) <= buf.len() {
+            false
+        } else if len <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            true
+        } else {
+            return false;
+        };
+
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info) as libc::c_int;
         let n = unsafe {
@@ -665,16 +693,24 @@ fn is_thurmd_pid(pid: u32) -> bool {
                 size,
             )
         };
-        if n != size || info.pbi_uid != unsafe { libc::getuid() } {
+        if n != size
+            || info.pbi_uid != unsafe { libc::getuid() }
+            || info.pbi_status == libc::SZOMB
+        {
             return false;
         }
-        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-        let len = unsafe { libc::proc_pidpath(raw_pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        if len <= 0 || (len as usize) > buf.len() {
-            return false;
+
+        if unlinked {
+            // When the running bundle or binary was replaced and unlinked on disk before
+            // `thurm daemon upgrade` / `stop` runs, `proc_pidpath` fails with ENOENT
+            // (the macOS equivalent of Linux's `/proc/<pid>/exe -> ... (deleted)`).
+            // Fall back to the kernel-recorded executable basename in `proc_bsdinfo`
+            // (populated by `execve`, unaffected by `argv[0]`).
+            is_unlinked_thurmd_names(bsd_cstr(&info.pbi_comm), bsd_cstr(&info.pbi_name))
+        } else {
+            let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..len as usize]));
+            path.file_name().is_some_and(|name| name == "thurmd")
         }
-        let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..len as usize]));
-        path.file_name().is_some_and(|name| name == "thurmd")
     }
     #[cfg(target_os = "linux")]
     {
@@ -3600,6 +3636,98 @@ mod tests {
         assert!(!is_thurmd_pid(child_pid));
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn unlinked_thurmd_name_matching_is_exact() {
+        let mut comm = [0 as libc::c_char; 16];
+        for (dst, &b) in comm.iter_mut().zip(b"thurmd") {
+            *dst = b as libc::c_char;
+        }
+        assert_eq!(bsd_cstr(&comm), b"thurmd");
+
+        assert!(is_unlinked_thurmd_names(b"thurmd", b"thurmd"));
+        assert!(is_unlinked_thurmd_names(b"thurmd", b""));
+        assert!(!is_unlinked_thurmd_names(b"thurmd", b"thurmd-helper"));
+        assert!(!is_unlinked_thurmd_names(b"thurmd-helper", b"thurmd-helper"));
+        assert!(!is_unlinked_thurmd_names(b"sleep", b"sleep"));
+        assert!(!is_unlinked_thurmd_names(b"", b"thurmd"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_thurmd_pid_handles_unlinked_executable_and_rejects_spoofing() {
+        use std::os::unix::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!("thurm-unlinked-pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let copy_and_sign = |name: &str| {
+            let path = dir.join(name);
+            std::fs::copy("/bin/sleep", &path).expect("copy /bin/sleep");
+            let status = std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "-s", "-"])
+                .arg(&path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("codesign");
+            assert!(status.success(), "ad-hoc codesign failed for {name}");
+            path
+        };
+
+        // 1. A running `thurmd` whose binary is unlinked (e.g. replaced bundle deleted
+        //    before `thurm daemon upgrade`) is still recognized.
+        let thurmd_bin = copy_and_sign("thurmd");
+        let mut thurmd_child = std::process::Command::new(&thurmd_bin)
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn copied thurmd");
+        let thurmd_pid = thurmd_child.id();
+        assert!(
+            is_thurmd_pid(thurmd_pid),
+            "should recognize thurmd before unlink"
+        );
+        std::fs::remove_file(&thurmd_bin).expect("unlink thurmd");
+        assert!(
+            is_thurmd_pid(thurmd_pid),
+            "should still recognize thurmd after its executable is unlinked"
+        );
+        let _ = thurmd_child.kill();
+        let _ = thurmd_child.wait();
+        assert!(!is_thurmd_pid(thurmd_pid), "dead pid must be rejected");
+
+        // 2. An unlinked non-`thurmd` executable (even sharing a prefix) is rejected.
+        let other_bin = copy_and_sign("thurmd-other");
+        let mut other_child = std::process::Command::new(&other_bin)
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn copied thurmd-other");
+        let other_pid = other_child.id();
+        assert!(!is_thurmd_pid(other_pid));
+        std::fs::remove_file(&other_bin).expect("unlink thurmd-other");
+        assert!(!is_thurmd_pid(other_pid));
+        let _ = other_child.kill();
+        let _ = other_child.wait();
+
+        // 3. Spoofing argv[0] = "thurmd" on another executable is rejected.
+        let mut spoofed = std::process::Command::new("/bin/sleep");
+        spoofed
+            .arg0("thurmd")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut spoofed_child = spoofed.spawn().expect("spawn spoofed sleep");
+        assert!(!is_thurmd_pid(spoofed_child.id()));
+        let _ = spoofed_child.kill();
+        let _ = spoofed_child.wait();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
