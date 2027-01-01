@@ -3,7 +3,7 @@
 #![cfg(target_os = "macos")]
 
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use thurm_render::box_drawing::{is_procedural, rects};
 
@@ -63,13 +63,22 @@ func dumpCell(_ w: Int, _ h: Int, _ t: Int) {
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
-    let output = swift.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "Swift exited with {}",
-        output.status
-    );
-    let mut lines = std::str::from_utf8(&output.stdout).unwrap().lines();
+    const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+    let mut output = Vec::new();
+    let read = swift
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX_OUTPUT as u64 + 1)
+        .read_to_end(&mut output);
+    if read.is_err() || output.len() > MAX_OUTPUT {
+        let _ = swift.kill();
+    }
+    let status = swift.wait().unwrap();
+    read.unwrap();
+    assert!(output.len() <= MAX_OUTPUT, "Swift output exceeded 4 MiB");
+    assert!(status.success(), "Swift exited with {status}");
+    let mut lines = std::str::from_utf8(&output).unwrap().lines();
     for (w, h, light) in cases {
         for ch in 0x24ff..=0x25a0 {
             let mut actual = u8::from(is_procedural(ch)).to_string();

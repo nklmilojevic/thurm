@@ -103,13 +103,14 @@ final class RustRendererTests: XCTestCase {
     }
 
     private func render(_ renderer: TerminalRenderer, layer: CaptureLayer, shaper: FontShaper,
-                        cols: Int, tick: Int, full: Bool, scroll: Float = 0, effect: Int = 0, overlay: Overlay? = nil) throws -> (MTLTexture, Double, Double) {
+                        cols: Int, tick: Int, full: Bool, scroll: Float = 0, effect: Int = 0, overlay: Overlay? = nil,
+                        edit: ((inout thurm_grid_info, inout [thurm_cell], inout [[Int: String]]) -> Void)? = nil
+    ) throws -> (MTLTexture, Double, Double) {
         let width = cols * shaper.cellWidth + 8
         let height = rows * shaper.cellHeight + 8
         layer.drawableSize = CGSize(width: width, height: height)
-        let frameData = frame(cols: cols, tick: tick, full: full)
-        var (info,cells) = (frameData.0,frameData.1)
-        let clusters = frameData.2
+        var (info, cells, clusters) = frame(cols: cols, tick: tick, full: full)
+        edit?(&info, &cells, &clusters)
         if effect != 0 {
             for col in 1..<30 { cells[6*cols + col].flags |= CellFlag.underline }
             for col in 1..<30 { cells[7*cols + col].flags |= CellFlag.undercurl }
@@ -275,6 +276,28 @@ final class RustRendererTests: XCTestCase {
         }
     }
 
+    func testCombiningClusterRendersLikePrecomposedAccent() throws {
+        let layer = try makeLayer()
+        let device = try XCTUnwrap(layer.device)
+        let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
+        let cols = 80
+        func pixels(replacingClusterWith scalar: Unicode.Scalar?) throws -> Data {
+            let (texture, _, _) = try render(renderer(), layer: layer, shaper: shaper,
+                                              cols: cols, tick: 0, full: true) { _, cells, clusters in
+                XCTAssertEqual(cells[cols + 2].ch, 0x65)
+                XCTAssertEqual(clusters[1][2]?.unicodeScalars.map(\.value), [0x65, 0x301])
+                if let scalar {
+                    cells[cols + 2].ch = scalar.value
+                    clusters[1][2] = nil
+                }
+            }
+            return read(texture)
+        }
+        let decomposed = try pixels(replacingClusterWith: nil)
+        XCTAssertEqual(decomposed, try pixels(replacingClusterWith: "é"))
+        XCTAssertNotEqual(decomposed, try pixels(replacingClusterWith: "e"))
+    }
+
     func testOverlayPixels() throws {
         let layer = try makeLayer()
         let device = try XCTUnwrap(layer.device)
@@ -302,11 +325,16 @@ final class RustRendererTests: XCTestCase {
         let layer = try makeLayer()
         let device = try XCTUnwrap(layer.device)
         let shaper = try XCTUnwrap(FontShaper(config: ReferenceFont(), fontSize: 14, scale: 1, device: device))
-        _ = try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 0, full: true)
+        _ = try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 0, full: true) { _, _, clusters in
+            clusters[1][2] = nil
+        }
         layer.device = nil
-        // Lose a drawable after preparing a partial update. The next surface
-        // must recover even if only one more dirty row arrives.
-        XCTAssertThrowsError(try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 1, full: false)) {
+        // The missing frame adds the accent on row 1. The recovery frame
+        // only dirties the progress line, so it must reuse that accent.
+        XCTAssertThrowsError(try render(cached, layer: layer, shaper: shaper, cols: 80, tick: 0, full: false) { info, _, _ in
+            info.generation = 2
+            info.dirty_rows = 1 << 1
+        }) {
             XCTAssertEqual($0 as? CaptureError, .missingFrame)
         }
         cached.purgeImageTextures()

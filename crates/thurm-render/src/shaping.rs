@@ -267,17 +267,18 @@ mod tests {
             cell('x'),
             cell('─'),
             cell(' '),
+            cell('\0'),
             cell('B'),
         ];
         cells[1].flags = HIDDEN;
         cells[2].ch = 0xd800;
         cells[4].flags = WIDE_SPACER;
-        for cell in &mut cells[1..5] {
+        for cell in &mut cells[1..6] {
             cell.cluster = Some("secret");
         }
         let glyphs = shape_row(&cells, [&font; 4]).unwrap();
-        assert_eq!(glyphs.iter().map(|g| g.col).collect::<Vec<_>>(), [0, 5]);
-        assert!(shape_row(&cells[1..5], [&font; 4]).unwrap().is_empty());
+        assert_eq!(glyphs.iter().map(|g| g.col).collect::<Vec<_>>(), [0, 6]);
+        assert!(shape_row(&cells[1..6], [&font; 4]).unwrap().is_empty());
     }
 
     #[test]
