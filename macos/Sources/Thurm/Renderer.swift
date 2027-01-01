@@ -711,7 +711,7 @@ final class GridSnapshot: MacOSMainActor {
     }
 
     fileprivate let cache = GridCache()
-    private var pendingPreviousGrid: ResizeGridSnapshotData?
+    fileprivate var pendingPreviousGrid: ResizeGridSnapshotData?
     /// Set across reconnects so a new FFI connection whose generation restarts at 1 never
     /// collides with the previous connection's last generation while keeping old cells visible.
     private var forceNextUpdate = false
@@ -847,12 +847,6 @@ final class GridSnapshot: MacOSMainActor {
     }
 
     internal var isGenerationInvalidatedForTesting: Bool { forceNextUpdate }
-
-    fileprivate func consumePendingPreviousGrid() -> ResizeGridSnapshotData? {
-        let out = pendingPreviousGrid
-        pendingPreviousGrid = nil
-        return out
-    }
 
     fileprivate func swapResizeData(_ other: inout ResizeGridSnapshotData) {
         swap(&info, &other.info)
@@ -1972,6 +1966,7 @@ final class TerminalRenderer: MacOSMainActor {
     private(set) var lastDirectQuadCount = 0
     #if DEBUG
     var disableDirectPackingForTesting = false
+    var failLiveBufferForTesting = false
     var prepareRowForTesting: ((Int) -> Bool)?
     #endif
     internal private(set) var lastRebuiltRowCount = 0
@@ -2633,7 +2628,10 @@ final class TerminalRenderer: MacOSMainActor {
         }
         var submitted = false
         defer {
-            if !submitted { rustRing.finish(nil) }
+            if !submitted {
+                rustRing.finish(nil)
+                if snapshot.pendingPreviousGrid != nil { clearResizeTransition() }
+            }
         }
 
         // Shared by both `buildQuads` passes below: the bound is per draw.
@@ -2650,10 +2648,9 @@ final class TerminalRenderer: MacOSMainActor {
         let capturePrevious = plan.capture_previous
         var refreshMatches = plan.refresh_matches
 
-        // Build ordinary frames before waiting for a drawable. A resize keeps
-        // its pending snapshot until both the drawable and commands exist.
+        // Build ordinary frames before waiting for a drawable.
         if !transitionRequested {
-            _ = snapshot.consumePendingPreviousGrid()
+            snapshot.pendingPreviousGrid = nil
             clearResizeTransition()
             buildQuadsWithAtlasRetry(p, device: ctx.device)
         }
@@ -2665,9 +2662,8 @@ final class TerminalRenderer: MacOSMainActor {
 
         var composite: (previous: MTLTexture, scene: MTLTexture)?
         if transitionRequested {
-            let pendingPrev = snapshot.consumePendingPreviousGrid()
-
-            if capturePrevious, var prevGrid = pendingPrev,
+            if snapshot.pendingPreviousGrid != nil { resizeState = nil }
+            if capturePrevious, var prevGrid = snapshot.pendingPreviousGrid,
                (prevGrid.info.modes & TermMode.altScreen) == 0,
                var prevParams = lastDrawParams,
                let prevTex = reuseOrMakeRenderTarget(&previousTexture, device: ctx.device,
@@ -2793,6 +2789,9 @@ final class TerminalRenderer: MacOSMainActor {
         }
         rustRing.finish(commands)
         submitted = true
+        // An aborted command buffer never fills the previous texture. Keep
+        // the source grid until we submit the composite or its direct fallback.
+        if transitionRequested { snapshot.pendingPreviousGrid = nil }
         p.onSubmit?(commands, drawable)
         ctx.presentAndCommit(commands, drawable: drawable, layer: layer, countsAsFrame: true)
         saveLastDrawParams(p)
@@ -2812,6 +2811,9 @@ final class TerminalRenderer: MacOSMainActor {
     }
 
     private func reservedQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
+        #if DEBUG
+        if failLiveBufferForTesting { return nil }
+        #endif
         guard let buffer = rustRing.buffer(device: device, length: length) else {
             retryLater(nowProvider())
             return nil

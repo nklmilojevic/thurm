@@ -552,6 +552,34 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         XCTAssertFalse(renderer.wantsAnotherFrame)
     }
 
+    #if DEBUG
+    func testAbortedResizeRecapturesPreviousGridBeforeCompositing() throws {
+        let ctx = try requireMetal()
+        let shaper = try XCTUnwrap(FontShaper.shared(scale: 1))
+        let renderer = TerminalRenderer()
+        let layer = SchedulingTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 96, height: 64)
+        var params = makeParams(shaper: shaper, viewportWidth: 96, viewportHeight: 64)
+        renderer.snapshot.applyTestFrame(info: makeGridInfo(cols: 2, rows: 1), cells: [makeCell(65), makeCell(66)])
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+
+        renderer.snapshot.applyTestFrame(info: makeGridInfo(cols: 3, rows: 1, generation: 2),
+                                         cells: [makeCell(65), makeCell(66), makeCell(67)])
+        layer.drawableSize.width = 128
+        params.viewportWidth = 128
+        params.smoothResizeProgress = 0.25
+        renderer.failLiveBufferForTesting = true
+        XCTAssertFalse(renderer.draw(layer: layer, params: params))
+        XCTAssertFalse(renderer.isResizeTransitionActive, "The previous texture was never submitted")
+        renderer.failLiveBufferForTesting = false
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        XCTAssertTrue(renderer.isResizeTransitionActive, "The failed pass must keep its source grid")
+        ctx.waitForGPU()
+    }
+    #endif
+
     func testTransactionDrawDefersWhenPreviousCommandsAreUnscheduled() throws {
         let ctx = try requireMetal()
         let (overlay, overlayLayer) = try cursorOverlay(in: ctx)
