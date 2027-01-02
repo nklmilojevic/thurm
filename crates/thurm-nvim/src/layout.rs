@@ -363,6 +363,7 @@ mod tests {
                     title: None,
                     host: None,
                     pane: None,
+                    hide_address_bar: false,
                 },
                 LayoutNode::local(2),
             ),

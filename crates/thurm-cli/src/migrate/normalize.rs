@@ -25,6 +25,7 @@ const VALID_ACTIONS: &[&str] = &[
     "split_down",
     "new_browser",
     "browser_pick_element",
+    "browser_toggle_address_bar",
     "copy_pane_id",
     "command_palette",
     "processes",

@@ -395,9 +395,11 @@ extension SessionManager {
                             existing.hiddenTabs = adjustedTabs
                             existing.hiddenSelectedTab = clampedSel
                         }
+                        BrowserManager.shared.reconcileHiddenTabsFromLayout(adjustedTabs)
                     }
                 } else {
                     workspaces.append(Workspace(layout: wsLayout))
+                    BrowserManager.shared.reconcileHiddenTabsFromLayout(wsLayout.tabs)
                 }
             }
 
@@ -416,8 +418,10 @@ extension SessionManager {
                             ?? makeWorkspace(host: host)
                     }
                     let existingTabs = ws.cachedTabs?.map { $0.tabLayout() } ?? ws.hiddenTabs
-                    ws.hiddenTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
+                    let adjustedTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
+                    ws.hiddenTabs = adjustedTabs
                     ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                    BrowserManager.shared.reconcileHiddenTabsFromLayout(adjustedTabs)
                     retainedWsIDs.insert(ws.id)
                 }
             } else {
@@ -439,8 +443,10 @@ extension SessionManager {
                             let host = w.tabs.first?.focusedKey.host ?? localHost
                             let ws = ensureWorkspace(id: w.workspace, host: host)
                             let existingTabs = ws.cachedTabs?.map { $0.tabLayout() } ?? ws.hiddenTabs
-                            ws.hiddenTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
+                            let adjustedTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
+                            ws.hiddenTabs = adjustedTabs
                             ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                            BrowserManager.shared.reconcileHiddenTabsFromLayout(adjustedTabs)
                             retainedWsIDs.insert(ws.id)
                         }
                         continue
@@ -1186,6 +1192,12 @@ extension SessionManager {
             items.append(CommandPalette.Item(title: "\(label): Focus Address Bar", detail: sid) {
                 content.focusSurface(.browser(sid))
                 browser.focusAddressBar()
+            })
+            items.append(CommandPalette.Item(
+                title: "\(label): \(browser.isAddressBarHidden ? "Show" : "Hide") Address Bar",
+                detail: sid
+            ) {
+                browser.setAddressBarHidden(!browser.isAddressBarHidden)
             })
             items.append(CommandPalette.Item(title: "\(label): Toggle Console & Network", detail: sid) {
                 content.focusSurface(.browser(sid))

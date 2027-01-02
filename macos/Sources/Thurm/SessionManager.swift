@@ -1840,8 +1840,14 @@ final class SessionManager: NSObject, CoreDelegate {
 
     private func wireBrowserManager() {
         let bm = BrowserManager.shared
+        bm.canOpenSurface = { [weak self] spec, previousHost in
+            self?.canOpenBrowserSurface(spec, replacingHost: previousHost) ?? true
+        }
         bm.onOpenSurface = { [weak self] spec, placement in
             self?.openBrowserSurface(spec, placement: placement) ?? false
+        }
+        bm.onRetargetSurface = { [weak self] spec, previousHost in
+            self?.retargetBrowserSpecInUI(spec, fromHost: previousHost)
         }
         bm.onCloseSurface = { [weak self] id in
             self?.removeBrowserFromUI(id)
@@ -1850,9 +1856,7 @@ final class SessionManager: NSObject, CoreDelegate {
             self?.focusBrowserSurface(id)
         }
         bm.onSurfaceUpdated = { [weak self] spec in
-            self?.tab(forBrowser: spec.id)?.content.updateBrowserSpec(spec)
-            self?.refreshSidebars()
-            self?.scheduleLayoutSave()
+            self?.updateBrowserSpecInUI(spec)
         }
         bm.isSurfaceMinimized = { [weak self] id in
             self?.tab(forBrowser: id)?.content.isMinimizedSurface(.browser(id)) ?? false
@@ -1884,14 +1888,51 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
+    func updateBrowserSpecInUI(_ spec: BrowserSurfaceSpec) {
+        for liveTab in liveTabs where liveTab.content.containsBrowser(spec.id, host: spec.effectiveHost) {
+            liveTab.content.updateBrowserSpec(spec)
+        }
+        for ws in workspaces where !isShown(ws) {
+            _ = ws.updateParkedBrowserSpec(spec)
+        }
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
+    func retargetBrowserSpecInUI(_ spec: BrowserSurfaceSpec, fromHost previousHost: HostId) {
+        for liveTab in liveTabs where liveTab.content.containsBrowser(spec.id, host: previousHost) {
+            liveTab.content.updateBrowserSpec(spec, matchingHost: previousHost)
+        }
+        for ws in workspaces where !isShown(ws) {
+            _ = ws.updateParkedBrowserSpec(spec, matchingHost: previousHost)
+        }
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
+    func canOpenBrowserSurface(_ spec: BrowserSurfaceSpec, replacingHost previousHost: HostId?) -> Bool {
+        let allowedHost = previousHost ?? spec.effectiveHost
+        if liveTabs.contains(where: {
+            $0.content.containsBrowser(spec.id, host: spec.effectiveHost)
+                || $0.content.containsBrowser(spec.id, host: allowedHost)
+        }) {
+            return true
+        }
+        return tab(forBrowser: spec.id) == nil
+    }
+
     @discardableResult
     func openBrowserSurface(_ spec: BrowserSurfaceSpec, placement: BrowserPlacement) -> Bool {
-        if let existingTab = tab(forBrowser: spec.id) {
+        if let existingTab = liveTabs.first(where: { $0.content.containsBrowser(spec.id, host: spec.effectiveHost) }) {
             existingTab.content.updateBrowserSpec(spec)
             if !placement.background && !placement.minimized {
                 focusBrowserSurface(spec.id)
             }
+            scheduleLayoutSave()
             return true
+        }
+        if tab(forBrowser: spec.id) != nil {
+            return false
         }
         let targetPaneKey: PaneKey? = spec.pane.flatMap { pid in
             let preferred = PaneKey(spec.effectiveHost, pid)
@@ -2249,7 +2290,7 @@ final class SessionManager: NSObject, CoreDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.frame = NSRect(x: 0, y: 0, width: 320, height: 56)
+        stack.frame = NSRect(x: 0, y: 0, width: 320, height: 80)
 
         let urlField = NSTextField(string: "http://localhost:3000")
         urlField.placeholderString = "http://localhost:3000"
@@ -2261,8 +2302,12 @@ final class SessionManager: NSObject, CoreDelegate {
         placementPopup.translatesAutoresizingMaskIntoConstraints = false
         placementPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
 
+        let hideAddressBarCheck = NSButton(checkboxWithTitle: "Hide address bar", target: nil, action: nil)
+        hideAddressBarCheck.state = .off
+
         stack.addArrangedSubview(urlField)
         stack.addArrangedSubview(placementPopup)
+        stack.addArrangedSubview(hideAddressBarCheck)
         alert.accessoryView = stack
         alert.window.initialFirstResponder = urlField
 
@@ -2281,7 +2326,13 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         let focused = targetController?.focusedPane
         let host = focused?.host ?? targetController?.host ?? localHost
-        BrowserManager.shared.openPreview(url: validURL, host: host, pane: focused?.id, placement: placement)
+        BrowserManager.shared.openPreview(
+            url: validURL,
+            host: host,
+            pane: focused?.id,
+            placement: placement,
+            hideAddressBar: hideAddressBarCheck.state == .on
+        )
     }
 
     /// On screen in the active window's tab counts as read, as for the Dock badge: those

@@ -619,6 +619,8 @@ enum MainMenu {
                           [.command, .shift], name: "new_browser"))
         menu.addItem(item("Pick Browser Element", #selector(TerminalWindowController.pickBrowserElement(_:)),
                           name: "browser_pick_element"))
+        menu.addItem(item("Hide Browser Address Bar", #selector(TerminalWindowController.toggleBrowserAddressBar(_:)),
+                          name: "browser_toggle_address_bar"))
         menu.addItem(item("Copy Pane ID", #selector(TerminalWindowController.copyPaneID(_:)), name: "copy_pane_id"))
         menu.addItem(item("Copy Session Link", #selector(TerminalWindowController.copySessionLink(_:)),
                           name: "copy_session_link"))

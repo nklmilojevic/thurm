@@ -436,8 +436,12 @@ JSON.
 | `forwards.open` | `{host, port, browse}` | The forward, with `new` when this call opened it |
 | `forwards.close` | `{id}` | The forward |
 | `forwards.report`, `ports.report` | Sent by the app only, with its forwards and a remote host's ports | |
-| `browser.open`, `browser.navigate`, `browser.reload`, `browser.close`, `browser.list` | `{url, id?, pane?, split?, float?, frame?, minimized?, tab?, background?, reuse?, host?}`, `{id?, pane?, url}`, `{id?, pane?, hard?}`, `{id?, pane?}`, `{}` | `BrowserInfo` (or list) |
+| `browser.open`, `browser.navigate`, `browser.reload`, `browser.close`, `browser.list` | `{url, id?, pane?, split?, float?, frame?, minimized?, tab?, background?, reuse?, hide_address_bar?, host?}`, `{id?, pane?, url}`, `{id?, pane?, hard?}`, `{id?, pane?}`, `{}` | `BrowserInfo` (or list) |
 | `browser.screenshot`, `browser.console`, `browser.network`, `browser.eval`, `browser.click`, `browser.wait` | `{id?, pane?, selector?, full_page?}`, `{id?, pane?, level?, limit?, clear?}`, `{id?, pane?, status?, failed?, limit?, clear?}`, `{id?, pane?, script}`, `{id?, pane?, selector, timeout_ms?}`, `{id?, pane?, selector?, visible?, text?, load?, url?, timeout_ms?}` | PNG base64, console/network entries, eval value, click/wait result |
+
+For `browser.open`, `hide_address_bar: true` hides the browser toolbar, `false`
+shows it, and omitting the option keeps the current visibility when reusing an
+existing preview surface.
 
 The `forwards` methods need the Thurm app open, because forwards live in the
 app. Without the app, or with an app older than these methods, they fail with

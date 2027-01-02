@@ -650,6 +650,7 @@ extension SessionManager {
                             ws.hiddenTabs = tabsWithHandoff
                             ws.hiddenSelectedTab = clampedSel
                         }
+                        BrowserManager.shared.reconcileHiddenTabsFromLayout(tabsWithHandoff)
                     }
                 }
 

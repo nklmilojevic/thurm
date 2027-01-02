@@ -250,6 +250,9 @@ pub struct FloatingBrowser {
     /// Paired terminal/agent pane id for "Pick Element -> Send to Agent".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane: Option<PaneId>,
+    /// Hide the browser address bar and toolbar chrome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_address_bar: bool,
     /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
     pub frame: [f64; 4],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -340,6 +343,8 @@ pub enum LayoutNode {
         host: Option<String>,
         /// Paired terminal/agent pane id for "Pick Element -> Send to Agent".
         pane: Option<PaneId>,
+        /// Hide the browser address bar and toolbar chrome.
+        hide_address_bar: bool,
     },
     PluginBlock {
         id: String,
@@ -382,6 +387,8 @@ impl Serialize for LayoutNode {
                 host: &'a Option<String>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 pane: &'a Option<PaneId>,
+                #[serde(skip_serializing_if = "std::ops::Not::not")]
+                hide_address_bar: bool,
             },
             #[serde(rename = "plugin_block")]
             PluginBlock {
@@ -411,12 +418,14 @@ impl Serialize for LayoutNode {
                 title,
                 host,
                 pane,
+                hide_address_bar,
             } => KnownRef::Browser {
                 id,
                 url,
                 title,
                 host,
                 pane,
+                hide_address_bar: *hide_address_bar,
             }
             .serialize(serializer),
             LayoutNode::PluginBlock {
@@ -485,6 +494,8 @@ impl<'de> Deserialize<'de> for LayoutNode {
                         host: Option<String>,
                         #[serde(default)]
                         pane: Option<PaneId>,
+                        #[serde(default)]
+                        hide_address_bar: bool,
                     },
                     #[serde(rename = "plugin_block")]
                     PluginBlock {
@@ -517,12 +528,14 @@ impl<'de> Deserialize<'de> for LayoutNode {
                         title,
                         host,
                         pane,
+                        hide_address_bar,
                     } => LayoutNode::Browser {
                         id,
                         url,
                         title,
                         host,
                         pane,
+                        hide_address_bar,
                     },
                     Known::PluginBlock {
                         id,
@@ -696,6 +709,7 @@ impl LayoutNode {
                 title,
                 host,
                 pane,
+                hide_address_bar,
             } => {
                 crate::validate_browser_id(&id).ok()?;
                 let normalized_url = crate::validate_browser_url(&url).ok()?;
@@ -705,6 +719,7 @@ impl LayoutNode {
                     title,
                     host,
                     pane,
+                    hide_address_bar,
                 })
             }
             LayoutNode::PluginBlock {
@@ -1213,6 +1228,7 @@ fn promote_frontmost_floating(t: &mut TabLayout) -> Option<(LayoutNode, Option<P
                             title: b.title,
                             host: b.host,
                             pane: b.pane,
+                            hide_address_bar: b.hide_address_bar,
                         },
                         None,
                     ))
@@ -1262,6 +1278,7 @@ fn promote_frontmost_floating(t: &mut TabLayout) -> Option<(LayoutNode, Option<P
                 title: b.title,
                 host: b.host,
                 pane: b.pane,
+                hide_address_bar: b.hide_address_bar,
             },
             None,
         ))
@@ -1912,6 +1929,7 @@ mod tests {
                     title: Some("Dev".into()),
                     host: Some("devbox".into()),
                     pane: Some(9),
+                    hide_address_bar: true,
                 }),
             },
             focused: 9,
@@ -1929,6 +1947,7 @@ mod tests {
                 title: None,
                 host: None,
                 pane: None,
+                hide_address_bar: false,
                 frame: [0.1, 0.1, 0.5, 0.5],
                 zoomed: false,
                 minimized: true,
@@ -1947,14 +1966,25 @@ mod tests {
         let json = serde_json::to_string(&l).unwrap();
         assert!(json.contains(r#""type":"browser""#));
         assert!(json.contains(r#""floating_browsers""#));
+        assert_eq!(json.matches(r#""hide_address_bar":true"#).count(), 1);
         assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), l);
 
-        // Legacy JSON without browser fields still decodes cleanly.
+        // Legacy JSON without browser fields or hide_address_bar still decodes cleanly.
         let legacy: TabLayout =
             serde_json::from_str(r#"{"root":{"type":"pane","id":1},"focused":1}"#).unwrap();
         assert!(legacy.floating_browsers.is_empty());
         assert_eq!(legacy.focused_browser, None);
         assert_eq!(legacy.zoomed_browser, None);
+        let legacy_browser: LayoutNode =
+            serde_json::from_str(r#"{"type":"browser","id":"old","url":"https://example.com"}"#)
+                .unwrap();
+        assert!(matches!(
+            legacy_browser,
+            LayoutNode::Browser {
+                hide_address_bar: false,
+                ..
+            }
+        ));
 
         // Pruning pane 9 leaves a browser-only tab without panicking on tiled[0].
         l.retain_panes(&|id| id != 9);
@@ -1992,6 +2022,7 @@ mod tests {
                         title: Some("App".into()),
                         host: None,
                         pane: None,
+                        hide_address_bar: true,
                         frame: [0.1, 0.1, 0.5, 0.5],
                         zoomed: false,
                         minimized: false,
@@ -2015,7 +2046,12 @@ mod tests {
         let tab = &l.windows[0].tabs[0];
         assert!(matches!(
             &tab.root,
-            LayoutNode::Browser { id, url, .. } if id == "fb-keep" && url == "HTTPS://EXAMPLE.COM/path"
+            LayoutNode::Browser {
+                id,
+                url,
+                hide_address_bar: true,
+                ..
+            } if id == "fb-keep" && url == "HTTPS://EXAMPLE.COM/path"
         ));
         assert!(tab.floating_browsers.is_empty());
         assert!(!tab.floating_hidden);
@@ -2028,6 +2064,7 @@ mod tests {
             title: None,
             host: None,
             pane: None,
+            hide_address_bar: false,
             frame: [0.1, 0.1, 0.5, 0.5],
             zoomed: false,
             minimized: false,
@@ -2039,7 +2076,11 @@ mod tests {
         assert_eq!(l.windows[0].tabs[0].floating_browsers.len(), 0);
         assert!(matches!(
             &l.windows[0].tabs[0].root,
-            LayoutNode::Browser { url, .. } if url == "https://EXAMPLE.COM/path"
+            LayoutNode::Browser {
+                url,
+                hide_address_bar: true,
+                ..
+            } if url == "https://EXAMPLE.COM/path"
         ));
     }
 
@@ -2332,6 +2373,7 @@ mod tests {
                         title: None,
                         host: None,
                         pane: None,
+                        hide_address_bar: false,
                         frame: [1.1, -0.2, 0.5, 0.5],
                         zoomed: false,
                         minimized: true,

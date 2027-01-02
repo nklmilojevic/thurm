@@ -716,6 +716,69 @@ final class BrowserWebViewTests: XCTestCase {
         XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "127.0.0.1:62175")
         XCTAssertEqual(ctrl.addressFieldLineBreakModeForTesting, .byTruncatingTail)
     }
+
+    func testHideAddressBarCollapsesToolbarExpandsWebViewAndFocusRevealsIt() throws {
+        let spec = BrowserSurfaceSpec(
+            id: "chromeless-1",
+            url: "http://127.0.0.1:47821/view/benchmarks",
+            hideAddressBar: true
+        )
+        let ctrl = BrowserPaneController(spec: spec)
+        var visibilityEvents: [Bool] = []
+        ctrl.onAddressBarVisibilityChanged = { visibilityEvents.append($0) }
+        hostInWindow(ctrl, size: NSSize(width: 800, height: 600))
+
+        XCTAssertTrue(ctrl.isAddressBarHidden)
+        XCTAssertTrue(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.toolbarHeightForTesting, 0, accuracy: 0.5)
+        XCTAssertEqual(ctrl.webViewFrameForTesting.height, 600, accuracy: 0.5)
+        XCTAssertTrue(visibilityEvents.isEmpty)
+
+        ctrl.setAddressBarHidden(false)
+        ctrl.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(ctrl.isAddressBarHidden)
+        XCTAssertFalse(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.toolbarHeightForTesting, BrowserPaneController.toolbarHeight, accuracy: 0.5)
+        XCTAssertEqual(
+            ctrl.webViewFrameForTesting.height,
+            600 - BrowserPaneController.toolbarHeight - 1,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(visibilityEvents, [false])
+
+        ctrl.setAddressBarHidden(true)
+        ctrl.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(ctrl.isAddressBarHidden)
+        XCTAssertTrue(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.webViewFrameForTesting.height, 600, accuracy: 0.5)
+        XCTAssertEqual(visibilityEvents, [false, true])
+
+        // Opening the console popover while hidden and sending a no-op hide request keeps the popover open.
+        let win = try XCTUnwrap(ctrl.view.window)
+        win.orderFront(nil)
+        defer { win.orderOut(nil) }
+        ctrl.toggleConsolePopover()
+        XCTAssertTrue(ctrl.isConsolePopoverShownForTesting)
+        ctrl.setAddressBarHidden(true)
+        XCTAssertTrue(ctrl.isConsolePopoverShownForTesting)
+        XCTAssertEqual(visibilityEvents, [false, true])
+        ctrl.toggleConsolePopover()
+        XCTAssertTrue(pumpRunLoop(timeout: 2) { !ctrl.isConsolePopoverShownForTesting })
+
+        // Explicitly focusing the address bar reveals it and selects the full URL in the active field editor.
+        ctrl.focusAddressBar()
+        ctrl.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(ctrl.isAddressBarHidden)
+        XCTAssertFalse(ctrl.isToolbarHiddenForTesting)
+        let expectedURL = "http://127.0.0.1:47821/view/benchmarks"
+        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, expectedURL)
+        XCTAssertTrue(ctrl.isAddressFieldEditorFirstResponderForTesting)
+        XCTAssertEqual(
+            ctrl.addressFieldSelectedRangeForTesting,
+            NSRange(location: 0, length: expectedURL.utf16.count)
+        )
+        XCTAssertEqual(visibilityEvents, [false, true, false])
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

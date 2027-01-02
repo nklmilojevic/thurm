@@ -757,6 +757,8 @@ pub struct BrowserOpen {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reuse: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hide_address_bar: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
 }
 
@@ -3256,6 +3258,15 @@ mod tests {
                     pane: Some(4),
                     split: Some("right".into()),
                     reuse: true,
+                    hide_address_bar: Some(true),
+                    ..Default::default()
+                },
+            },
+            UiRequest::BrowserOpen {
+                id: 101,
+                params: BrowserOpen {
+                    url: "http://localhost:5173".into(),
+                    hide_address_bar: Some(false),
                     ..Default::default()
                 },
             },

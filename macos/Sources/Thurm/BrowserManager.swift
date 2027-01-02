@@ -19,7 +19,9 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
     private var pickConfirmController: BrowserPickConfirmPopoverController?
 
     // Layout integration hooks (wired by M4 SessionManager / TabContentView).
+    var canOpenSurface: ((BrowserSurfaceSpec, HostId?) -> Bool)?
     var onOpenSurface: ((BrowserSurfaceSpec, BrowserPlacement) -> Bool)?
+    var onRetargetSurface: ((BrowserSurfaceSpec, HostId) -> Void)?
     var onCloseSurface: ((String) -> Void)?
     var onFocusSurface: ((String) -> Void)?
     var onSurfaceUpdated: ((BrowserSurfaceSpec) -> Void)?
@@ -102,6 +104,11 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
                 spec.url = url
             }
         }
+        controller.onAddressBarVisibilityChanged = { [weak self] hidden in
+            self?.updateSpec(id: surfaceID) { spec in
+                spec.hideAddressBar = hidden
+            }
+        }
         controller.onFocusRequested = { [weak self] in
             self?.noteFocused(surfaceID)
             self?.onFocusSurface?(surfaceID)
@@ -118,6 +125,28 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         mutate(&spec)
         specs[id] = spec
         onSurfaceUpdated?(spec)
+    }
+
+    /// Reconciles an already-tracked browser surface's visibility from an external layout update
+    /// without firing `onSurfaceUpdated` (avoiding echo layout saves). Only mutates when the
+    /// registered spec belongs to the same host.
+    func reconcileSpecFromLayout(_ spec: BrowserSurfaceSpec) {
+        guard var existing = specs[spec.id], existing.effectiveHost == spec.effectiveHost else {
+            return
+        }
+        existing.hideAddressBar = spec.hideAddressBar
+        specs[spec.id] = existing
+        if let ctrl = controllers[spec.id], !ctrl.isClosed {
+            ctrl.setAddressBarHidden(spec.hideAddressBar, notify: false)
+        }
+    }
+
+    func reconcileHiddenTabsFromLayout(_ tabs: [TabLayout]) {
+        for tab in tabs {
+            for spec in tab.allBrowsers {
+                reconcileSpecFromLayout(spec)
+            }
+        }
     }
 
     func closeSurface(id: String) {
@@ -282,13 +311,21 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             let float = jsonBool(payload["float"]) ?? false
             let minimized = jsonBool(payload["minimized"]) ?? false
             let background = jsonBool(payload["background"]) ?? false
+            let hideAddressBar = jsonBool(payload["hide_address_bar"]) ?? specs[id]?.hideAddressBar ?? false
             let frame: [Double]? = {
                 if case .fraction(let r) = FloatPlace(json: payload["place"]) {
                     return [Double(r.minX), Double(r.minY), Double(r.width), Double(r.height)]
                 }
                 return nil
             }()
-            let spec = BrowserSurfaceSpec(id: id, url: validURL, title: nil, host: host, pane: pane)
+            let spec = BrowserSurfaceSpec(
+                id: id,
+                url: validURL,
+                title: nil,
+                host: host,
+                pane: pane,
+                hideAddressBar: hideAddressBar
+            )
             let placement = BrowserPlacement(
                 split: split,
                 float: float || frame != nil || minimized,
@@ -366,6 +403,13 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         let tabFlag = jsonBool(params["tab"]) ?? false
         let backgroundFlag = jsonBool(params["background"]) ?? false
         let reuseFlag = jsonBool(params["reuse"]) ?? false
+        let requestedHideAddressBar = jsonBool(params["hide_address_bar"])
+        if params["hide_address_bar"] != nil
+            && !(params["hide_address_bar"] is NSNull)
+            && requestedHideAddressBar == nil {
+            reply(nil, "hide_address_bar must be a boolean")
+            return
+        }
 
         var frame: [Double]? = nil
         if let rawFrame = params["frame"] as? [Any] {
@@ -436,6 +480,9 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             if existingSpec.url != validURL {
                 existingCtrl.load(logicalURL: validURL, host: existingSpec.effectiveHost)
             }
+            if let requestedHideAddressBar {
+                existingCtrl.setAddressBarHidden(requestedHideAddressBar)
+            }
             if isSurfaceMinimized?(explicitID) == true {
                 setSurfaceMinimized?(explicitID, false)
             }
@@ -455,6 +502,9 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
                 preferredPane: preferredPaneKey,
                 sourceHost: sourceHost
             ) {
+                if let requestedHideAddressBar, let matchSpec = specs[matchID] {
+                    ensureController(for: matchSpec).setAddressBarHidden(requestedHideAddressBar)
+                }
                 if isSurfaceMinimized?(matchID) == true {
                     setSurfaceMinimized?(matchID, false)
                 }
@@ -473,7 +523,8 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             url: validURL,
             title: nil,
             host: resolvedHost,
-            pane: paneID
+            pane: paneID,
+            hideAddressBar: requestedHideAddressBar ?? false
         )
         let placement = BrowserPlacement(
             split: splitDir,
@@ -484,15 +535,27 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             background: backgroundFlag,
             reuse: reuseFlag
         )
-        openOrReuseSurface(spec: spec, placement: placement)
+        guard openOrReuseSurface(spec: spec, placement: placement) else {
+            reply(nil, "browser surface '\(finalID)' is already open on another host")
+            return
+        }
         reply(surfaceInfoJSON(id: finalID), nil)
     }
 
-    private func openOrReuseSurface(spec: BrowserSurfaceSpec, placement: BrowserPlacement) {
+    @discardableResult
+    private func openOrReuseSurface(spec: BrowserSurfaceSpec, placement: BrowserPlacement) -> Bool {
+        let previousHost = specs[spec.id]?.effectiveHost
+        if canOpenSurface?(spec, previousHost) == false {
+            return false
+        }
         let ctrl = ensureController(for: spec)
         let hadLoadedBefore = ctrl.hasInitiatedLoad
+        ctrl.setAddressBarHidden(spec.hideAddressBar, notify: false)
         specs[spec.id] = spec
         placements[spec.id] = placement
+        if let previousHost, previousHost != spec.effectiveHost {
+            onRetargetSurface?(spec, previousHost)
+        }
         _ = onOpenSurface?(spec, placement)
         if !placement.background {
             lastFocusedID = spec.id
@@ -500,19 +563,27 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         if !ctrl.hasInitiatedLoad || (hadLoadedBefore && (ctrl.logicalURLString != spec.url || ctrl.host != spec.effectiveHost)) {
             ctrl.load(logicalURL: spec.url, host: spec.effectiveHost)
         }
+        return true
     }
 
     @discardableResult
-    func openPreview(url rawURL: String, host: HostId, pane: UInt64?, placement: BrowserPlacement) -> BrowserSurfaceSpec? {
+    func openPreview(
+        url rawURL: String,
+        host: HostId,
+        pane: UInt64?,
+        placement: BrowserPlacement,
+        hideAddressBar: Bool = false
+    ) -> BrowserSurfaceSpec? {
         guard let validURL = BrowserURLPolicy.validateWebURLString(rawURL) else { return nil }
         let spec = BrowserSurfaceSpec(
             id: allocateAutoID(),
             url: validURL,
             title: nil,
             host: host == localHost ? nil : host,
-            pane: pane
+            pane: pane,
+            hideAddressBar: hideAddressBar
         )
-        openOrReuseSurface(spec: spec, placement: placement)
+        guard openOrReuseSurface(spec: spec, placement: placement) else { return nil }
         return spec
     }
 
@@ -912,6 +983,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         let ctrl = controllers[id]
         let placement = placements[id] ?? BrowserPlacement()
         let minimized = isSurfaceMinimized?(id) ?? placement.minimized
+        let hideAddressBar = ctrl?.isAddressBarHidden ?? spec.hideAddressBar
         let logicalURL = ctrl?.logicalURLString ?? spec.url
         let title = (ctrl?.currentTitle).flatMap { $0.isEmpty ? nil : $0 } ?? spec.title ?? ""
         let loadedURL = ctrl?.webView?.url?.absoluteString ?? logicalURL
@@ -924,6 +996,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             "host": spec.effectiveHost,
             "mode": placement.modeLabel,
             "minimized": minimized,
+            "hide_address_bar": hideAddressBar,
         ]
         if let pane = spec.pane {
             out["pane"] = NSNumber(value: pane)

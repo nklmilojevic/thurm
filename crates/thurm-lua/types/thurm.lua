@@ -326,6 +326,7 @@
 ---@field pane integer? Paired terminal/agent pane ID.
 ---@field mode "split"|"float"|"tab"
 ---@field minimized boolean
+---@field hide_address_bar boolean
 ---@field forward table? Active port-forward lease info when tunneled.
 
 ---@class thurm.BrowserOpenOptions
@@ -338,6 +339,7 @@
 ---@field tab boolean? Open in a new tab.
 ---@field background boolean? Leave focus where it is.
 ---@field reuse boolean? Reuse an existing matching browser surface.
+---@field hide_address_bar boolean? Hide the browser address bar and toolbar chrome.
 ---@field host string?
 
 ---@class thurm.BrowserTargetOptions

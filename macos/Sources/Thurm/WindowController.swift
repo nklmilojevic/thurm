@@ -1862,6 +1862,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         ctrl.setPickElementMode(!ctrl.isPickingElement)
     }
 
+    @objc func toggleBrowserAddressBar(_ sender: Any?) {
+        guard let ctrl = pickTargetBrowser else { return }
+        ctrl.setAddressBarHidden(!ctrl.isAddressBarHidden)
+    }
+
     @objc func toggleAgentWall(_ sender: Any?) {
         SessionManager.shared.toggleAgentWall(in: self)
     }
@@ -2181,6 +2186,10 @@ extension TerminalWindowController: NSMenuItemValidation {
         case #selector(pickBrowserElement(_:)):
             let ctrl = pickTargetBrowser
             menuItem.title = (ctrl?.isPickingElement == true) ? "Stop Picking Element" : "Pick Browser Element"
+            return !isQuick && ctrl != nil
+        case #selector(toggleBrowserAddressBar(_:)):
+            let ctrl = pickTargetBrowser
+            menuItem.title = (ctrl?.isAddressBarHidden == true) ? "Show Browser Address Bar" : "Hide Browser Address Bar"
             return !isQuick && ctrl != nil
         default:
             return true
