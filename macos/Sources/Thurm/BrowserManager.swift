@@ -125,6 +125,18 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         onSurfaceUpdated?(spec)
     }
 
+    /// Reconciles an already-tracked browser surface's visibility from an external layout update
+    /// without firing `onSurfaceUpdated` (avoiding echo layout saves).
+    func reconcileSpecFromLayout(_ spec: BrowserSurfaceSpec) {
+        if var existing = specs[spec.id] {
+            existing.hideAddressBar = spec.hideAddressBar
+            specs[spec.id] = existing
+        }
+        if let ctrl = controllers[spec.id], !ctrl.isClosed {
+            ctrl.setAddressBarHidden(spec.hideAddressBar, notify: false)
+        }
+    }
+
     func closeSurface(id: String) {
         let ctrl = controllers.removeValue(forKey: id)
         specs.removeValue(forKey: id)
@@ -287,7 +299,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             let float = jsonBool(payload["float"]) ?? false
             let minimized = jsonBool(payload["minimized"]) ?? false
             let background = jsonBool(payload["background"]) ?? false
-            let hideAddressBar = jsonBool(payload["hide_address_bar"]) ?? false
+            let hideAddressBar = jsonBool(payload["hide_address_bar"]) ?? specs[id]?.hideAddressBar ?? false
             let frame: [Double]? = {
                 if case .fraction(let r) = FloatPlace(json: payload["place"]) {
                     return [Double(r.minX), Double(r.minY), Double(r.width), Double(r.height)]

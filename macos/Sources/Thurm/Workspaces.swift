@@ -195,6 +195,27 @@ final class Workspace {
         syncingHiddenTabs = false
     }
 
+    /// Updates `spec` in any parked tab (`cachedTabs` and `hiddenTabs`) without invalidating `cachedTabs`.
+    @discardableResult
+    func updateParkedBrowserSpec(_ spec: BrowserSurfaceSpec) -> Bool {
+        var updated = false
+        syncingHiddenTabs = true
+        defer { syncingHiddenTabs = false }
+        if let cached = cachedTabs {
+            for i in cached.indices where cached[i].content.containsBrowser(spec.id) {
+                cached[i].content.updateBrowserSpec(spec)
+                if hiddenTabs.indices.contains(i) {
+                    hiddenTabs[i] = cached[i].tabLayout()
+                }
+                updated = true
+            }
+        }
+        for i in hiddenTabs.indices where hiddenTabs[i].updateBrowserSpec(spec) {
+            updated = true
+        }
+        return updated
+    }
+
     /// Removes any single-pane tab holding only `pane`, preserving `cachedTabs` for remaining tabs.
     func removeSinglePaneTab(_ pane: PaneKey) -> Bool {
         let before = hiddenTabs.count

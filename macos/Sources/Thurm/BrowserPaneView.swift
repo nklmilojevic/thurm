@@ -521,16 +521,24 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
 
     var addressFieldDisplayStringForTesting: String { addressField.stringValue }
     var addressFieldLineBreakModeForTesting: NSLineBreakMode { addressField.lineBreakMode }
+    var isAddressFieldEditorFirstResponderForTesting: Bool {
+        guard isViewLoaded, let editor = addressField.currentEditor() else { return false }
+        return view.window?.firstResponder === editor
+    }
+    var addressFieldSelectedRangeForTesting: NSRange? {
+        guard isViewLoaded, let editor = addressField.currentEditor() else { return nil }
+        return editor.selectedRange
+    }
     var isToolbarHiddenForTesting: Bool { toolbarView.isHidden }
     var toolbarHeightForTesting: CGFloat { toolbarView.frame.height }
     var webViewFrameForTesting: NSRect { webView.frame }
+    var isConsolePopoverShownForTesting: Bool { telemetryPopover?.isShown == true }
 
     func setAddressBarHidden(_ hidden: Bool, notify: Bool = true) {
-        guard !isClosed else { return }
-        let changed = isAddressBarHidden != hidden
+        guard !isClosed, isAddressBarHidden != hidden else { return }
         isAddressBarHidden = hidden
         syncAddressBarVisibility()
-        if changed && notify {
+        if notify {
             onAddressBarVisibilityChanged?(hidden)
         }
     }

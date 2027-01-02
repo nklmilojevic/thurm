@@ -753,12 +753,30 @@ final class BrowserWebViewTests: XCTestCase {
         XCTAssertEqual(ctrl.webViewFrameForTesting.height, 600, accuracy: 0.5)
         XCTAssertEqual(visibilityEvents, [false, true])
 
-        // Explicitly focusing the address bar reveals it so the user can edit the URL.
+        // Opening the console popover while hidden and sending a no-op hide request keeps the popover open.
+        let win = try XCTUnwrap(ctrl.view.window)
+        win.orderFront(nil)
+        defer { win.orderOut(nil) }
+        ctrl.toggleConsolePopover()
+        XCTAssertTrue(ctrl.isConsolePopoverShownForTesting)
+        ctrl.setAddressBarHidden(true)
+        XCTAssertTrue(ctrl.isConsolePopoverShownForTesting)
+        XCTAssertEqual(visibilityEvents, [false, true])
+        ctrl.toggleConsolePopover()
+        XCTAssertTrue(pumpRunLoop(timeout: 2) { !ctrl.isConsolePopoverShownForTesting })
+
+        // Explicitly focusing the address bar reveals it and selects the full URL in the active field editor.
         ctrl.focusAddressBar()
         ctrl.view.layoutSubtreeIfNeeded()
         XCTAssertFalse(ctrl.isAddressBarHidden)
         XCTAssertFalse(ctrl.isToolbarHiddenForTesting)
-        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "http://127.0.0.1:47821/view/benchmarks")
+        let expectedURL = "http://127.0.0.1:47821/view/benchmarks"
+        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, expectedURL)
+        XCTAssertTrue(ctrl.isAddressFieldEditorFirstResponderForTesting)
+        XCTAssertEqual(
+            ctrl.addressFieldSelectedRangeForTesting,
+            NSRange(location: 0, length: expectedURL.utf16.count)
+        )
         XCTAssertEqual(visibilityEvents, [false, true, false])
     }
 }

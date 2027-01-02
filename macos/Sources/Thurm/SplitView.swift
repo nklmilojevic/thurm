@@ -1619,6 +1619,18 @@ final class TabContentView: NSView {
             }
             window?.invalidateCursorRects(for: self)
         }
+        let allIncomingBrowsers = newRoot.browsers + newFloating.compactMap(\.browserSpec)
+        var syncedBrowserChrome = false
+        for spec in allIncomingBrowsers {
+            let prevHidden = browserControllers[spec.id]?.isAddressBarHidden
+            BrowserManager.shared.reconcileSpecFromLayout(spec)
+            if let ctrl = browserControllers[spec.id], prevHidden != ctrl.isAddressBarHidden {
+                syncedBrowserChrome = true
+            }
+        }
+        if syncedBrowserChrome {
+            refreshHeaders()
+        }
         let targetFocus = tab.focusedSurface
         if containsSurface(targetFocus), focusedSurface != targetFocus {
             setFocusedSurface(targetFocus)

@@ -640,6 +640,10 @@ final class PaneHeader: NSView {
         icon
     }
 
+    var isStatusLabelHiddenForTesting: Bool {
+        statusLabel.isHidden
+    }
+
     func setHeaderHoveringForTesting(_ hovering: Bool) {
         setHeaderHovered(hovering)
     }
@@ -658,6 +662,7 @@ final class PaneHeader: NSView {
             let text: String
             let summary: String?
             iconKind = nil
+            var suppressVisualStatus = false
             switch surface {
             case .pluginBlock(let key):
                 let spec = content?.blockControllers[key]?.spec
@@ -680,25 +685,18 @@ final class PaneHeader: NSView {
                 if icon.image == nil || icon.image?.name() != "globe" {
                     icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
                 }
-                summary = (hideAddressBar || logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
+                summary = (logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
+                suppressVisualStatus = hideAddressBar
             case .pane:
                 text = ""
                 summary = nil
             }
             if title.stringValue != text { title.stringValue = text }
             if statusLabel.stringValue != (summary ?? "") { statusLabel.stringValue = summary ?? "" }
-            let hideStatus = summary == nil
+            let hideStatus = summary == nil || suppressVisualStatus
             if statusLabel.isHidden != hideStatus { statusLabel.isHidden = hideStatus }
             setAccessibilityValue(summary)
-            var tipParts = [text, summary].compactMap { $0 }
-            if case .browser(let id) = surface, summary == nil {
-                let ctrl = BrowserManager.shared.controllers[id]
-                let spec = BrowserManager.shared.specs[id]
-                let logicalURL = ctrl?.logicalURLString ?? spec?.url ?? ""
-                if !logicalURL.isEmpty && logicalURL != text {
-                    tipParts.append(logicalURL)
-                }
-            }
+            let tipParts = [text, summary].compactMap { $0 }
             toolTip = tipParts.joined(separator: "\n")
             appendDragTooltip(floats: floats)
 

@@ -892,6 +892,15 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertEqual(jsonBool((implicitHide.result as? [String: Any])?["hide_address_bar"]), true)
         XCTAssertEqual(mgr.specs["panel-1"]?.hideAddressBar, true)
         XCTAssertEqual(mgr.controllers["panel-1"]?.isAddressBarHidden, true)
+
+        // Legacy UiCommand::BrowserOpen without hide_address_bar preserves existing hidden state on reuse.
+        mgr.handleUiCommand(
+            "BrowserOpen",
+            payload: ["id": "panel-1", "url": "http://localhost:47821/view/benchmarks"],
+            sourceHost: localHost
+        )
+        XCTAssertEqual(mgr.specs["panel-1"]?.hideAddressBar, true)
+        XCTAssertEqual(mgr.controllers["panel-1"]?.isAddressBarHidden, true)
     }
 }
 

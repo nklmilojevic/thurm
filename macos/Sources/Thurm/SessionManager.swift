@@ -1850,9 +1850,7 @@ final class SessionManager: NSObject, CoreDelegate {
             self?.focusBrowserSurface(id)
         }
         bm.onSurfaceUpdated = { [weak self] spec in
-            self?.tab(forBrowser: spec.id)?.content.updateBrowserSpec(spec)
-            self?.refreshSidebars()
-            self?.scheduleLayoutSave()
+            self?.updateBrowserSpecInUI(spec)
         }
         bm.isSurfaceMinimized = { [weak self] id in
             self?.tab(forBrowser: id)?.content.isMinimizedSurface(.browser(id)) ?? false
@@ -1882,6 +1880,17 @@ final class SessionManager: NSObject, CoreDelegate {
                 }
                 .map { (key: $0.key, title: $0.displayTitle, isAgent: $0.agent != nil) }
         }
+    }
+
+    func updateBrowserSpecInUI(_ spec: BrowserSurfaceSpec) {
+        if let liveTab = tab(forBrowser: spec.id) {
+            liveTab.content.updateBrowserSpec(spec)
+        }
+        for ws in workspaces where !isShown(ws) {
+            _ = ws.updateParkedBrowserSpec(spec)
+        }
+        refreshSidebars()
+        scheduleLayoutSave()
     }
 
     @discardableResult

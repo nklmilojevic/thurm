@@ -1213,6 +1213,17 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             return a ?? b
         }
     }
+
+    func updatingBrowser(_ spec: BrowserSurfaceSpec) -> LayoutNode {
+        switch self {
+        case .pane, .pluginBlock:
+            return self
+        case .browser(let existing):
+            return existing.id == spec.id ? .browser(spec) : self
+        case .split(let dir, let ratio, let first, let second):
+            return .split(dir: dir, ratio: ratio, first: first.updatingBrowser(spec), second: second.updatingBrowser(spec))
+        }
+    }
 }
 
 /// `thurm_proto::FloatingBrowser`: a browser preview surface floating above `root`.
@@ -1510,6 +1521,41 @@ struct TabLayout: Codable, Equatable, Sendable {
     /// All browser surfaces in this tab (`root`, then `floatingBrowsers`).
     var allBrowsers: [BrowserSurfaceSpec] {
         root.browsers + (floatingBrowsers ?? []).map(\.spec)
+    }
+
+    mutating func updateBrowserSpec(_ spec: BrowserSurfaceSpec) -> Bool {
+        var changed = false
+        let updatedRoot = root.updatingBrowser(spec)
+        if updatedRoot != root {
+            root = updatedRoot
+            changed = true
+        }
+        if var floating = floatingBrowsers {
+            var floatingChanged = false
+            for i in floating.indices where floating[i].id == spec.id {
+                let next = FloatingBrowser(
+                    id: spec.id,
+                    url: spec.url,
+                    title: spec.title,
+                    host: spec.host,
+                    pane: spec.pane,
+                    hideAddressBar: spec.hideAddressBar,
+                    frame: floating[i].frame,
+                    zoomed: floating[i].zoomed,
+                    minimized: floating[i].minimized,
+                    chip: floating[i].chip
+                )
+                if floating[i] != next {
+                    floating[i] = next
+                    floatingChanged = true
+                }
+            }
+            if floatingChanged {
+                floatingBrowsers = floating
+                changed = true
+            }
+        }
+        return changed
     }
 
     /// All browser surface IDs in this tab.

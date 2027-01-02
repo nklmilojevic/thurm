@@ -660,14 +660,227 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         let focusedHiddenItems = SessionManager.browserPaletteItems(in: content)
         XCTAssertTrue(focusedHiddenItems.contains { $0.title == "Browser: Show Address Bar" })
 
-        // PaneHeader hides the URL subtitle when hideAddressBar is true, keeping URL in toolTip.
+        // PaneHeader hides the visual URL subtitle when hideAddressBar is true, keeping URL in accessibilityValue and toolTip.
         let header = PaneHeader(surface: .browser("browser-b"))
         header.update(focused: true)
-        XCTAssertNil(header.accessibilityValue())
+        XCTAssertTrue(header.isStatusLabelHiddenForTesting)
+        XCTAssertEqual(header.accessibilityValue() as? String, "http://localhost:8080/")
         XCTAssertEqual(header.toolTip?.contains("http://localhost:8080/"), true)
 
         wc.toggleBrowserAddressBar(nil)
         header.update(focused: true)
+        XCTAssertFalse(header.isStatusLabelHiddenForTesting)
         XCTAssertEqual(header.accessibilityValue() as? String, "http://localhost:8080/")
+    }
+
+    func testPaletteToggleAddressBarDoesNotUnminimizeFloatingBrowserOrClearZoom() throws {
+        try requireMetal()
+
+        let floatSpec = BrowserSurfaceSpec(id: "min-browser", url: "http://localhost:5173/", title: "Preview")
+        let floating = FloatingBrowser(
+            id: floatSpec.id,
+            url: floatSpec.url,
+            title: floatSpec.title,
+            frame: [0.2, 0.2, 0.4, 0.4],
+            minimized: true
+        )
+        let root: SplitNode = .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane(1)), second: .leaf(pane(2)))
+        let content = TabContentView(
+            root: root,
+            focused: pane(1),
+            zoomed: pane(1),
+            floatingBrowsers: [floating]
+        )
+        defer { content.detachAll() }
+
+        let items = SessionManager.browserPaletteItems(in: content)
+        let toggleItem = try XCTUnwrap(items.first { $0.title == "Browser: Hide Address Bar" })
+        toggleItem.action()
+
+        XCTAssertEqual(content.browserControllers["min-browser"]?.isAddressBarHidden, true)
+        XCTAssertTrue(content.isMinimizedSurface(.browser("min-browser")))
+        XCTAssertEqual(content.zoomedSurface, .pane(pane(1)))
+        XCTAssertEqual(content.focusedSurface, .pane(pane(1)))
+    }
+
+    func testApplyLayoutReconcilesRetainedBrowserAddressBarVisibilityWithoutEchoSave() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let savedUpdated = mgr.onSurfaceUpdated
+        defer { mgr.onSurfaceUpdated = savedUpdated }
+        var echoSaves = 0
+        mgr.onSurfaceUpdated = { _ in echoSaves += 1 }
+
+        let tiled = BrowserSurfaceSpec(id: "sync-tiled", url: "http://localhost:5173/", title: "Tiled")
+        let floatSpec = BrowserSurfaceSpec(id: "sync-float", url: "http://localhost:8080/", title: "Float")
+        let floating = FloatingBrowser(
+            id: floatSpec.id,
+            url: floatSpec.url,
+            title: floatSpec.title,
+            frame: [0.15, 0.15, 0.4, 0.4]
+        )
+        let content = TabContentView(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane(1)), second: .browser(tiled)),
+            focused: pane(1),
+            zoomed: nil,
+            floatingBrowsers: [floating]
+        )
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = content
+        content.frame = NSRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutSubtreeIfNeeded()
+        defer {
+            content.detachAll()
+            win.close()
+        }
+
+        let retainedTiled = try XCTUnwrap(content.browserControllers["sync-tiled"])
+        let retainedFloat = try XCTUnwrap(content.browserControllers["sync-float"])
+        XCTAssertFalse(retainedTiled.isAddressBarHidden)
+        XCTAssertFalse(retainedFloat.isAddressBarHidden)
+        echoSaves = 0
+
+        // External layout flips both tiled and floating browsers to hide_address_bar = true.
+        var hiddenTiled = tiled
+        hiddenTiled.hideAddressBar = true
+        var hiddenFloating = floating
+        hiddenFloating.hideAddressBar = true
+        let hiddenLayout = TabLayout(
+            title: nil,
+            root: .split(dir: .right, ratio: 0.5, first: .pane(pane(1)), second: .browser(hiddenTiled)),
+            focused: 1,
+            zoomed: nil,
+            floatingBrowsers: [hiddenFloating]
+        )
+        content.applyLayout(hiddenLayout)
+        content.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(content.browserControllers["sync-tiled"] === retainedTiled)
+        XCTAssertTrue(content.browserControllers["sync-float"] === retainedFloat)
+        XCTAssertEqual(echoSaves, 0)
+        XCTAssertTrue(retainedTiled.isAddressBarHidden)
+        XCTAssertTrue(retainedTiled.isToolbarHiddenForTesting)
+        XCTAssertTrue(retainedFloat.isAddressBarHidden)
+        XCTAssertTrue(retainedFloat.isToolbarHiddenForTesting)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "sync-tiled")["hide_address_bar"]), true)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "sync-float")["hide_address_bar"]), true)
+
+        // External layout flips both back to hide_address_bar = false.
+        let shownLayout = TabLayout(
+            title: nil,
+            root: .split(dir: .right, ratio: 0.5, first: .pane(pane(1)), second: .browser(tiled)),
+            focused: 1,
+            zoomed: nil,
+            floatingBrowsers: [floating]
+        )
+        content.applyLayout(shownLayout)
+        content.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(echoSaves, 0)
+        XCTAssertFalse(retainedTiled.isAddressBarHidden)
+        XCTAssertFalse(retainedTiled.isToolbarHiddenForTesting)
+        XCTAssertFalse(retainedFloat.isAddressBarHidden)
+        XCTAssertFalse(retainedFloat.isToolbarHiddenForTesting)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "sync-tiled")["hide_address_bar"]), false)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "sync-float")["hide_address_bar"]), false)
+    }
+
+    func testParkedWorkspacePersistsBackgroundBrowserVisibilityChanges() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let sm = SessionManager.shared
+        let savedWorkspaces = sm.workspaces
+        let savedOnSurfaceUpdated = mgr.onSurfaceUpdated
+        let savedOnOpen = mgr.onOpenSurface
+        defer {
+            sm.workspaces = savedWorkspaces
+            mgr.onSurfaceUpdated = savedOnSurfaceUpdated
+            mgr.onOpenSurface = savedOnOpen
+            mgr.resetAllForTesting()
+        }
+
+        mgr.onSurfaceUpdated = { spec in
+            sm.updateBrowserSpecInUI(spec)
+        }
+        mgr.onOpenSurface = { _, _ in true }
+
+        let tiledSpec = BrowserSurfaceSpec(id: "parked-tiled", url: "http://localhost:5173/tiled", title: "Tiled")
+        let floatSpec = BrowserSurfaceSpec(id: "parked-float", url: "http://localhost:5173/float", title: "Float")
+        let floating = FloatingBrowser(
+            id: floatSpec.id,
+            url: floatSpec.url,
+            title: floatSpec.title,
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let content = TabContentView(
+            root: .browser(tiledSpec),
+            focused: pane(0),
+            zoomed: nil,
+            floatingBrowsers: [floating],
+            focusedBrowser: tiledSpec.id
+        )
+        let parkedTab = TabItem(content: content)
+        let ws = Workspace(id: 950, name: "Parked")
+        sm.workspaces = [ws]
+        ws.parkTabs([parkedTab], selected: 0)
+        XCTAssertNotNil(ws.cachedTabs)
+
+        func call(_ req: [String: Any]) -> (result: Any?, error: String?) {
+            var out: (Any?, String?) = (nil, "not called")
+            mgr.handleExtRequest(req, sourceHost: localHost) { res, err in
+                out = (res, err)
+            }
+            return out
+        }
+
+        // Background reuse with explicit hide_address_bar = true on both tiled and floating parked browsers.
+        let tiledRes = call([
+            "kind": "browser_open",
+            "id": tiledSpec.id,
+            "url": tiledSpec.url,
+            "reuse": true,
+            "background": true,
+            "hide_address_bar": true,
+        ])
+        XCTAssertNil(tiledRes.error)
+        let floatRes = call([
+            "kind": "browser_open",
+            "id": floatSpec.id,
+            "url": floatSpec.url,
+            "reuse": true,
+            "background": true,
+            "hide_address_bar": true,
+        ])
+        XCTAssertNil(floatRes.error)
+
+        // Cache remains warm and serialized workspace layout reflects hide_address_bar = true for both.
+        XCTAssertNotNil(ws.cachedTabs)
+        let savedWS = try XCTUnwrap(sm.workspaceLayouts().first { $0.id == 950 })
+        let savedTab = try XCTUnwrap(savedWS.tabs.first)
+        XCTAssertEqual(savedTab.root.browsers.first?.hideAddressBar, true)
+        XCTAssertEqual(savedTab.floatingBrowsers?.first?.hideAddressBar, true)
+
+        // Background reuse toggling tiled back to false persists without invalidating cache.
+        let showRes = call([
+            "kind": "browser_open",
+            "id": tiledSpec.id,
+            "url": tiledSpec.url,
+            "reuse": true,
+            "background": true,
+            "hide_address_bar": false,
+        ])
+        XCTAssertNil(showRes.error)
+        XCTAssertNotNil(ws.cachedTabs)
+        let savedWS2 = try XCTUnwrap(sm.workspaceLayouts().first { $0.id == 950 })
+        XCTAssertEqual(savedWS2.tabs.first?.root.browsers.first?.hideAddressBar, false)
+        XCTAssertEqual(savedWS2.tabs.first?.floatingBrowsers?.first?.hideAddressBar, true)
     }
 }
