@@ -1353,15 +1353,19 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         let mgr = BrowserManager.shared
         let sm = SessionManager.shared
         let savedWorkspaces = sm.workspaces
-        let savedHooks = (mgr.onOpenSurface, mgr.onRetargetSurface, mgr.onSurfaceUpdated)
+        let savedHooks = (mgr.canOpenSurface, mgr.onOpenSurface, mgr.onRetargetSurface, mgr.onSurfaceUpdated)
         defer {
             sm.workspaces = savedWorkspaces
-            mgr.onOpenSurface = savedHooks.0
-            mgr.onRetargetSurface = savedHooks.1
-            mgr.onSurfaceUpdated = savedHooks.2
+            mgr.canOpenSurface = savedHooks.0
+            mgr.onOpenSurface = savedHooks.1
+            mgr.onRetargetSurface = savedHooks.2
+            mgr.onSurfaceUpdated = savedHooks.3
             mgr.resetAllForTesting()
         }
 
+        mgr.canOpenSurface = { spec, previousHost in
+            sm.canOpenBrowserSurface(spec, replacingHost: previousHost)
+        }
         mgr.onOpenSurface = { spec, placement in
             sm.openBrowserSurface(spec, placement: placement)
         }
@@ -1415,18 +1419,28 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
             wc.window?.close()
         }
 
-        // Legacy local BrowserOpen reopens the registered parked local preview.
+        let mountedCtrl = try XCTUnwrap(liveTab.content.browserControllers["dup-id"])
+        let urlBefore = mountedCtrl.logicalURLString
+        let hostBefore = mountedCtrl.host
+        let hiddenBefore = mountedCtrl.isAddressBarHidden
+
+        // Legacy local BrowserOpen reopens the registered parked local preview with a new URL and visibility.
         mgr.handleUiCommand(
             "BrowserOpen",
             payload: [
                 "id": "dup-id",
                 "url": "http://localhost:3000/parked-local-next",
+                "hide_address_bar": false,
                 "background": true,
             ],
             sourceHost: localHost
         )
 
-        // The live tab must retain its original remote browser metadata and contain only one leaf with "dup-id".
+        // Both the live mounted controller and the saved live tab must remain completely unchanged.
+        XCTAssertEqual(mountedCtrl.logicalURLString, urlBefore)
+        XCTAssertEqual(mountedCtrl.host, hostBefore)
+        XCTAssertEqual(mountedCtrl.isAddressBarHidden, hiddenBefore)
+
         let savedLiveTab = liveTab.tabLayout()
         let liveBrowsers = savedLiveTab.allBrowsers
         XCTAssertEqual(liveBrowsers.count, 1)

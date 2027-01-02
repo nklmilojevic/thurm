@@ -19,6 +19,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
     private var pickConfirmController: BrowserPickConfirmPopoverController?
 
     // Layout integration hooks (wired by M4 SessionManager / TabContentView).
+    var canOpenSurface: ((BrowserSurfaceSpec, HostId?) -> Bool)?
     var onOpenSurface: ((BrowserSurfaceSpec, BrowserPlacement) -> Bool)?
     var onRetargetSurface: ((BrowserSurfaceSpec, HostId) -> Void)?
     var onCloseSurface: ((String) -> Void)?
@@ -534,12 +535,19 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             background: backgroundFlag,
             reuse: reuseFlag
         )
-        openOrReuseSurface(spec: spec, placement: placement)
+        guard openOrReuseSurface(spec: spec, placement: placement) else {
+            reply(nil, "browser surface '\(finalID)' is already open on another host")
+            return
+        }
         reply(surfaceInfoJSON(id: finalID), nil)
     }
 
-    private func openOrReuseSurface(spec: BrowserSurfaceSpec, placement: BrowserPlacement) {
+    @discardableResult
+    private func openOrReuseSurface(spec: BrowserSurfaceSpec, placement: BrowserPlacement) -> Bool {
         let previousHost = specs[spec.id]?.effectiveHost
+        if canOpenSurface?(spec, previousHost) == false {
+            return false
+        }
         let ctrl = ensureController(for: spec)
         let hadLoadedBefore = ctrl.hasInitiatedLoad
         ctrl.setAddressBarHidden(spec.hideAddressBar, notify: false)
@@ -555,6 +563,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
         if !ctrl.hasInitiatedLoad || (hadLoadedBefore && (ctrl.logicalURLString != spec.url || ctrl.host != spec.effectiveHost)) {
             ctrl.load(logicalURL: spec.url, host: spec.effectiveHost)
         }
+        return true
     }
 
     @discardableResult
@@ -574,7 +583,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
             pane: pane,
             hideAddressBar: hideAddressBar
         )
-        openOrReuseSurface(spec: spec, placement: placement)
+        guard openOrReuseSurface(spec: spec, placement: placement) else { return nil }
         return spec
     }
 

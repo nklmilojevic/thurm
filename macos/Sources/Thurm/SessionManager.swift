@@ -1840,6 +1840,9 @@ final class SessionManager: NSObject, CoreDelegate {
 
     private func wireBrowserManager() {
         let bm = BrowserManager.shared
+        bm.canOpenSurface = { [weak self] spec, previousHost in
+            self?.canOpenBrowserSurface(spec, replacingHost: previousHost) ?? true
+        }
         bm.onOpenSurface = { [weak self] spec, placement in
             self?.openBrowserSurface(spec, placement: placement) ?? false
         }
@@ -1905,6 +1908,17 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         refreshSidebars()
         scheduleLayoutSave()
+    }
+
+    func canOpenBrowserSurface(_ spec: BrowserSurfaceSpec, replacingHost previousHost: HostId?) -> Bool {
+        let allowedHost = previousHost ?? spec.effectiveHost
+        if liveTabs.contains(where: {
+            $0.content.containsBrowser(spec.id, host: spec.effectiveHost)
+                || $0.content.containsBrowser(spec.id, host: allowedHost)
+        }) {
+            return true
+        }
+        return tab(forBrowser: spec.id) == nil
     }
 
     @discardableResult
