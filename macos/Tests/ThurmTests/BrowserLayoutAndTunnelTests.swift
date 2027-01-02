@@ -1346,4 +1346,94 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         XCTAssertEqual(savedFloat.url, "http://localhost:5174/new-f")
         XCTAssertTrue(savedFloat.hideAddressBar)
     }
+
+    func testLegacyReopenOfParkedBrowserDoesNotDuplicateLiveSameIDBrowserOnOtherHost() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let sm = SessionManager.shared
+        let savedWorkspaces = sm.workspaces
+        let savedHooks = (mgr.onOpenSurface, mgr.onRetargetSurface, mgr.onSurfaceUpdated)
+        defer {
+            sm.workspaces = savedWorkspaces
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onRetargetSurface = savedHooks.1
+            mgr.onSurfaceUpdated = savedHooks.2
+            mgr.resetAllForTesting()
+        }
+
+        mgr.onOpenSurface = { spec, placement in
+            sm.openBrowserSurface(spec, placement: placement)
+        }
+        mgr.onRetargetSurface = { spec, previousHost in
+            sm.retargetBrowserSpecInUI(spec, fromHost: previousHost)
+        }
+        mgr.onSurfaceUpdated = { spec in
+            sm.updateBrowserSpecInUI(spec)
+        }
+
+        // Registered local browser parked in a hidden workspace.
+        let parkedLocalSpec = BrowserSurfaceSpec(
+            id: "dup-id",
+            url: "http://localhost:3000/parked-local",
+            title: "Parked Local",
+            host: nil,
+            hideAddressBar: true
+        )
+        let parkedContent = TabContentView(
+            root: .browser(parkedLocalSpec),
+            focused: pane(0),
+            zoomed: nil,
+            focusedBrowser: "dup-id"
+        )
+        let parkedWS = Workspace(id: 980, name: "Parked Local")
+        parkedWS.parkTabs([TabItem(content: parkedContent)], selected: 0)
+        sm.workspaces = [parkedWS]
+
+        // Live selected tab displays a same-ID browser owned by another host ("devbox").
+        let liveRemoteSpec = BrowserSurfaceSpec(
+            id: "dup-id",
+            url: "http://localhost:5173/live-remote",
+            title: "Live Remote",
+            host: "devbox",
+            pane: 9,
+            hideAddressBar: false
+        )
+        let liveTab = TabItem(content: TabContentView(
+            root: .split(
+                axis: .horizontal,
+                ratio: 0.5,
+                first: .leaf(pane(9, host: "devbox")),
+                second: .browser(liveRemoteSpec)
+            ),
+            focused: pane(9, host: "devbox"),
+            zoomed: nil
+        ))
+        let wc = sm.makeController(tabs: [liveTab], selectedIndex: 0, frame: nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.window?.close()
+        }
+
+        // Legacy local BrowserOpen reopens the registered parked local preview.
+        mgr.handleUiCommand(
+            "BrowserOpen",
+            payload: [
+                "id": "dup-id",
+                "url": "http://localhost:3000/parked-local-next",
+                "background": true,
+            ],
+            sourceHost: localHost
+        )
+
+        // The live tab must retain its original remote browser metadata and contain only one leaf with "dup-id".
+        let savedLiveTab = liveTab.tabLayout()
+        let liveBrowsers = savedLiveTab.allBrowsers
+        XCTAssertEqual(liveBrowsers.count, 1)
+        XCTAssertEqual(liveBrowsers.first?.id, "dup-id")
+        XCTAssertEqual(liveBrowsers.first?.host, "devbox")
+        XCTAssertEqual(liveBrowsers.first?.url, "http://localhost:5173/live-remote")
+        XCTAssertEqual(liveBrowsers.first?.pane, 9)
+        XCTAssertEqual(liveBrowsers.first?.hideAddressBar, false)
+    }
 }

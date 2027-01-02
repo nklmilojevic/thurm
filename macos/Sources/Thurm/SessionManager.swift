@@ -1917,6 +1917,9 @@ final class SessionManager: NSObject, CoreDelegate {
             scheduleLayoutSave()
             return true
         }
+        if tab(forBrowser: spec.id) != nil {
+            return false
+        }
         let targetPaneKey: PaneKey? = spec.pane.flatMap { pid in
             let preferred = PaneKey(spec.effectiveHost, pid)
             if tab(for: preferred) != nil { return preferred }
