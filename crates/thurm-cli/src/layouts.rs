@@ -254,6 +254,7 @@ mod tests {
             title: None,
             host: None,
             pane: Some(3),
+            hide_address_bar: false,
         };
         let err = export_node(&browser, &infos).unwrap_err();
         assert!(err.contains("browser"), "{err}");

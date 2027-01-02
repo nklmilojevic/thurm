@@ -175,6 +175,7 @@ configuration loads and keeps the defaults.
 | `split_down` | Shell > Split Down |
 | `new_browser` | Shell > New Browser Preview… |
 | `browser_pick_element` | Shell > Pick Browser Element |
+| `browser_toggle_address_bar` | Shell > Hide Browser Address Bar |
 | `copy_pane_id` | Shell > Copy Pane ID |
 | `copy_session_link` | Shell > Copy Session Link |
 | `export_replay` | Shell > Export Session Replay… |

@@ -636,3 +636,79 @@ fn browser_console_network_eval_click_and_wait_exit_124() {
         assert_eq!(srv.finish().len(), 3);
     }
 }
+
+#[test]
+fn browser_open_address_bar_flags() {
+    let env = TestEnv::new("open-address-bar-flags");
+    let listener = UnixListener::bind(&env.socket).unwrap();
+    let srv = TestDaemon::start(listener, |method, params| {
+        assert_eq!(method, "browser.open");
+        let hide = params.get("hide_address_bar").and_then(Value::as_bool);
+        Ok(json!({
+            "id": params.get("id").and_then(Value::as_str).unwrap_or("b-1"),
+            "url": params["url"],
+            "logical_url": params["url"],
+            "mode": "split",
+            "minimized": false,
+            "hide_address_bar": hide.unwrap_or(false),
+        }))
+    });
+
+    // Default omits hide_address_bar from RPC params.
+    let out_default = thurm_cmd(&env)
+        .args(["browser", "open", "http://localhost:5173/a", "--id", "b-def"])
+        .output()
+        .unwrap();
+    assert!(out_default.status.success());
+
+    // --hide-address-bar sends true.
+    let out_hide = thurm_cmd(&env)
+        .args([
+            "--json",
+            "browser",
+            "open",
+            "http://localhost:5173/b",
+            "--id",
+            "b-hide",
+            "--hide-address-bar",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_hide.status.success());
+    let parsed_hide: Value = serde_json::from_slice(&out_hide.stdout).unwrap();
+    assert_eq!(parsed_hide["hide_address_bar"], true);
+
+    // --show-address-bar sends false (for overriding reused surfaces).
+    let out_show = thurm_cmd(&env)
+        .args([
+            "browser",
+            "open",
+            "http://localhost:5173/b",
+            "--id",
+            "b-hide",
+            "--reuse",
+            "--show-address-bar",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_show.status.success());
+
+    // Combining --hide-address-bar and --show-address-bar fails locally before RPC.
+    let out_conflict = thurm_cmd(&env)
+        .args([
+            "browser",
+            "open",
+            "http://localhost:5173/c",
+            "--hide-address-bar",
+            "--show-address-bar",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_conflict.status.success());
+
+    let calls = srv.finish();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].1.get("hide_address_bar").is_none());
+    assert_eq!(calls[1].1["hide_address_bar"], true);
+    assert_eq!(calls[2].1["hide_address_bar"], false);
+}

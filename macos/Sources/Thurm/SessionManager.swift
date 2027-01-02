@@ -2249,7 +2249,7 @@ final class SessionManager: NSObject, CoreDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.frame = NSRect(x: 0, y: 0, width: 320, height: 56)
+        stack.frame = NSRect(x: 0, y: 0, width: 320, height: 80)
 
         let urlField = NSTextField(string: "http://localhost:3000")
         urlField.placeholderString = "http://localhost:3000"
@@ -2261,8 +2261,12 @@ final class SessionManager: NSObject, CoreDelegate {
         placementPopup.translatesAutoresizingMaskIntoConstraints = false
         placementPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
 
+        let hideAddressBarCheck = NSButton(checkboxWithTitle: "Hide address bar", target: nil, action: nil)
+        hideAddressBarCheck.state = .off
+
         stack.addArrangedSubview(urlField)
         stack.addArrangedSubview(placementPopup)
+        stack.addArrangedSubview(hideAddressBarCheck)
         alert.accessoryView = stack
         alert.window.initialFirstResponder = urlField
 
@@ -2281,7 +2285,13 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         let focused = targetController?.focusedPane
         let host = focused?.host ?? targetController?.host ?? localHost
-        BrowserManager.shared.openPreview(url: validURL, host: host, pane: focused?.id, placement: placement)
+        BrowserManager.shared.openPreview(
+            url: validURL,
+            host: host,
+            pane: focused?.id,
+            placement: placement,
+            hideAddressBar: hideAddressBarCheck.state == .on
+        )
     }
 
     /// On screen in the active window's tab counts as read, as for the Dock badge: those

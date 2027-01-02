@@ -1187,6 +1187,13 @@ extension SessionManager {
                 content.focusSurface(.browser(sid))
                 browser.focusAddressBar()
             })
+            items.append(CommandPalette.Item(
+                title: "\(label): \(browser.isAddressBarHidden ? "Show" : "Hide") Address Bar",
+                detail: sid
+            ) {
+                content.focusSurface(.browser(sid))
+                browser.setAddressBarHidden(!browser.isAddressBarHidden)
+            })
             items.append(CommandPalette.Item(title: "\(label): Toggle Console & Network", detail: sid) {
                 content.focusSurface(.browser(sid))
                 browser.toggleConsolePopover()

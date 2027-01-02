@@ -716,6 +716,51 @@ final class BrowserWebViewTests: XCTestCase {
         XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "127.0.0.1:62175")
         XCTAssertEqual(ctrl.addressFieldLineBreakModeForTesting, .byTruncatingTail)
     }
+
+    func testHideAddressBarCollapsesToolbarExpandsWebViewAndFocusRevealsIt() throws {
+        let spec = BrowserSurfaceSpec(
+            id: "chromeless-1",
+            url: "http://127.0.0.1:47821/view/benchmarks",
+            hideAddressBar: true
+        )
+        let ctrl = BrowserPaneController(spec: spec)
+        var visibilityEvents: [Bool] = []
+        ctrl.onAddressBarVisibilityChanged = { visibilityEvents.append($0) }
+        hostInWindow(ctrl, size: NSSize(width: 800, height: 600))
+
+        XCTAssertTrue(ctrl.isAddressBarHidden)
+        XCTAssertTrue(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.toolbarHeightForTesting, 0, accuracy: 0.5)
+        XCTAssertEqual(ctrl.webViewFrameForTesting.height, 600, accuracy: 0.5)
+        XCTAssertTrue(visibilityEvents.isEmpty)
+
+        ctrl.setAddressBarHidden(false)
+        ctrl.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(ctrl.isAddressBarHidden)
+        XCTAssertFalse(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.toolbarHeightForTesting, BrowserPaneController.toolbarHeight, accuracy: 0.5)
+        XCTAssertEqual(
+            ctrl.webViewFrameForTesting.height,
+            600 - BrowserPaneController.toolbarHeight - 1,
+            accuracy: 0.5
+        )
+        XCTAssertEqual(visibilityEvents, [false])
+
+        ctrl.setAddressBarHidden(true)
+        ctrl.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(ctrl.isAddressBarHidden)
+        XCTAssertTrue(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.webViewFrameForTesting.height, 600, accuracy: 0.5)
+        XCTAssertEqual(visibilityEvents, [false, true])
+
+        // Explicitly focusing the address bar reveals it so the user can edit the URL.
+        ctrl.focusAddressBar()
+        ctrl.view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(ctrl.isAddressBarHidden)
+        XCTAssertFalse(ctrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "http://127.0.0.1:47821/view/benchmarks")
+        XCTAssertEqual(visibilityEvents, [false, true, false])
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

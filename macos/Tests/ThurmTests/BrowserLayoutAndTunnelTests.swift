@@ -31,7 +31,8 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
             url: "http://localhost:5173/app",
             title: "Vite App",
             host: "devbox",
-            pane: 42
+            pane: 42,
+            hideAddressBar: true
         )
         let floating = FloatingBrowser(
             id: "float-b1",
@@ -39,6 +40,7 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
             title: "Docs",
             host: nil,
             pane: 7,
+            hideAddressBar: true,
             frame: [0.15, 0.2, 0.5, 0.5],
             zoomed: false,
             minimized: true,
@@ -78,6 +80,15 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         XCTAssertFalse(reencoded.contains("floating_browsers"))
         XCTAssertFalse(reencoded.contains("focused_browser"))
         XCTAssertFalse(reencoded.contains("zoomed_browser"))
+
+        // Legacy browser node without hide_address_bar decodes to false and omits the key when re-encoded.
+        let legacyBrowserJSON = """
+        {"windows":[{"frame":[0,0,800,600],"tabs":[{"root":{"type":"browser","id":"b-old","url":"https://example.com"},"focused":0,"zoomed":null}],"selected_tab":0,"fullscreen":false}]}
+        """
+        let legacyBrowser = try XCTUnwrap(Layout.from(json: legacyBrowserJSON))
+        XCTAssertEqual(legacyBrowser.windows[0].tabs[0].allBrowsers.first?.hideAddressBar, false)
+        let legacyBrowserReencoded = try XCTUnwrap(legacyBrowser.jsonString())
+        XCTAssertFalse(legacyBrowserReencoded.contains("hide_address_bar"))
     }
 
     func testLayoutSanitizeBrowsersStripsUnsafeURLsAndBadIDs() throws {
@@ -596,11 +607,13 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
                 "Browser (browser-a): Reload",
                 "Browser (browser-a): Hard Reload",
                 "Browser (browser-a): Focus Address Bar",
+                "Browser (browser-a): Hide Address Bar",
                 "Browser (browser-a): Toggle Console & Network",
                 "Browser (browser-a): Close Preview",
                 "Browser (browser-b): Reload",
                 "Browser (browser-b): Hard Reload",
                 "Browser (browser-b): Focus Address Bar",
+                "Browser (browser-b): Hide Address Bar",
                 "Browser (browser-b): Toggle Console & Network",
                 "Browser (browser-b): Close Preview",
             ]
@@ -619,15 +632,42 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         wc.pickBrowserElement(nil)
         XCTAssertEqual(content.browserControllers["browser-a"]?.isPickingElement, false)
 
+        let addrBarMenuItem = NSMenuItem(title: "Hide Browser Address Bar", action: #selector(TerminalWindowController.toggleBrowserAddressBar(_:)), keyEquivalent: "")
+        XCTAssertTrue(wc.validateMenuItem(addrBarMenuItem))
+        XCTAssertEqual(addrBarMenuItem.title, "Hide Browser Address Bar")
+
+        wc.toggleBrowserAddressBar(nil)
+        XCTAssertEqual(content.browserControllers["browser-a"]?.isAddressBarHidden, true)
+        XCTAssertEqual(content.browserControllers["browser-b"]?.isAddressBarHidden, false)
+        XCTAssertTrue(wc.validateMenuItem(addrBarMenuItem))
+        XCTAssertEqual(addrBarMenuItem.title, "Show Browser Address Bar")
+        wc.toggleBrowserAddressBar(nil)
+        XCTAssertEqual(content.browserControllers["browser-a"]?.isAddressBarHidden, false)
+
         // When browser-b is focused, both palette and pickTargetBrowser target browser-b exclusively.
         content.focusSurface(.browser("browser-b"))
         let focusedItems = SessionManager.browserPaletteItems(in: content)
-        XCTAssertEqual(focusedItems.count, 5)
+        XCTAssertEqual(focusedItems.count, 6)
         XCTAssertEqual(focusedItems.first?.title, "Browser: Reload")
         XCTAssertEqual(focusedItems.first?.detail, "http://localhost:8080/")
         XCTAssertTrue(wc.pickTargetBrowser?.surfaceID == "browser-b")
         wc.pickBrowserElement(nil)
         XCTAssertEqual(content.browserControllers["browser-b"]?.isPickingElement, true)
         XCTAssertEqual(content.browserControllers["browser-a"]?.isPickingElement, false)
+        wc.toggleBrowserAddressBar(nil)
+        XCTAssertEqual(content.browserControllers["browser-b"]?.isAddressBarHidden, true)
+        XCTAssertEqual(content.browserControllers["browser-a"]?.isAddressBarHidden, false)
+        let focusedHiddenItems = SessionManager.browserPaletteItems(in: content)
+        XCTAssertTrue(focusedHiddenItems.contains { $0.title == "Browser: Show Address Bar" })
+
+        // PaneHeader hides the URL subtitle when hideAddressBar is true, keeping URL in toolTip.
+        let header = PaneHeader(surface: .browser("browser-b"))
+        header.update(focused: true)
+        XCTAssertNil(header.accessibilityValue())
+        XCTAssertEqual(header.toolTip?.contains("http://localhost:8080/"), true)
+
+        wc.toggleBrowserAddressBar(nil)
+        header.update(focused: true)
+        XCTAssertEqual(header.accessibilityValue() as? String, "http://localhost:8080/")
     }
 }

@@ -750,13 +750,49 @@ struct BrowserSurfaceSpec: Codable, Equatable, Hashable, Sendable {
     var title: String?
     var host: HostId?
     var pane: UInt64?
+    var hideAddressBar: Bool
 
-    init(id: String, url: String, title: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case id, url, title, host, pane
+        case hideAddressBar = "hide_address_bar"
+    }
+
+    init(
+        id: String,
+        url: String,
+        title: String? = nil,
+        host: HostId? = nil,
+        pane: UInt64? = nil,
+        hideAddressBar: Bool = false
+    ) {
         self.id = id
         self.url = url
         self.title = title
         self.host = host
         self.pane = pane
+        self.hideAddressBar = hideAddressBar
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        host = try c.decodeIfPresent(HostId.self, forKey: .host)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        hideAddressBar = try c.decodeIfPresent(Bool.self, forKey: .hideAddressBar) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(url, forKey: .url)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(host, forKey: .host)
+        try c.encodeIfPresent(pane, forKey: .pane)
+        if hideAddressBar {
+            try c.encode(true, forKey: .hideAddressBar)
+        }
     }
 
     var effectiveHost: HostId { host ?? localHost }
@@ -1000,6 +1036,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, id, host, dir, ratio, first, second, url, title, pane
+        case hideAddressBar = "hide_address_bar"
         case plugin, kind, icon
     }
 
@@ -1016,7 +1053,15 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             let title = try c.decodeIfPresent(String.self, forKey: .title)
             let host = try c.decodeIfPresent(String.self, forKey: .host)
             let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
-            self = .browser(BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane))
+            let hideAddressBar = try c.decodeIfPresent(Bool.self, forKey: .hideAddressBar) ?? false
+            self = .browser(BrowserSurfaceSpec(
+                id: id,
+                url: url,
+                title: title,
+                host: host,
+                pane: pane,
+                hideAddressBar: hideAddressBar
+            ))
         case "plugin_block":
             let id = try c.decode(String.self, forKey: .id)
             let plugin = try c.decode(String.self, forKey: .plugin)
@@ -1052,6 +1097,9 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encodeIfPresent(spec.title, forKey: .title)
             try c.encodeIfPresent(spec.host, forKey: .host)
             try c.encodeIfPresent(spec.pane, forKey: .pane)
+            if spec.hideAddressBar {
+                try c.encode(true, forKey: .hideAddressBar)
+            }
         case .pluginBlock(let spec):
             try c.encode("plugin_block", forKey: .type)
             try c.encode(spec.id, forKey: .id)
@@ -1174,6 +1222,7 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
     var title: String? = nil
     var host: HostId? = nil
     var pane: UInt64? = nil
+    var hideAddressBar = false
     /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
     var frame: [Double]
     var zoomed = false
@@ -1182,6 +1231,7 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, url, title, host, pane, frame, zoomed, minimized, chip
+        case hideAddressBar = "hide_address_bar"
     }
 
     init(
@@ -1190,6 +1240,7 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
         title: String? = nil,
         host: HostId? = nil,
         pane: UInt64? = nil,
+        hideAddressBar: Bool = false,
         frame: [Double],
         zoomed: Bool = false,
         minimized: Bool = false,
@@ -1200,6 +1251,7 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
         self.title = title
         self.host = host
         self.pane = pane
+        self.hideAddressBar = hideAddressBar
         self.frame = frame
         self.zoomed = zoomed
         self.minimized = minimized
@@ -1213,6 +1265,7 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
         title = try c.decodeIfPresent(String.self, forKey: .title)
         host = try c.decodeIfPresent(String.self, forKey: .host)
         pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        hideAddressBar = try c.decodeIfPresent(Bool.self, forKey: .hideAddressBar) ?? false
         frame = try c.decode([Double].self, forKey: .frame)
         zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
         minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
@@ -1226,6 +1279,7 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
         try c.encodeIfPresent(title, forKey: .title)
         try c.encodeIfPresent(host, forKey: .host)
         try c.encodeIfPresent(pane, forKey: .pane)
+        if hideAddressBar { try c.encode(true, forKey: .hideAddressBar) }
         try c.encode(frame, forKey: .frame)
         if zoomed { try c.encode(true, forKey: .zoomed) }
         if minimized { try c.encode(true, forKey: .minimized) }
@@ -1233,7 +1287,14 @@ struct FloatingBrowser: Codable, Equatable, Sendable {
     }
 
     var spec: BrowserSurfaceSpec {
-        BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane)
+        BrowserSurfaceSpec(
+            id: id,
+            url: url,
+            title: title,
+            host: host,
+            pane: pane,
+            hideAddressBar: hideAddressBar
+        )
     }
 
     var effectiveHost: HostId { host ?? localHost }

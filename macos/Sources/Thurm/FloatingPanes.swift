@@ -136,6 +136,7 @@ struct FloatingCard: Equatable, Sendable {
             title: spec.title,
             host: spec.host,
             pane: spec.pane,
+            hideAddressBar: spec.hideAddressBar,
             frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
             zoomed: zoomed,
             minimized: minimized,

@@ -2006,7 +2006,7 @@ local function browser_timeout_ms(opts, min_ms, usage)
 end
 
 function thurm.browser.open(url, opts)
-  local usage = "usage: thurm.browser.open(url, { id?, pane?, split?, float?, frame?, minimized?, tab?, background?, reuse?, host? })"
+  local usage = "usage: thurm.browser.open(url, { id?, pane?, split?, float?, frame?, minimized?, tab?, background?, reuse?, hide_address_bar?, host? })"
   check(type(url) == "string" and url ~= "" and (opts == nil or type(opts) == "table"), usage)
   opts = opts or {}
   check_browser_id_opt(opts.id, usage)
@@ -2017,6 +2017,7 @@ function thurm.browser.open(url, opts)
   check(opts.tab == nil or type(opts.tab) == "boolean", usage)
   check(opts.background == nil or type(opts.background) == "boolean", usage)
   check(opts.reuse == nil or type(opts.reuse) == "boolean", usage)
+  check(opts.hide_address_bar == nil or type(opts.hide_address_bar) == "boolean", usage)
   check(opts.host == nil or (type(opts.host) == "string" and opts.host ~= ""), usage)
   if opts.frame ~= nil then
     check(type(opts.frame) == "table" and #opts.frame == 4, usage)
@@ -2049,6 +2050,7 @@ function thurm.browser.open(url, opts)
     tab = opts.tab == true or nil,
     background = opts.background == true or nil,
     reuse = opts.reuse == true or nil,
+    hide_address_bar = opts.hide_address_bar,
     host = opts.host,
   }))
 end

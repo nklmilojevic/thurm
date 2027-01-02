@@ -109,6 +109,12 @@ pub enum BrowserCmd {
         /// Reuse an existing matching browser surface (`--id`, or same host & URL).
         #[arg(long)]
         reuse: bool,
+        /// Hide the browser address bar and toolbar chrome.
+        #[arg(long, conflicts_with = "show_address_bar")]
+        hide_address_bar: bool,
+        /// Show the browser address bar and toolbar chrome (overrides a reused surface).
+        #[arg(long, conflicts_with = "hide_address_bar")]
+        show_address_bar: bool,
     },
     /// Navigate an existing browser surface to a new `http://` or `https://` URL.
     #[command(alias = "go")]
@@ -749,9 +755,18 @@ pub fn run(c: &Client, args: BrowserArgs, json_out: bool) -> crate::R {
             tab,
             background,
             reuse,
+            hide_address_bar,
+            show_address_bar,
         } => {
             let url = validate_browser_url(&url)?;
             validate_open_placement(split, float, minimized, frame, tab)?;
+            let hide_address_bar = if hide_address_bar {
+                Some(true)
+            } else if show_address_bar {
+                Some(false)
+            } else {
+                None
+            };
             let params = serde_json::to_value(ext::BrowserOpen {
                 url,
                 id,
@@ -763,6 +778,7 @@ pub fn run(c: &Client, args: BrowserArgs, json_out: bool) -> crate::R {
                 tab,
                 background,
                 reuse,
+                hide_address_bar,
                 host: None,
             })?;
             let resp = cli_ext::call(c, method::BROWSER_OPEN, params)?;

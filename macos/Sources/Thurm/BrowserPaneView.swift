@@ -78,6 +78,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
 
     private(set) var activeForward: ForwardInfo?
     private(set) var activeLogicalHost: String?
+    private(set) var isAddressBarHidden: Bool
     private(set) var isPickingElement = false
     private(set) var isLoading = false
     private(set) var canGoBack = false
@@ -103,6 +104,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     // Callbacks consumed by BrowserManager & M4 TabContentView
     var onTitleChanged: ((String) -> Void)?
     var onURLChanged: ((String) -> Void)?
+    var onAddressBarVisibilityChanged: ((Bool) -> Void)?
     var onFocusRequested: (() -> Void)?
     var onPickedElement: ((BrowserPickPayload, NSView, NSRect) -> Void)?
     var onStateChanged: (() -> Void)?
@@ -111,6 +113,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     private(set) var webView: WKWebView!
     private let toolbarView = NSView()
     private let toolbarSeparator = NSView()
+    private var toolbarHeightConstraint: NSLayoutConstraint?
+    private var toolbarSeparatorHeightConstraint: NSLayoutConstraint?
     private let backButton = NSButton()
     private let forwardButton = NSButton()
     private let reloadButton = NSButton()
@@ -135,6 +139,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         self.currentTitle = spec.title ?? ""
         self.host = spec.effectiveHost
         self.pairedPane = spec.pairedPaneKey
+        self.isAddressBarHidden = spec.hideAddressBar
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -152,6 +157,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         setupToolbar()
         setupTunnelBanner()
         layoutSubviewsHierarchy()
+        syncAddressBarVisibility()
         applyTheme()
         updateToolbarState()
         if autoloadOnViewLoad {
@@ -344,16 +350,25 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         view.addSubview(webView)
         view.addSubview(tunnelBanner)
 
+        let toolbarHeight = toolbarView.heightAnchor.constraint(
+            equalToConstant: isAddressBarHidden ? 0 : Self.toolbarHeight
+        )
+        let separatorHeight = toolbarSeparator.heightAnchor.constraint(
+            equalToConstant: isAddressBarHidden ? 0 : 1
+        )
+        toolbarHeightConstraint = toolbarHeight
+        toolbarSeparatorHeightConstraint = separatorHeight
+
         NSLayoutConstraint.activate([
             toolbarView.topAnchor.constraint(equalTo: view.topAnchor),
             toolbarView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolbarView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbarView.heightAnchor.constraint(equalToConstant: Self.toolbarHeight),
+            toolbarHeight,
 
             toolbarSeparator.topAnchor.constraint(equalTo: toolbarView.bottomAnchor),
             toolbarSeparator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolbarSeparator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            toolbarSeparator.heightAnchor.constraint(equalToConstant: 1),
+            separatorHeight,
 
             webView.topAnchor.constraint(equalTo: toolbarSeparator.bottomAnchor),
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -506,6 +521,35 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
 
     var addressFieldDisplayStringForTesting: String { addressField.stringValue }
     var addressFieldLineBreakModeForTesting: NSLineBreakMode { addressField.lineBreakMode }
+    var isToolbarHiddenForTesting: Bool { toolbarView.isHidden }
+    var toolbarHeightForTesting: CGFloat { toolbarView.frame.height }
+    var webViewFrameForTesting: NSRect { webView.frame }
+
+    func setAddressBarHidden(_ hidden: Bool, notify: Bool = true) {
+        guard !isClosed else { return }
+        let changed = isAddressBarHidden != hidden
+        isAddressBarHidden = hidden
+        syncAddressBarVisibility()
+        if changed && notify {
+            onAddressBarVisibilityChanged?(hidden)
+        }
+    }
+
+    private func syncAddressBarVisibility() {
+        guard isViewLoaded else { return }
+        toolbarView.isHidden = isAddressBarHidden
+        toolbarSeparator.isHidden = isAddressBarHidden
+        toolbarHeightConstraint?.constant = isAddressBarHidden ? 0 : Self.toolbarHeight
+        toolbarSeparatorHeightConstraint?.constant = isAddressBarHidden ? 0 : 1
+        if isAddressBarHidden {
+            telemetryPopover?.close()
+            if isEditingAddressBar {
+                view.window?.makeFirstResponder(webView)
+                syncAddressFieldDisplay()
+            }
+        }
+        view.needsLayout = true
+    }
 
     nonisolated static func displayURLSummary(for rawURL: String) -> String {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -875,7 +919,17 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         pop.contentSize = NSSize(width: 520, height: 340)
         telemetryPopoverController = vc
         telemetryPopover = pop
-        pop.show(relativeTo: consoleButton.bounds, of: consoleButton, preferredEdge: .maxY)
+        if isAddressBarHidden {
+            let anchor = NSRect(
+                x: max(0, view.bounds.width - 32),
+                y: max(0, view.bounds.height - 8),
+                width: 24,
+                height: 8
+            )
+            pop.show(relativeTo: anchor, of: view, preferredEdge: .minY)
+        } else {
+            pop.show(relativeTo: consoleButton.bounds, of: consoleButton, preferredEdge: .maxY)
+        }
     }
 
     @objc private func togglePickElementAction() {
@@ -916,10 +970,16 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     func focusAddressBar() {
         guard !isClosed else { return }
         _ = self.view
+        if isAddressBarHidden {
+            setAddressBarHidden(false)
+        }
         addressField.lineBreakMode = .byTruncatingHead
         addressField.stringValue = logicalURLString
-        view.window?.makeFirstResponder(addressField)
-        addressField.selectText(nil)
+        if view.window?.makeFirstResponder(addressField) == true {
+            addressField.currentEditor()?.selectAll(nil)
+        } else {
+            addressField.selectText(nil)
+        }
     }
 
     @objc private func selectPairedPaneAction() {

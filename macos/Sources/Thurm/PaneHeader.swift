@@ -676,10 +676,11 @@ final class PaneHeader: NSView {
                 let spec = BrowserManager.shared.specs[id]
                 text = MinimizedCardChip.title(for: surface)
                 let logicalURL = ctrl?.logicalURLString ?? spec?.url ?? ""
+                let hideAddressBar = ctrl?.isAddressBarHidden ?? spec?.hideAddressBar ?? false
                 if icon.image == nil || icon.image?.name() != "globe" {
                     icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
                 }
-                summary = (logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
+                summary = (hideAddressBar || logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
             case .pane:
                 text = ""
                 summary = nil
@@ -689,7 +690,15 @@ final class PaneHeader: NSView {
             let hideStatus = summary == nil
             if statusLabel.isHidden != hideStatus { statusLabel.isHidden = hideStatus }
             setAccessibilityValue(summary)
-            let tipParts = [text, summary].compactMap { $0 }
+            var tipParts = [text, summary].compactMap { $0 }
+            if case .browser(let id) = surface, summary == nil {
+                let ctrl = BrowserManager.shared.controllers[id]
+                let spec = BrowserManager.shared.specs[id]
+                let logicalURL = ctrl?.logicalURLString ?? spec?.url ?? ""
+                if !logicalURL.isEmpty && logicalURL != text {
+                    tipParts.append(logicalURL)
+                }
+            }
             toolTip = tipParts.joined(separator: "\n")
             appendDragTooltip(floats: floats)
 

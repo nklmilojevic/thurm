@@ -816,6 +816,83 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertNil(unique.error)
         XCTAssertEqual(mgr.specs["alpha-8"]?.effectiveHost, "alpha")
     }
+
+    func testBrowserOpenHideAddressBarCreateReuseAndValidation() throws {
+        let mgr = BrowserManager.shared
+        let savedOpen = mgr.onOpenSurface
+        let savedUpdated = mgr.onSurfaceUpdated
+        defer {
+            mgr.onOpenSurface = savedOpen
+            mgr.onSurfaceUpdated = savedUpdated
+            mgr.resetAllForTesting()
+        }
+        mgr.onOpenSurface = { _, _ in true }
+        var updatedSpecs: [BrowserSurfaceSpec] = []
+        mgr.onSurfaceUpdated = { updatedSpecs.append($0) }
+
+        func call(_ req: [String: Any]) -> (result: Any?, error: String?) {
+            var out: (Any?, String?) = (nil, "not called")
+            mgr.handleExtRequest(req, sourceHost: localHost) { res, err in
+                out = (res, err)
+            }
+            return out
+        }
+
+        // Invalid non-boolean hide_address_bar is rejected.
+        let bad = call(["kind": "browser_open", "url": "http://localhost:3000/", "hide_address_bar": "yes"])
+        XCTAssertEqual(bad.error, "hide_address_bar must be a boolean")
+
+        // Create with hide_address_bar: true.
+        let hidden = call([
+            "kind": "browser_open",
+            "id": "panel-1",
+            "url": "http://localhost:47821/view/benchmarks",
+            "hide_address_bar": true,
+        ])
+        XCTAssertNil(hidden.error)
+        let hiddenDict = try XCTUnwrap(hidden.result as? [String: Any])
+        XCTAssertEqual(jsonBool(hiddenDict["hide_address_bar"]), true)
+        XCTAssertEqual(mgr.specs["panel-1"]?.hideAddressBar, true)
+        XCTAssertEqual(mgr.controllers["panel-1"]?.isAddressBarHidden, true)
+
+        // Reuse without hide_address_bar preserves hidden state.
+        let reusedKeep = call([
+            "kind": "browser_open",
+            "id": "panel-1",
+            "url": "http://localhost:47821/view/benchmarks",
+            "reuse": true,
+        ])
+        XCTAssertNil(reusedKeep.error)
+        XCTAssertEqual(jsonBool((reusedKeep.result as? [String: Any])?["hide_address_bar"]), true)
+        XCTAssertEqual(mgr.controllers["panel-1"]?.isAddressBarHidden, true)
+
+        // Explicit reuse with hide_address_bar: false reveals it and notifies spec update.
+        let reusedShow = call([
+            "kind": "browser_open",
+            "id": "panel-1",
+            "url": "http://localhost:47821/view/benchmarks",
+            "reuse": true,
+            "hide_address_bar": false,
+        ])
+        XCTAssertNil(reusedShow.error)
+        XCTAssertEqual(jsonBool((reusedShow.result as? [String: Any])?["hide_address_bar"]), false)
+        XCTAssertEqual(mgr.specs["panel-1"]?.hideAddressBar, false)
+        XCTAssertEqual(mgr.controllers["panel-1"]?.isAddressBarHidden, false)
+        XCTAssertEqual(updatedSpecs.last?.hideAddressBar, false)
+
+        // Implicit reuse by URL (no id) with hide_address_bar: true hides it again.
+        let implicitHide = call([
+            "kind": "browser_open",
+            "url": "http://localhost:47821/view/benchmarks",
+            "reuse": true,
+            "hide_address_bar": true,
+        ])
+        XCTAssertNil(implicitHide.error)
+        XCTAssertEqual(jsonString((implicitHide.result as? [String: Any])?["id"]), "panel-1")
+        XCTAssertEqual(jsonBool((implicitHide.result as? [String: Any])?["hide_address_bar"]), true)
+        XCTAssertEqual(mgr.specs["panel-1"]?.hideAddressBar, true)
+        XCTAssertEqual(mgr.controllers["panel-1"]?.isAddressBarHidden, true)
+    }
 }
 
 private final class LockedCount: @unchecked Sendable {

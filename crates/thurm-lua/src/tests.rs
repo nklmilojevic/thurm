@@ -2547,6 +2547,7 @@ fn lua_browser_api_validates_suspends_and_passes_invocation() {
             assert(not pcall(thurm.browser.open, "http://localhost:3000", { frame = { 0, 0, 0, 0.5 } }))
             assert(not pcall(thurm.browser.open, "http://localhost:3000", { frame = { 0, 0, 1.5, 0.5 } }))
             assert(not pcall(thurm.browser.open, "http://localhost:3000", { split = "diagonal" }))
+            assert(not pcall(thurm.browser.open, "http://localhost:3000", { hide_address_bar = "yes" }))
             assert(not pcall(thurm.browser.console, { level = "fatal" }))
             assert(not pcall(thurm.browser.console, { limit = 0 }))
             assert(not pcall(thurm.browser.network, { status = "" }))
@@ -2559,7 +2560,8 @@ fn lua_browser_api_validates_suspends_and_passes_invocation() {
             assert(not pcall(thurm.browser.wait, { visible = true }))
             assert(not pcall(thurm.browser.wait, { load = true, timeout = 0 }))
 
-            local info = thurm.browser.open("http://localhost:5173", { split = "right", reuse = true })
+            local info = thurm.browser.open("http://localhost:5173", { split = "right", reuse = true, hide_address_bar = true })
+            local info_show = thurm.browser.open("http://localhost:5173", { id = "b-1", reuse = true, hide_address_bar = false })
             local nav1 = thurm.browser.navigate("http://localhost:5173/a")
             local nav2 = thurm.browser.navigate("b-1", "http://localhost:5173/b")
             local rel = thurm.browser.reload("b-1", { hard = true })
@@ -2574,6 +2576,7 @@ fn lua_browser_api_validates_suspends_and_passes_invocation() {
             local cls = thurm.browser.close("b-1")
             return {
                 id = info.id,
+                id_show = info_show.id,
                 nav1 = nav1.url,
                 nav2 = nav2.id,
                 reloaded = rel.reloaded,
@@ -2603,6 +2606,7 @@ fn lua_browser_api_validates_suspends_and_passes_invocation() {
         res,
         json!({
             "id": "b-1",
+            "id_show": "b-1",
             "nav1": "http://localhost:5173/a",
             "nav2": "b-1",
             "reloaded": true,
@@ -2619,19 +2623,23 @@ fn lua_browser_api_validates_suspends_and_passes_invocation() {
     );
 
     let calls = host.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 13, "all validation errors should fail before RPC: {calls:?}");
+    assert_eq!(calls.len(), 14, "all validation errors should fail before RPC: {calls:?}");
     assert_eq!(calls[0].0, "browser.open");
     assert_eq!(calls[0].1["pane"], 5);
     assert_eq!(calls[0].1["split"], "right");
     assert_eq!(calls[0].1["reuse"], true);
-    assert_eq!(calls[1].0, "browser.navigate");
-    assert_eq!(calls[1].1["pane"], 5);
+    assert_eq!(calls[0].1["hide_address_bar"], true);
+    assert_eq!(calls[1].0, "browser.open");
+    assert_eq!(calls[1].1["id"], "b-1");
+    assert_eq!(calls[1].1["hide_address_bar"], false);
     assert_eq!(calls[2].0, "browser.navigate");
-    assert_eq!(calls[2].1["id"], "b-1");
-    assert_eq!(calls[10].0, "browser.click");
-    assert_eq!(calls[10].1["timeout_ms"], 2500);
-    assert_eq!(calls[11].0, "browser.wait");
-    assert_eq!(calls[11].1["timeout_ms"], 1500);
+    assert_eq!(calls[2].1["pane"], 5);
+    assert_eq!(calls[3].0, "browser.navigate");
+    assert_eq!(calls[3].1["id"], "b-1");
+    assert_eq!(calls[11].0, "browser.click");
+    assert_eq!(calls[11].1["timeout_ms"], 2500);
+    assert_eq!(calls[12].0, "browser.wait");
+    assert_eq!(calls[12].1["timeout_ms"], 1500);
 
     // 2. Coroutine suspension & invocation forwarding: slow browser.wait does not block fast action.
     host.calls.lock().unwrap().clear();
