@@ -1194,4 +1194,156 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         XCTAssertEqual(exportedTab.floatingBrowsers?.first?.url, "http://localhost:5174/remote-float")
         XCTAssertEqual(exportedTab.floatingBrowsers?.first?.hideAddressBar, false)
     }
+
+    func testMountingRetainedBrowserInNewTabAppliesSavedVisibilityWithoutEchoSave() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let sm = SessionManager.shared
+        let savedOnSurfaceUpdated = mgr.onSurfaceUpdated
+        defer {
+            mgr.onSurfaceUpdated = savedOnSurfaceUpdated
+            mgr.resetAllForTesting()
+        }
+
+        var echoSaves = 0
+        mgr.onSurfaceUpdated = { _ in echoSaves += 1 }
+
+        let initialSpec = BrowserSurfaceSpec(
+            id: "moved-b",
+            url: "http://localhost:5173/panel",
+            title: "Panel",
+            hideAddressBar: false
+        )
+        let tab1 = TabItem(content: TabContentView(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane(1)), second: .browser(initialSpec)),
+            focused: pane(1),
+            zoomed: nil
+        ))
+        let wc = TerminalWindowController(tabs: [tab1], selectedIndex: 0, contentSize: NSSize(width: 900, height: 600))
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.window?.close()
+        }
+
+        let retainedCtrl = try XCTUnwrap(tab1.content.browserControllers["moved-b"])
+        _ = retainedCtrl.view
+        XCTAssertFalse(retainedCtrl.isAddressBarHidden)
+        echoSaves = 0
+
+        // Reconcile into a layout where pane 1 stays in tab 1 and `moved-b` mounts in a brand-new tab 2
+        // with `hideAddressBar = true`.
+        var hiddenSpec = initialSpec
+        hiddenSpec.hideAddressBar = true
+        let incomingWindow = WindowLayout(
+            frame: nil,
+            tabs: [
+                TabLayout(title: nil, root: .pane(pane(1)), focused: 1, zoomed: nil),
+                TabLayout(
+                    title: nil,
+                    root: .browser(hiddenSpec),
+                    focused: 0,
+                    zoomed: nil,
+                    focusedBrowser: "moved-b"
+                ),
+            ],
+            selectedTab: 1,
+            fullscreen: false,
+            workspace: wc.workspaceID
+        )
+        sm.reconcileSidebarController(wc, with: incomingWindow)
+
+        XCTAssertEqual(wc.tabs.count, 2)
+        XCTAssertTrue(wc.tabs[1].content.browserControllers["moved-b"] === retainedCtrl)
+        XCTAssertEqual(echoSaves, 0)
+        XCTAssertTrue(retainedCtrl.isAddressBarHidden)
+        XCTAssertTrue(retainedCtrl.isToolbarHiddenForTesting)
+        XCTAssertEqual(mgr.specs["moved-b"]?.hideAddressBar, true)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "moved-b")["hide_address_bar"]), true)
+    }
+
+    func testLegacyLocalBrowserOpenRetargetingHostUpdatesSerializedTabHostAndURL() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let sm = SessionManager.shared
+        let savedHooks = (mgr.onOpenSurface, mgr.onRetargetSurface, mgr.onSurfaceUpdated)
+        defer {
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onRetargetSurface = savedHooks.1
+            mgr.onSurfaceUpdated = savedHooks.2
+            mgr.resetAllForTesting()
+        }
+
+        mgr.onOpenSurface = { spec, placement in
+            sm.openBrowserSurface(spec, placement: placement)
+        }
+        mgr.onRetargetSurface = { spec, previousHost in
+            sm.retargetBrowserSpecInUI(spec, fromHost: previousHost)
+        }
+        mgr.onSurfaceUpdated = { spec in
+            sm.updateBrowserSpecInUI(spec)
+        }
+
+        let tiledSpec = BrowserSurfaceSpec(
+            id: "legacy-retarget",
+            url: "http://localhost:3000/old",
+            title: "Old",
+            host: nil,
+            hideAddressBar: true
+        )
+        let floatSpec = FloatingBrowser(
+            id: "legacy-retarget-float",
+            url: "http://localhost:3001/old-f",
+            title: "Old Float",
+            host: nil,
+            hideAddressBar: true,
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let content = TabContentView(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane(1)), second: .browser(tiledSpec)),
+            focused: pane(1),
+            zoomed: nil,
+            floatingBrowsers: [floatSpec]
+        )
+        let tab = TabItem(content: content)
+        let wc = sm.makeController(tabs: [tab], selectedIndex: 0, frame: nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.window?.close()
+        }
+
+        // Local daemon sends legacy UiCommand::BrowserOpen reusing existing live IDs on a new host.
+        mgr.handleUiCommand(
+            "BrowserOpen",
+            payload: [
+                "id": "legacy-retarget",
+                "url": "http://localhost:5173/new",
+                "host": "devbox",
+                "background": true,
+            ],
+            sourceHost: localHost
+        )
+        mgr.handleUiCommand(
+            "BrowserOpen",
+            payload: [
+                "id": "legacy-retarget-float",
+                "url": "http://localhost:5174/new-f",
+                "host": "devbox",
+                "background": true,
+            ],
+            sourceHost: localHost
+        )
+
+        let savedTab = tab.tabLayout()
+        let savedTiled = try XCTUnwrap(savedTab.root.browsers.first)
+        XCTAssertEqual(savedTiled.host, "devbox")
+        XCTAssertEqual(savedTiled.url, "http://localhost:5173/new")
+        XCTAssertTrue(savedTiled.hideAddressBar)
+
+        let savedFloat = try XCTUnwrap(savedTab.floatingBrowsers?.first)
+        XCTAssertEqual(savedFloat.host, "devbox")
+        XCTAssertEqual(savedFloat.url, "http://localhost:5174/new-f")
+        XCTAssertTrue(savedFloat.hideAddressBar)
+    }
 }

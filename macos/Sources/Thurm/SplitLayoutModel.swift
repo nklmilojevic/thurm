@@ -110,16 +110,17 @@ indirect enum SplitNode {
         }
     }
 
-    func updatingBrowser(_ spec: BrowserSurfaceSpec) -> SplitNode {
+    func updatingBrowser(_ spec: BrowserSurfaceSpec, matchingHost: HostId? = nil) -> SplitNode {
+        let expectedHost = matchingHost ?? spec.effectiveHost
         switch self {
         case .leaf, .pluginBlock:
             return self
         case .browser(let existing):
-            return (existing.id == spec.id && existing.effectiveHost == spec.effectiveHost) ? .browser(spec) : self
+            return (existing.id == spec.id && existing.effectiveHost == expectedHost) ? .browser(spec) : self
         case .split(let axis, let ratio, let first, let second):
             return .split(axis: axis, ratio: ratio,
-                          first: first.updatingBrowser(spec),
-                          second: second.updatingBrowser(spec))
+                          first: first.updatingBrowser(spec, matchingHost: expectedHost),
+                          second: second.updatingBrowser(spec, matchingHost: expectedHost))
         }
     }
 

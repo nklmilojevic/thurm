@@ -20,6 +20,7 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
 
     // Layout integration hooks (wired by M4 SessionManager / TabContentView).
     var onOpenSurface: ((BrowserSurfaceSpec, BrowserPlacement) -> Bool)?
+    var onRetargetSurface: ((BrowserSurfaceSpec, HostId) -> Void)?
     var onCloseSurface: ((String) -> Void)?
     var onFocusSurface: ((String) -> Void)?
     var onSurfaceUpdated: ((BrowserSurfaceSpec) -> Void)?
@@ -538,11 +539,15 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
     }
 
     private func openOrReuseSurface(spec: BrowserSurfaceSpec, placement: BrowserPlacement) {
+        let previousHost = specs[spec.id]?.effectiveHost
         let ctrl = ensureController(for: spec)
         let hadLoadedBefore = ctrl.hasInitiatedLoad
         ctrl.setAddressBarHidden(spec.hideAddressBar, notify: false)
         specs[spec.id] = spec
         placements[spec.id] = placement
+        if let previousHost, previousHost != spec.effectiveHost {
+            onRetargetSurface?(spec, previousHost)
+        }
         _ = onOpenSurface?(spec, placement)
         if !placement.background {
             lastFocusedID = spec.id

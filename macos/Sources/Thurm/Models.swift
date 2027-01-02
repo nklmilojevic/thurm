@@ -1214,14 +1214,20 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         }
     }
 
-    func updatingBrowser(_ spec: BrowserSurfaceSpec) -> LayoutNode {
+    func updatingBrowser(_ spec: BrowserSurfaceSpec, matchingHost: HostId? = nil) -> LayoutNode {
+        let expectedHost = matchingHost ?? spec.effectiveHost
         switch self {
         case .pane, .pluginBlock:
             return self
         case .browser(let existing):
-            return (existing.id == spec.id && existing.effectiveHost == spec.effectiveHost) ? .browser(spec) : self
+            return (existing.id == spec.id && existing.effectiveHost == expectedHost) ? .browser(spec) : self
         case .split(let dir, let ratio, let first, let second):
-            return .split(dir: dir, ratio: ratio, first: first.updatingBrowser(spec), second: second.updatingBrowser(spec))
+            return .split(
+                dir: dir,
+                ratio: ratio,
+                first: first.updatingBrowser(spec, matchingHost: expectedHost),
+                second: second.updatingBrowser(spec, matchingHost: expectedHost)
+            )
         }
     }
 }
@@ -1523,9 +1529,10 @@ struct TabLayout: Codable, Equatable, Sendable {
         root.browsers + (floatingBrowsers ?? []).map(\.spec)
     }
 
-    mutating func updateBrowserSpec(_ spec: BrowserSurfaceSpec) -> Bool {
+    mutating func updateBrowserSpec(_ spec: BrowserSurfaceSpec, matchingHost: HostId? = nil) -> Bool {
+        let expectedHost = matchingHost ?? spec.effectiveHost
         var changed = false
-        let updatedRoot = root.updatingBrowser(spec)
+        let updatedRoot = root.updatingBrowser(spec, matchingHost: expectedHost)
         if updatedRoot != root {
             root = updatedRoot
             changed = true
@@ -1533,7 +1540,7 @@ struct TabLayout: Codable, Equatable, Sendable {
         if var floating = floatingBrowsers {
             var floatingChanged = false
             for i in floating.indices
-            where floating[i].id == spec.id && floating[i].effectiveHost == spec.effectiveHost {
+            where floating[i].id == spec.id && floating[i].effectiveHost == expectedHost {
                 let next = FloatingBrowser(
                     id: spec.id,
                     url: spec.url,

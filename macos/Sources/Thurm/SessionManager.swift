@@ -1843,6 +1843,9 @@ final class SessionManager: NSObject, CoreDelegate {
         bm.onOpenSurface = { [weak self] spec, placement in
             self?.openBrowserSurface(spec, placement: placement) ?? false
         }
+        bm.onRetargetSurface = { [weak self] spec, previousHost in
+            self?.retargetBrowserSpecInUI(spec, fromHost: previousHost)
+        }
         bm.onCloseSurface = { [weak self] id in
             self?.removeBrowserFromUI(id)
         }
@@ -1893,13 +1896,25 @@ final class SessionManager: NSObject, CoreDelegate {
         scheduleLayoutSave()
     }
 
+    func retargetBrowserSpecInUI(_ spec: BrowserSurfaceSpec, fromHost previousHost: HostId) {
+        for liveTab in liveTabs where liveTab.content.containsBrowser(spec.id, host: previousHost) {
+            liveTab.content.updateBrowserSpec(spec, matchingHost: previousHost)
+        }
+        for ws in workspaces where !isShown(ws) {
+            _ = ws.updateParkedBrowserSpec(spec, matchingHost: previousHost)
+        }
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
     @discardableResult
     func openBrowserSurface(_ spec: BrowserSurfaceSpec, placement: BrowserPlacement) -> Bool {
-        if let existingTab = tab(forBrowser: spec.id) {
+        if let existingTab = liveTabs.first(where: { $0.content.containsBrowser(spec.id, host: spec.effectiveHost) }) {
             existingTab.content.updateBrowserSpec(spec)
             if !placement.background && !placement.minimized {
                 focusBrowserSurface(spec.id)
             }
+            scheduleLayoutSave()
             return true
         }
         let targetPaneKey: PaneKey? = spec.pane.flatMap { pid in

@@ -498,6 +498,7 @@ final class TabContentView: NSView {
             }
         }
         for spec in allBrowserSpecs where browserControllers[spec.id] == nil {
+            BrowserManager.shared.reconcileSpecFromLayout(spec)
             let ctrl = BrowserManager.shared.ensureController(for: spec)
             browserControllers[spec.id] = ctrl
             if ctrl.view.superview !== self {
@@ -1704,15 +1705,16 @@ final class TabContentView: NSView {
     }
 
     /// Updates a browser surface's metadata in place inside `root` or `floating` and refreshes chrome.
-    func updateBrowserSpec(_ spec: BrowserSurfaceSpec) {
+    func updateBrowserSpec(_ spec: BrowserSurfaceSpec, matchingHost: HostId? = nil) {
+        let expectedHost = matchingHost ?? spec.effectiveHost
         let target = SurfaceKey.browser(spec.id)
         guard containsSurface(target) else { return }
-        var matched = root.browsers.contains { $0.id == spec.id && $0.effectiveHost == spec.effectiveHost }
-        root = root.updatingBrowser(spec)
+        var matched = root.browsers.contains { $0.id == spec.id && $0.effectiveHost == expectedHost }
+        root = root.updatingBrowser(spec, matchingHost: expectedHost)
         for i in floating.indices {
             if let existing = floating[i].browserSpec,
                existing.id == spec.id,
-               existing.effectiveHost == spec.effectiveHost {
+               existing.effectiveHost == expectedHost {
                 floating[i].target = .browser(spec)
                 matched = true
             }
