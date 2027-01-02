@@ -883,4 +883,315 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         XCTAssertEqual(savedWS2.tabs.first?.root.browsers.first?.hideAddressBar, false)
         XCTAssertEqual(savedWS2.tabs.first?.floatingBrowsers?.first?.hideAddressBar, true)
     }
+
+    func testApplyLayoutDoesNotMutateLocalBrowserOnSameIDRemoteLayout() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let localSpec = BrowserSurfaceSpec(
+            id: "shared-id",
+            url: "http://localhost:3000/local",
+            title: "Local",
+            host: nil,
+            hideAddressBar: false
+        )
+        let localCtrl = mgr.ensureController(for: localSpec)
+        _ = localCtrl.view
+        XCTAssertFalse(localCtrl.isAddressBarHidden)
+
+        // Direct reconciliation and live remote TabContentView.applyLayout with the same browser ID
+        // on another host must leave the local preview's spec, controller, and RPC status unchanged.
+        let remoteSpec = BrowserSurfaceSpec(
+            id: "shared-id",
+            url: "http://localhost:5173/remote",
+            title: "Remote",
+            host: "devbox",
+            hideAddressBar: true
+        )
+        mgr.reconcileSpecFromLayout(remoteSpec)
+        XCTAssertEqual(mgr.specs["shared-id"]?.hideAddressBar, false)
+        XCTAssertFalse(localCtrl.isAddressBarHidden)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "shared-id")["hide_address_bar"]), false)
+
+        let remoteContent = TabContentView(
+            root: .leaf(pane(9, host: "devbox")),
+            focused: pane(9, host: "devbox"),
+            zoomed: nil
+        )
+        defer { remoteContent.detachAll() }
+        let incomingRemoteTab = TabLayout(
+            title: nil,
+            root: .split(
+                dir: .right,
+                ratio: 0.5,
+                first: .pane(pane(9, host: "devbox")),
+                second: .browser(remoteSpec)
+            ),
+            focused: 9,
+            zoomed: nil
+        )
+        remoteContent.applyLayout(incomingRemoteTab)
+
+        XCTAssertEqual(mgr.specs["shared-id"]?.effectiveHost, localHost)
+        XCTAssertEqual(mgr.specs["shared-id"]?.hideAddressBar, false)
+        XCTAssertFalse(localCtrl.isAddressBarHidden)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: "shared-id")["hide_address_bar"]), false)
+    }
+
+    func testExternalAndRemoteLayoutUpdatesOnParkedWorkspacesReconcileRetainedBrowsersOnReopen() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let sm = SessionManager.shared
+        let savedWorkspaces = sm.workspaces
+        let savedRemoteStates = sm.remoteLayoutStates
+        let savedOnSurfaceUpdated = mgr.onSurfaceUpdated
+        defer {
+            sm.workspaces = savedWorkspaces
+            sm.remoteLayoutStates = savedRemoteStates
+            mgr.onSurfaceUpdated = savedOnSurfaceUpdated
+            mgr.resetAllForTesting()
+        }
+
+        var echoSaves = 0
+        mgr.onSurfaceUpdated = { _ in echoSaves += 1 }
+
+        // 1. Local parked workspace: park -> external layout flips hide_address_bar = true -> reopen.
+        let localSpec = BrowserSurfaceSpec(
+            id: "parked-ext-local",
+            url: "http://localhost:5173/app",
+            title: "Local App",
+            hideAddressBar: false
+        )
+        let localTabContent = TabContentView(
+            root: .browser(localSpec),
+            focused: pane(0),
+            zoomed: nil,
+            focusedBrowser: localSpec.id
+        )
+        let retainedLocalCtrl = try XCTUnwrap(localTabContent.browserControllers[localSpec.id])
+        _ = retainedLocalCtrl.view
+        let localWS = Workspace(id: 961, name: "Local Parked")
+        localWS.parkTabs([TabItem(content: localTabContent)], selected: 0)
+        sm.workspaces = [localWS]
+        echoSaves = 0
+
+        var hiddenLocalSpec = localSpec
+        hiddenLocalSpec.hideAddressBar = true
+        let incomingLocalLayout = Layout(
+            windows: [],
+            workspaces: [
+                WorkspaceLayout(
+                    id: 961,
+                    name: "Local Parked",
+                    lastActive: 200,
+                    tabs: [
+                        TabLayout(
+                            title: nil,
+                            root: .browser(hiddenLocalSpec),
+                            focused: 0,
+                            zoomed: nil,
+                            focusedBrowser: localSpec.id
+                        ),
+                    ],
+                    selectedTab: 0
+                ),
+            ],
+            quick: nil
+        )
+        sm.reconcileExternalLayout(incomingLocalLayout, revision: nil)
+
+        XCTAssertEqual(echoSaves, 0)
+        XCTAssertNil(localWS.cachedTabs)
+        XCTAssertEqual(mgr.specs[localSpec.id]?.hideAddressBar, true)
+        XCTAssertTrue(retainedLocalCtrl.isAddressBarHidden)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: localSpec.id)["hide_address_bar"]), true)
+
+        let reopenedLocal = TabItem(layout: try XCTUnwrap(localWS.hiddenTabs.first))
+        defer { reopenedLocal.content.detachAll() }
+        XCTAssertTrue(reopenedLocal.content.browserControllers[localSpec.id] === retainedLocalCtrl)
+        XCTAssertTrue(retainedLocalCtrl.isAddressBarHidden)
+        XCTAssertTrue(retainedLocalCtrl.isToolbarHiddenForTesting)
+
+        // 2. Remote parked workspace: park -> remote layout flips hide_address_bar = true -> reopen.
+        let remoteSpec = BrowserSurfaceSpec(
+            id: "parked-ext-remote",
+            url: "http://localhost:8080/remote",
+            title: "Remote App",
+            host: "devbox",
+            hideAddressBar: false
+        )
+        let remoteTabContent = TabContentView(
+            root: .browser(remoteSpec),
+            focused: pane(0, host: "devbox"),
+            zoomed: nil,
+            focusedBrowser: remoteSpec.id
+        )
+        let retainedRemoteCtrl = try XCTUnwrap(remoteTabContent.browserControllers[remoteSpec.id])
+        _ = retainedRemoteCtrl.view
+        let remoteWS = Workspace(id: 962, name: "Devbox Parked", host: "devbox", remoteWorkspaceID: 77)
+        remoteWS.parkTabs([TabItem(content: remoteTabContent)], selected: 0)
+        sm.workspaces.append(remoteWS)
+        echoSaves = 0
+
+        let incomingRemoteLayout = Layout(
+            windows: [],
+            workspaces: [
+                WorkspaceLayout(
+                    id: 77,
+                    name: "Devbox Parked",
+                    lastActive: 250,
+                    tabs: [
+                        TabLayout(
+                            title: nil,
+                            root: .browser(
+                                BrowserSurfaceSpec(
+                                    id: remoteSpec.id,
+                                    url: remoteSpec.url,
+                                    title: remoteSpec.title,
+                                    host: nil,
+                                    hideAddressBar: true
+                                )
+                            ),
+                            focused: 0,
+                            zoomed: nil,
+                            focusedBrowser: remoteSpec.id
+                        ),
+                    ],
+                    selectedTab: 0
+                ),
+            ],
+            quick: nil
+        )
+        sm.reconcileRemoteLayout(incomingRemoteLayout, revision: nil, host: "devbox")
+
+        XCTAssertEqual(echoSaves, 0)
+        XCTAssertEqual(mgr.specs[remoteSpec.id]?.hideAddressBar, true)
+        XCTAssertTrue(retainedRemoteCtrl.isAddressBarHidden)
+        XCTAssertEqual(jsonBool(mgr.surfaceInfoJSON(id: remoteSpec.id)["hide_address_bar"]), true)
+
+        let reopenedRemote = TabItem(layout: try XCTUnwrap(remoteWS.hiddenTabs.first))
+        defer { reopenedRemote.content.detachAll() }
+        XCTAssertTrue(reopenedRemote.content.browserControllers[remoteSpec.id] === retainedRemoteCtrl)
+        XCTAssertTrue(retainedRemoteCtrl.isAddressBarHidden)
+        XCTAssertTrue(retainedRemoteCtrl.isToolbarHiddenForTesting)
+    }
+
+    func testTogglingLocalBrowserDoesNotOverwriteParkedRemoteBrowserWithSameID() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let sm = SessionManager.shared
+        let savedWorkspaces = sm.workspaces
+        let savedOnSurfaceUpdated = mgr.onSurfaceUpdated
+        defer {
+            sm.workspaces = savedWorkspaces
+            mgr.onSurfaceUpdated = savedOnSurfaceUpdated
+            mgr.resetAllForTesting()
+        }
+
+        mgr.onSurfaceUpdated = { spec in
+            sm.updateBrowserSpecInUI(spec)
+        }
+
+        // Local browsers registered in BrowserManager.
+        let localTiledSpec = BrowserSurfaceSpec(
+            id: "shared-tiled",
+            url: "http://localhost:3000/local-tiled",
+            title: "Local Tiled",
+            host: nil,
+            pane: 1,
+            hideAddressBar: false
+        )
+        let localFloatSpec = BrowserSurfaceSpec(
+            id: "shared-float",
+            url: "http://localhost:3000/local-float",
+            title: "Local Float",
+            host: nil,
+            pane: 2,
+            hideAddressBar: false
+        )
+        let localTiledCtrl = mgr.ensureController(for: localTiledSpec)
+        let localFloatCtrl = mgr.ensureController(for: localFloatSpec)
+        _ = localTiledCtrl.view
+        _ = localFloatCtrl.view
+
+        // Parked remote workspace with tiled and floating browsers sharing the same IDs on "devbox".
+        let remoteTiledSpec = BrowserSurfaceSpec(
+            id: "shared-tiled",
+            url: "http://localhost:5173/remote-tiled",
+            title: "Remote Tiled",
+            host: "devbox",
+            pane: 9,
+            hideAddressBar: false
+        )
+        let remoteFloat = FloatingBrowser(
+            id: "shared-float",
+            url: "http://localhost:5174/remote-float",
+            title: "Remote Float",
+            host: "devbox",
+            pane: 10,
+            hideAddressBar: false,
+            frame: [0.1, 0.1, 0.4, 0.4]
+        )
+        let remoteContent = TabContentView(
+            root: .browser(remoteTiledSpec),
+            focused: pane(0, host: "devbox"),
+            zoomed: nil,
+            floatingBrowsers: [remoteFloat],
+            focusedBrowser: "shared-tiled"
+        )
+        let remoteWS = Workspace(id: 970, name: "Devbox", host: "devbox", remoteWorkspaceID: 1)
+        remoteWS.parkTabs([TabItem(content: remoteContent)], selected: 0)
+        sm.workspaces = [remoteWS]
+
+        // Toggle both local browsers' address bars -> triggers SessionManager.updateBrowserSpecInUI.
+        localTiledCtrl.setAddressBarHidden(true)
+        localFloatCtrl.setAddressBarHidden(true)
+
+        XCTAssertEqual(mgr.specs["shared-tiled"]?.hideAddressBar, true)
+        XCTAssertEqual(mgr.specs["shared-float"]?.hideAddressBar, true)
+        XCTAssertTrue(localTiledCtrl.isAddressBarHidden)
+        XCTAssertTrue(localFloatCtrl.isAddressBarHidden)
+
+        // Parked remote workspace cached tab and hiddenTabs keep their remote URL, host, pane, and visibility.
+        let parkedTab = try XCTUnwrap(remoteWS.hiddenTabs.first)
+        let parkedTiled = try XCTUnwrap(parkedTab.root.browsers.first)
+        XCTAssertEqual(parkedTiled.url, "http://localhost:5173/remote-tiled")
+        XCTAssertEqual(parkedTiled.host, "devbox")
+        XCTAssertEqual(parkedTiled.pane, 9)
+        XCTAssertFalse(parkedTiled.hideAddressBar)
+
+        let parkedFloat = try XCTUnwrap(parkedTab.floatingBrowsers?.first)
+        XCTAssertEqual(parkedFloat.url, "http://localhost:5174/remote-float")
+        XCTAssertEqual(parkedFloat.host, "devbox")
+        XCTAssertEqual(parkedFloat.pane, 10)
+        XCTAssertFalse(parkedFloat.hideAddressBar)
+
+        let cachedTab = try XCTUnwrap(remoteWS.cachedTabs?.first)
+        XCTAssertEqual(cachedTab.content.root.browsers.first?.host, "devbox")
+        XCTAssertEqual(cachedTab.content.root.browsers.first?.hideAddressBar, false)
+
+        // Exporting remote layout for "devbox" retains both remote browsers intact.
+        let exported = try XCTUnwrap(
+            RemoteLayoutTransform.exportLayout(
+                host: "devbox",
+                snapshots: [
+                    RemoteLayoutTransform.ExportWorkspaceSnapshot(
+                        remoteID: 1,
+                        name: "Devbox",
+                        lastActive: Date(),
+                        tabs: remoteWS.hiddenTabs,
+                        selectedTab: 0
+                    ),
+                ],
+                base: nil
+            )
+        )
+        let exportedTab = try XCTUnwrap(exported.workspaces.first?.tabs.first)
+        XCTAssertEqual(exportedTab.root.browsers.first?.url, "http://localhost:5173/remote-tiled")
+        XCTAssertEqual(exportedTab.root.browsers.first?.hideAddressBar, false)
+        XCTAssertEqual(exportedTab.floatingBrowsers?.first?.url, "http://localhost:5174/remote-float")
+        XCTAssertEqual(exportedTab.floatingBrowsers?.first?.hideAddressBar, false)
+    }
 }

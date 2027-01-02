@@ -126,14 +126,24 @@ final class BrowserManager: NSObject, NSPopoverDelegate {
     }
 
     /// Reconciles an already-tracked browser surface's visibility from an external layout update
-    /// without firing `onSurfaceUpdated` (avoiding echo layout saves).
+    /// without firing `onSurfaceUpdated` (avoiding echo layout saves). Only mutates when the
+    /// registered spec belongs to the same host.
     func reconcileSpecFromLayout(_ spec: BrowserSurfaceSpec) {
-        if var existing = specs[spec.id] {
-            existing.hideAddressBar = spec.hideAddressBar
-            specs[spec.id] = existing
+        guard var existing = specs[spec.id], existing.effectiveHost == spec.effectiveHost else {
+            return
         }
+        existing.hideAddressBar = spec.hideAddressBar
+        specs[spec.id] = existing
         if let ctrl = controllers[spec.id], !ctrl.isClosed {
             ctrl.setAddressBarHidden(spec.hideAddressBar, notify: false)
+        }
+    }
+
+    func reconcileHiddenTabsFromLayout(_ tabs: [TabLayout]) {
+        for tab in tabs {
+            for spec in tab.allBrowsers {
+                reconcileSpecFromLayout(spec)
+            }
         }
     }
 

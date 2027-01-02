@@ -1219,7 +1219,7 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         case .pane, .pluginBlock:
             return self
         case .browser(let existing):
-            return existing.id == spec.id ? .browser(spec) : self
+            return (existing.id == spec.id && existing.effectiveHost == spec.effectiveHost) ? .browser(spec) : self
         case .split(let dir, let ratio, let first, let second):
             return .split(dir: dir, ratio: ratio, first: first.updatingBrowser(spec), second: second.updatingBrowser(spec))
         }
@@ -1532,7 +1532,8 @@ struct TabLayout: Codable, Equatable, Sendable {
         }
         if var floating = floatingBrowsers {
             var floatingChanged = false
-            for i in floating.indices where floating[i].id == spec.id {
+            for i in floating.indices
+            where floating[i].id == spec.id && floating[i].effectiveHost == spec.effectiveHost {
                 let next = FloatingBrowser(
                     id: spec.id,
                     url: spec.url,

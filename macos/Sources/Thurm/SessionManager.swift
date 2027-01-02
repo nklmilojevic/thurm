@@ -1883,7 +1883,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func updateBrowserSpecInUI(_ spec: BrowserSurfaceSpec) {
-        if let liveTab = tab(forBrowser: spec.id) {
+        for liveTab in liveTabs where liveTab.content.containsBrowser(spec.id, host: spec.effectiveHost) {
             liveTab.content.updateBrowserSpec(spec)
         }
         for ws in workspaces where !isShown(ws) {

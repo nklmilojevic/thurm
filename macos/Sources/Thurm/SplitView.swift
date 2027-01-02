@@ -1695,14 +1695,29 @@ final class TabContentView: NSView {
         window?.invalidateCursorRects(for: self)
     }
 
+    func containsBrowser(_ id: String, host: HostId) -> Bool {
+        root.browsers.contains { $0.id == id && $0.effectiveHost == host }
+            || floating.contains { card in
+                guard let spec = card.browserSpec else { return false }
+                return spec.id == id && spec.effectiveHost == host
+            }
+    }
+
     /// Updates a browser surface's metadata in place inside `root` or `floating` and refreshes chrome.
     func updateBrowserSpec(_ spec: BrowserSurfaceSpec) {
         let target = SurfaceKey.browser(spec.id)
         guard containsSurface(target) else { return }
+        var matched = root.browsers.contains { $0.id == spec.id && $0.effectiveHost == spec.effectiveHost }
         root = root.updatingBrowser(spec)
-        for i in floating.indices where floating[i].surfaceKey == target {
-            floating[i].target = .browser(spec)
+        for i in floating.indices {
+            if let existing = floating[i].browserSpec,
+               existing.id == spec.id,
+               existing.effectiveHost == spec.effectiveHost {
+                floating[i].target = .browser(spec)
+                matched = true
+            }
         }
+        guard matched else { return }
         refreshHeaders()
         controller?.updateTitle()
     }

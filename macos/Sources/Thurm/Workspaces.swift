@@ -195,14 +195,15 @@ final class Workspace {
         syncingHiddenTabs = false
     }
 
-    /// Updates `spec` in any parked tab (`cachedTabs` and `hiddenTabs`) without invalidating `cachedTabs`.
+    /// Updates `spec` in any parked tab (`cachedTabs` and `hiddenTabs`) matching both browser ID
+    /// and effective host, without invalidating `cachedTabs`.
     @discardableResult
     func updateParkedBrowserSpec(_ spec: BrowserSurfaceSpec) -> Bool {
         var updated = false
         syncingHiddenTabs = true
         defer { syncingHiddenTabs = false }
         if let cached = cachedTabs {
-            for i in cached.indices where cached[i].content.containsBrowser(spec.id) {
+            for i in cached.indices where cached[i].content.containsBrowser(spec.id, host: spec.effectiveHost) {
                 cached[i].content.updateBrowserSpec(spec)
                 if hiddenTabs.indices.contains(i) {
                     hiddenTabs[i] = cached[i].tabLayout()
